@@ -1,5 +1,8 @@
 # LetsTv — IPTV Android app
 
+## Disclaimer
+LetsTv is purley an IPTV player and does not include or provide any streams nor is it associated with any provider that does.
+
 ## Toolchain (pinned)
 - Gradle 9.9.4
 - Android Gradle Plugin 9.5.3
