@@ -36,7 +36,7 @@ Command line:
 - FFmpeg software-decoder fallback for audio, video, and bitmap subtitles
 - Kodi inputstream property compatibility, including request headers and forced manifest types
 - Atomic JSON-backed playlists/channels/EPG storage
-- TiviMate-inspired dark phone UI (Jetpack Compose Material 3)
+- Dark phone UI (Jetpack Compose Material 3)
 
 ## Package
 `com.letstv.app`
