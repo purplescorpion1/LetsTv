@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- IPTV providers still ship plain HTTP streams and self-signed endpoints. Cleartext is
+         allowed app-wide because every URL is user-supplied; system trust anchors stay default. -->
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

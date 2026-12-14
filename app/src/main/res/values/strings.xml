@@ -1,0 +1,39 @@
+<resources>
+    <string name="app_name">LetsTv</string>
+
+    <!-- Bottom nav -->
+    <string name="tab_home">Home</string>
+    <string name="tab_playlists">Playlists</string>
+    <string name="tab_guide">Guide</string>
+    <string name="tab_player">Player</string>
+    <string name="tab_settings">Settings</string>
+
+    <!-- Home / playlists -->
+    <string name="add_playlist">Add Playlist</string>
+    <string name="playlist_url_hint">Playlist URL (M3U)</string>
+    <string name="epg_url_hint">EPG URL (XMLTV .xml / .gz)</string>
+    <string name="choose_local_file">Choose local M3U file</string>
+    <string name="load">Load</string>
+    <string name="cancel">Cancel</string>
+    <string name="name_hint">Playlist name</string>
+    <string name="live_tv">Live TV</string>
+    <string name="vod">On Demand</string>
+    <string name="channels">Channels</string>
+    <string name="no_channels_yet">No channels yet</string>
+    <string name="no_channels_sub">Add a playlist to get started</string>
+    <string name="epg_guide">EPG Guide</string>
+    <string name="settings">Settings</string>
+    <string name="about">About LetsTv</string>
+
+    <!-- Errors -->
+    <string name="error_load_failed">Failed to load playlist</string>
+    <string name="error_invalid_m3u">Invalid M3U playlist</string>
+    <string name="error_invalid_epg">Invalid EPG file</string>
+    <string name="error_stream_failed">Failed to start stream</string>
+    <string name="player_loading">Loading stream…</string>
+
+    <!-- DRM -->
+    <string name="drm_widevine">Widevine</string>
+    <string name="drm_clearkey">ClearKey</string>
+    <string name="drm_license">License</string>
+</resources>

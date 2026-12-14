@@ -1,0 +1,530 @@
+package com.letstv.app.ui.screen
+
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.outlined.StarBorder
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.letstv.app.data.model.Channel
+import com.letstv.app.data.model.Program
+import com.letstv.app.di.AppModule
+import com.letstv.app.ui.components.ChannelLogo
+import com.letstv.app.ui.components.EmptyState
+import com.letstv.app.ui.components.rememberRemoteBitmap
+import com.letstv.app.ui.theme.TvBackground
+import com.letstv.app.ui.theme.TvBlue
+import com.letstv.app.ui.theme.TvOnSurfaceVariant
+import com.letstv.app.ui.theme.TvSurface
+import com.letstv.app.ui.theme.TvSurfaceHigh
+import com.letstv.app.ui.theme.TvSurfaceHighest
+import com.letstv.app.ui.util.formatClock
+import com.letstv.app.ui.util.formatDay
+import com.letstv.app.ui.util.formatDuration
+import com.letstv.app.ui.util.formatHourLabel
+import com.letstv.app.ui.util.startOfHour
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+
+private val CHANNEL_COLUMN = 176.dp
+private val ROW_HEIGHT = 68.dp
+private val PX_PER_MINUTE = 2.6.dp
+private const val WINDOW_MINUTES = 360
+private const val SLOT_MINUTES = 30
+private val NOW_LINE = Color(0xFFE3E7EE)
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun GuideScreen(
+    playlistId: String,
+    onBack: () -> Unit,
+    onPlay: (String) -> Unit,
+) {
+    var now by remember { mutableStateOf(System.currentTimeMillis()) }
+    var channels by remember { mutableStateOf<List<Channel>>(emptyList()) }
+    var guide by remember { mutableStateOf<Map<String, List<Program>>>(emptyMap()) }
+    var selectedChannelId by remember { mutableStateOf<String?>(null) }
+    var loading by remember { mutableStateOf(true) }
+    var guideLoading by remember { mutableStateOf(true) }
+    var userPicked by remember { mutableStateOf(false) }
+
+    val windowStart = remember(now) { startOfHour(now) }
+    val windowEnd = windowStart + WINDOW_MINUTES * 60_000L
+    val hScroll = rememberScrollState()
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(30_000)
+            now = System.currentTimeMillis()
+        }
+    }
+
+    // Channels are a small JSON read; the guide is the slow half. Render the grid immediately and
+    // let programmes arrive into it, so 700 logos never wait on a 100 MB XMLTV index.
+    LaunchedEffect(playlistId) {
+        val list = withContext(Dispatchers.IO) { AppModule.playlists.channels(playlistId) }
+        channels = list
+        if (selectedChannelId == null) selectedChannelId = list.firstOrNull()?.id
+        loading = false
+    }
+
+    LaunchedEffect(playlistId, windowStart) {
+        guideLoading = true
+        val data = withContext(Dispatchers.IO) {
+            AppModule.epg.guide(playlistId, windowStart, windowEnd)
+        }
+        guide = data
+        if (!userPicked) {
+            selectedChannelId = channels.firstOrNull { ch ->
+                data[ch.guideKey]?.any { it.isLiveAt(now) } == true
+            }?.id ?: selectedChannelId
+        }
+        guideLoading = false
+    }
+
+    // windowStart is the current hour, so the live block always starts at the column edge on open.
+    // No auto-scroll: parking mid-block only clips the first word of every row.
+
+    val selectedChannel = channels.firstOrNull { it.id == selectedChannelId }
+    val selectedPrograms = selectedChannel?.let { guide[it.guideKey] }.orEmpty()
+    val heroProgram = selectedPrograms.firstOrNull { it.isLiveAt(now) }
+        ?: selectedPrograms.firstOrNull { it.start > now }
+        ?: selectedPrograms.lastOrNull()
+
+    Scaffold(
+        containerColor = TvBackground,
+        topBar = {
+            TopAppBar(
+                title = {
+                    Column {
+                        Text("Guide")
+                        Text(
+                            text = buildString {
+                                append("${channels.size} channels")
+                                if (guideLoading) {
+                                    append(" · loading guide…")
+                                } else {
+                                    append(" · ${guide.values.sumOf { it.size }} programmes")
+                                }
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = TvBackground),
+            )
+        },
+    ) { padding ->
+        if (loading) {
+            Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator()
+            }
+            return@Scaffold
+        }
+        if (channels.isEmpty()) {
+            EmptyState(
+                title = "No channels",
+                message = "Add a playlist first, then attach an XMLTV source for guide data.",
+                modifier = Modifier.fillMaxSize().padding(padding),
+            )
+            return@Scaffold
+        }
+
+        Column(Modifier.fillMaxSize().padding(padding)) {
+            HeroPanel(
+                channel = selectedChannel,
+                program = heroProgram,
+                now = now,
+                onPlay = { selectedChannel?.let { onPlay(it.id) } },
+                onToggleFavorite = {
+                    val target = selectedChannel ?: return@HeroPanel
+                    val next = !target.favorite
+                    AppModule.playlists.setFavorite(playlistId, target.id, next)
+                    channels = channels.map { if (it.id == target.id) it.copy(favorite = next) else it }
+                },
+            )
+
+            // Ruler: date/clock pinned to the channel column, half-hour marks scroll with the grid.
+            Row(Modifier.fillMaxWidth().height(38.dp)) {
+                Box(
+                    Modifier.width(CHANNEL_COLUMN).fillMaxHeight().padding(start = 14.dp),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    Text(
+                        text = "${formatDay(now)} · ${formatClock(now)}",
+                        style = MaterialTheme.typography.labelMedium.copy(fontSize = 10.sp),
+                        fontWeight = FontWeight.Bold,
+                        color = TvBlue,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Box(
+                    Modifier.fillMaxHeight().horizontalScroll(hScroll).width(totalGridWidth()),
+                ) {
+                    for (minuteOffset in 0 until WINDOW_MINUTES step SLOT_MINUTES) {
+                        Text(
+                            text = formatHourLabel(windowStart + minuteOffset * 60_000L),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = TvOnSurfaceVariant,
+                            modifier = Modifier
+                                .offset(x = PX_PER_MINUTE * minuteOffset)
+                                .padding(start = 8.dp),
+                        )
+                    }
+                    nowMarker(now = now, windowStart = windowStart, showDot = true)
+                }
+            }
+
+            LazyColumn(Modifier.fillMaxSize()) {
+                items(channels, key = { it.id }) { channel ->
+                    GuideRow(
+                        channel = channel,
+                        programs = guide[channel.guideKey].orEmpty(),
+                        windowStart = windowStart,
+                        now = now,
+                        selected = channel.id == selectedChannelId,
+                        scrollState = hScroll,
+                        onSelect = {
+                            userPicked = true
+                            selectedChannelId = channel.id
+                        },
+                        onPlay = { onPlay(channel.id) },
+                    )
+                }
+            }
+        }
+    }
+}
+
+private fun totalGridWidth(): Dp = PX_PER_MINUTE * WINDOW_MINUTES
+
+/** Thin vertical "now" rule; the dot only renders once, under the ruler. */
+@Composable
+private fun nowMarker(now: Long, windowStart: Long, showDot: Boolean) {
+    val minutes = ((now - windowStart) / 60_000L).toInt()
+    if (minutes !in 0..WINDOW_MINUTES) return
+    val x = PX_PER_MINUTE * minutes
+    if (showDot) {
+        Box(
+            Modifier
+                .offset(x = x - 3.dp, y = 8.dp)
+                .size(6.dp)
+                .clip(CircleShape)
+                .background(NOW_LINE),
+        )
+    }
+    Box(
+        Modifier
+            .offset(x = x)
+            .width(1.dp)
+            .fillMaxHeight()
+            .background(NOW_LINE.copy(alpha = 0.55f)),
+    )
+}
+
+@Composable
+private fun HeroPanel(
+    channel: Channel?,
+    program: Program?,
+    now: Long,
+    onPlay: () -> Unit,
+    onToggleFavorite: () -> Unit,
+) {
+    val artUrl = program?.icon ?: channel?.logoUrl
+    val bitmap = rememberRemoteBitmap(artUrl)
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onPlay)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.Top,
+    ) {
+        Box(
+            Modifier
+                .width(140.dp)
+                .height(80.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(TvSurfaceHigh),
+        ) {
+            val art = bitmap
+            if (art != null) {
+                val programmeArt = program?.icon != null
+                Image(
+                    bitmap = art.asImageBitmap(),
+                    contentDescription = program?.title ?: channel?.name,
+                    contentScale = if (programmeArt) ContentScale.Crop else ContentScale.Fit,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .then(if (programmeArt) Modifier else Modifier.padding(6.dp)),
+                )
+            } else {
+                Box(
+                    Modifier.fillMaxSize().background(
+                        Brush.linearGradient(listOf(TvSurfaceHighest, TvSurface)),
+                    ),
+                )
+            }
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.verticalGradient(
+                            0f to Color.Black.copy(alpha = 0.55f),
+                            0.55f to Color.Transparent,
+                        ),
+                    ),
+            )
+            Text(
+                text = channel?.name.orEmpty(),
+                style = MaterialTheme.typography.labelMedium,
+                color = Color.White,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.align(Alignment.TopStart).padding(7.dp),
+            )
+        }
+
+        Spacer(Modifier.width(12.dp))
+
+        Column(Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.Top) {
+                Text(
+                    text = program?.title ?: "No guide data",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                IconButton(
+                    onClick = onToggleFavorite,
+                    modifier = Modifier.size(28.dp),
+                ) {
+                    val fav = channel?.favorite == true
+                    Icon(
+                        imageVector = if (fav) Icons.Filled.Star else Icons.Outlined.StarBorder,
+                        contentDescription = if (fav) "Remove favourite" else "Add favourite",
+                        tint = if (fav) MaterialTheme.colorScheme.secondary
+                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+
+            if (program != null) {
+                Spacer(Modifier.height(3.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = "${formatClock(program.start)} – ${formatClock(program.stop)}",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Box(
+                        Modifier
+                            .padding(horizontal = 8.dp)
+                            .width(16.dp)
+                            .height(1.dp)
+                            .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)),
+                    )
+                    Text(
+                        text = formatDuration(program.durationMinutes),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = buildString {
+                        append(channel?.name.orEmpty())
+                        channel?.groupTitle?.takeIf { it.isNotBlank() }?.let { append("  •  ").append(it) }
+                    },
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                program.description?.takeIf { it.isNotBlank() }?.let { description ->
+                    Spacer(Modifier.height(3.dp))
+                    Text(
+                        text = description,
+                        style = MaterialTheme.typography.bodyMedium.copy(fontSize = 11.5.sp),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            } else {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = "Attach an EPG source to see what's on now.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun GuideRow(
+    channel: Channel,
+    programs: List<Program>,
+    windowStart: Long,
+    now: Long,
+    selected: Boolean,
+    scrollState: androidx.compose.foundation.ScrollState,
+    onSelect: () -> Unit,
+    onPlay: () -> Unit,
+) {
+    Row(Modifier.fillMaxWidth().height(ROW_HEIGHT)) {
+        Row(
+            modifier = Modifier
+                .width(CHANNEL_COLUMN)
+                .fillMaxHeight()
+                .background(if (selected) TvSurfaceHigh else Color.Transparent)
+                .clickable(onClick = onSelect)
+                .padding(start = 8.dp, end = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = channel.channelNumber.toString(),
+                style = MaterialTheme.typography.labelMedium,
+                color = TvOnSurfaceVariant,
+                modifier = Modifier.width(20.dp),
+            )
+            ChannelLogo(url = channel.logoUrl, label = channel.name, size = 44.dp)
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = channel.name,
+                style = MaterialTheme.typography.bodyMedium.copy(fontSize = 12.5.sp),
+                color = if (selected) Color.White else MaterialTheme.colorScheme.onSurface,
+                fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (selected) {
+                Icon(
+                    imageVector = Icons.Filled.PlayArrow,
+                    contentDescription = null,
+                    tint = TvBlue,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+        }
+
+        Box(
+            Modifier
+                .fillMaxHeight()
+                .horizontalScroll(scrollState)
+                .width(totalGridWidth())
+                .clip(RoundedCornerShape(0.dp)),
+        ) {
+            if (programs.isEmpty()) {
+                Text(
+                    text = "No guide data",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = TvOnSurfaceVariant,
+                    modifier = Modifier.padding(start = 10.dp, top = 20.dp),
+                )
+            }
+
+            programs.forEach { program ->
+                val startMinutes = ((program.start - windowStart) / 60_000L).toInt()
+                val endMinutes = ((program.stop - windowStart) / 60_000L).toInt()
+                val visibleStart = startMinutes.coerceAtLeast(0)
+                val visibleEnd = endMinutes.coerceAtMost(WINDOW_MINUTES)
+                if (visibleEnd <= visibleStart) return@forEach
+
+                val live = program.isLiveAt(now)
+                val left = PX_PER_MINUTE * visibleStart + 2.dp
+                val width = (PX_PER_MINUTE * (visibleEnd - visibleStart) - 4.dp).coerceAtLeast(24.dp)
+
+                Box(
+                    Modifier
+                        .offset(x = left, y = 4.dp)
+                        .width(width)
+                        .height(ROW_HEIGHT - 8.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(
+                            when {
+                                live && selected -> TvBlue
+                                live -> TvSurfaceHigh
+                                else -> TvSurface
+                            },
+                        )
+                        .clickable(onClick = onPlay)
+                        .padding(horizontal = 8.dp, vertical = 8.dp),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    Text(
+                        text = program.title,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = if (live) Color.White else MaterialTheme.colorScheme.onSurface,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            nowMarker(now = now, windowStart = windowStart, showDot = false)
+        }
+    }
+}

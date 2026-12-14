@@ -1,0 +1,122 @@
+package com.letstv.app.data.remote
+
+import java.io.ByteArrayInputStream
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class M3uParserTest {
+
+    private val parser = M3uParser()
+
+    @Test
+    fun resolvesRelativeUrlsAgainstTheFinalRedirectUrl() {
+        val content = """
+            #EXTM3U
+            #KODIPROP:inputstream.adaptive.manifest_type=mpd
+            #EXTINF:-1 tvg-id="news" tvg-logo="logos/news.png" group-title="News;Local",News One
+            streams/news.m3u8|User-Agent=Test%20Agent&Referer=https%3A%2F%2Fexample.com%2F
+        """.trimIndent()
+
+        val channel = parser.parse(
+            content = content,
+            playlistId = "playlist",
+            baseUrl = "https://provider.example/live/list.m3u?token=hidden",
+        ).single()
+
+        assertEquals("News One", channel.name)
+        assertEquals("https://provider.example/live/streams/news.m3u8", channel.url)
+        assertEquals("https://provider.example/live/logos/news.png", channel.logoUrl)
+        assertEquals("News", channel.groupTitle)
+        assertEquals("mpd", channel.manifestType)
+        assertEquals("Test Agent", channel.headers["User-Agent"])
+        assertEquals("https://example.com/", channel.headers["Referer"])
+    }
+
+    @Test
+    fun acceptsUrlOnlyPlaylistsAndResolvesProtocolRelativeUrls() {
+        val content = """
+            #EXTM3U
+            //media.example/live/one.m3u8
+            https://other.example/two.m3u8
+        """.trimIndent()
+
+        val channels = parser.parse(
+            content = content,
+            playlistId = "playlist",
+            baseUrl = "https://provider.example/list.m3u",
+        )
+
+        assertEquals(2, channels.size)
+        assertEquals("https://media.example/live/one.m3u8", channels[0].url)
+        assertEquals("https://other.example/two.m3u8", channels[1].url)
+    }
+
+    @Test
+    fun keepsKodiPropertiesWhenTheyFollowExtInf() {
+        val content = """
+            #EXTM3U
+            #EXTINF:-1,Movie
+            #KODIPROP:inputstream.adaptive.license_type=clearkey
+            #KODIPROP:inputstream.adaptive.license_key=abc123
+            https://media.example/movie.mpd
+        """.trimIndent()
+
+        val channel = parser.parse(content, "playlist").single()
+
+        assertEquals("clearkey", channel.licenseType)
+        assertEquals("abc123", channel.licenseKey)
+    }
+
+    @Test
+    fun rejectsHlsMasterPlaylistWithAChannelSpecificMessage() {
+        val content = """
+            #EXTM3U
+            #EXT-X-STREAM-INF:BANDWIDTH=1200000
+            low/index.m3u8
+        """.trimIndent()
+
+        val error = assertThrows(M3uParseException::class.java) {
+            parser.parse(content, "playlist")
+        }
+
+        assertTrue(error.message.orEmpty().contains("HLS master playlist"))
+    }
+
+    @Test
+    fun rejectsHlsMediaPlaylistWithAChannelSpecificMessage() {
+        val content = """
+            #EXTM3U
+            #EXT-X-TARGETDURATION:10
+            #EXTINF:10.0,
+            segment-001.ts
+        """.trimIndent()
+
+        val error = assertThrows(M3uParseException::class.java) {
+            parser.parse(content, "playlist")
+        }
+
+        assertTrue(error.message.orEmpty().contains("HLS media playlist"))
+    }
+
+    @Test
+    fun rejectsFlaskHtmlResponse() {
+        val error = assertThrows(M3uParseException::class.java) {
+            parser.parse("<!doctype html><html><body>Login</body></html>", "playlist")
+        }
+
+        assertTrue(error.message.orEmpty().contains("HTML page"))
+    }
+
+    @Test
+    fun boundsAnUnterminatedLineInsteadOfBuildingAnUnboundedString() {
+        val payload = "#EXTM3U\n" + "x".repeat(1_048_577)
+
+        val error = assertThrows(M3uParseException::class.java) {
+            parser.parse(ByteArrayInputStream(payload.toByteArray()), "playlist")
+        }
+
+        assertTrue(error.message.orEmpty().contains("safety limit"))
+    }
+}

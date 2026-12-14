@@ -1,0 +1,537 @@
+package com.letstv.app.ui.screen
+
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.outlined.StarBorder
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.letstv.app.data.model.Channel
+import com.letstv.app.data.model.Program
+import com.letstv.app.di.AppModule
+import com.letstv.app.ui.components.ChannelLogo
+import com.letstv.app.ui.components.EmptyState
+import com.letstv.app.ui.components.GroupChips
+import com.letstv.app.ui.components.LiveBadge
+import com.letstv.app.ui.theme.TvBackground
+import com.letstv.app.ui.theme.TvGreen
+import com.letstv.app.ui.theme.TvLive
+import com.letstv.app.ui.theme.TvSurface
+import com.letstv.app.ui.util.formatDay
+import com.letstv.app.ui.util.formatRange
+import com.letstv.app.ui.util.formatRangeTerse
+import com.letstv.app.ui.util.startOfDay
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
+@Composable
+fun PlaylistDetailScreen(
+    playlistId: String,
+    onBack: () -> Unit,
+    onPlay: (String) -> Unit,
+    onGuide: () -> Unit,
+    onEpgSources: () -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+
+    var playlistName by remember { mutableStateOf("") }
+    var playlistUrl by remember { mutableStateOf("") }
+    var channels by remember { mutableStateOf<List<Channel>>(emptyList()) }
+    var groups by remember { mutableStateOf<List<String>>(emptyList()) }
+    var guideWindow by remember { mutableStateOf<Map<String, List<Program>>>(emptyMap()) }
+    var epgCount by remember { mutableStateOf(0) }
+    var loading by remember { mutableStateOf(true) }
+    var refreshing by remember { mutableStateOf(false) }
+    var query by remember { mutableStateOf("") }
+    var selectedGroup by remember { mutableStateOf<String?>(null) }
+    var menuOpen by remember { mutableStateOf(false) }
+    var confirmDelete by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var reloadToken by remember { mutableStateOf(0) }
+    var now by remember { mutableStateOf(System.currentTimeMillis()) }
+    var dayChannel by remember { mutableStateOf<Channel?>(null) }
+
+    // Now/next labels must roll over while the screen is open; the guide data itself is a forward
+    // window loaded once per visit.
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(60_000)
+            now = System.currentTimeMillis()
+        }
+    }
+
+    LaunchedEffect(playlistId, reloadToken) {
+        loading = true
+        withContext(Dispatchers.IO) {
+            val playlist = AppModule.playlists.playlist(playlistId)
+            val list = AppModule.playlists.channels(playlistId)
+            val anchor = System.currentTimeMillis()
+            val window = AppModule.epg.guide(
+                playlistId,
+                anchor - 3 * 60 * 60_000L,
+                anchor + 6 * 60 * 60_000L,
+            )
+
+            withContext(Dispatchers.Main) {
+                playlistName = playlist?.name ?: "Playlist"
+                playlistUrl = playlist?.url.orEmpty()
+                channels = list
+                groups = list.mapNotNull { it.groupTitle?.takeIf(String::isNotBlank) }.distinct().sorted()
+                guideWindow = window
+                now = anchor
+                epgCount = AppModule.epg.sources(playlistId).size
+                loading = false
+            }
+        }
+    }
+
+    val visible = remember(channels, query, selectedGroup) {
+        channels.asSequence()
+            .filter { channel ->
+                val groupOk = when (selectedGroup) {
+                    null -> true
+                    "__fav__" -> channel.favorite
+                    else -> channel.groupTitle == selectedGroup
+                }
+                val queryOk = query.isBlank() ||
+                    channel.name.contains(query, ignoreCase = true) ||
+                    channel.groupTitle?.contains(query, ignoreCase = true) == true
+                groupOk && queryOk
+            }
+            .toList()
+    }
+
+    Scaffold(
+        containerColor = TvBackground,
+        topBar = {
+            TopAppBar(
+                title = {
+                    Column {
+                        Text(playlistName, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(
+                            "${channels.size} channels · $epgCount EPG",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                    }
+                },
+                actions = {
+                    if (refreshing) {
+                        Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
+                            CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                        }
+                    } else {
+                        IconButton(onClick = {
+                            refreshing = true
+                            scope.launch {
+                                runCatching { AppModule.playlists.refresh(playlistId) }
+                                    .onFailure { error = it.message ?: "Refresh failed" }
+                                refreshing = false
+                                reloadToken++
+                            }
+                        }) {
+                            Icon(Icons.Filled.Refresh, contentDescription = "Refresh channels")
+                        }
+                    }
+                    Box {
+                        IconButton(onClick = { menuOpen = true }) {
+                            Icon(Icons.Filled.MoreVert, contentDescription = "More")
+                        }
+                        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                            DropdownMenuItem(
+                                text = { Text("EPG sources") },
+                                onClick = { menuOpen = false; onEpgSources() },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Delete playlist", color = MaterialTheme.colorScheme.error) },
+                                onClick = { menuOpen = false; confirmDelete = true },
+                            )
+                        }
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = TvBackground),
+            )
+        },
+    ) { padding ->
+        if (loading) {
+            Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator()
+            }
+            return@Scaffold
+        }
+
+        Column(Modifier.fillMaxSize().padding(padding)) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Button(onClick = onGuide, modifier = Modifier.weight(1f)) {
+                    Text("Guide")
+                }
+                OutlinedButton(onClick = onEpgSources, modifier = Modifier.weight(1f)) {
+                    Text("EPG · $epgCount")
+                }
+            }
+
+            OutlinedTextField(
+                value = query,
+                onValueChange = { query = it },
+                placeholder = { Text("Search channels") },
+                leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+                singleLine = true,
+                shape = RoundedCornerShape(12.dp),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+            )
+
+            Spacer(Modifier.height(6.dp))
+            GroupChips(
+                groups = groups,
+                selected = selectedGroup,
+                onSelected = { selectedGroup = it },
+            )
+            Spacer(Modifier.height(6.dp))
+
+            if (visible.isEmpty()) {
+                EmptyState(
+                    title = "No channels",
+                    message = if (channels.isEmpty()) {
+                        "This playlist returned no channels. Pull to refresh or check the subscription."
+                    } else {
+                        "Nothing matches that filter."
+                    },
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                        start = 8.dp, end = 8.dp, top = 4.dp, bottom = 24.dp,
+                    ),
+                ) {
+                    items(visible, key = { it.id }) { channel ->
+                        val programs = guideWindow[channel.guideKey].orEmpty()
+                        val nowPlaying = programs.firstOrNull { it.isLiveAt(now) }
+                        val nextPlaying = programs.firstOrNull {
+                            it.start >= (nowPlaying?.stop ?: now) && it.start > now
+                        } ?: programs.firstOrNull { it.start > now }
+                        ChannelRow(
+                            channel = channel,
+                            nowPlaying = nowPlaying,
+                            nextPlaying = nextPlaying,
+                            onClick = { onPlay(channel.id) },
+                            onLongClick = { dayChannel = channel },
+                            onToggleFavorite = {
+                                AppModule.playlists.setFavorite(playlistId, channel.id, !channel.favorite)
+                                channels = channels.map {
+                                    if (it.id == channel.id) it.copy(favorite = !it.favorite) else it
+                                }
+                            },
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    if (confirmDelete) {
+        AlertDialog(
+            onDismissRequest = { confirmDelete = false },
+            title = { Text("Delete playlist?") },
+            text = { Text("$playlistName and its channels will be removed. Guides shared with other playlists stay in the library.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    AppModule.playlists.delete(playlistId)
+                    confirmDelete = false
+                    onBack()
+                }) { Text("Delete", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } },
+        )
+    }
+
+    dayChannel?.let { target ->
+        ModalBottomSheet(
+            onDismissRequest = { dayChannel = null },
+            containerColor = TvSurface,
+        ) {
+            DayGuideSheet(playlistId = playlistId, channel = target)
+        }
+    }
+
+    error?.let {
+        AlertDialog(
+            onDismissRequest = { error = null },
+            title = { Text("Something went wrong") },
+            text = { Text(it) },
+            confirmButton = { TextButton(onClick = { error = null }) { Text("OK") } },
+        )
+    }
+}
+
+/** Full-day guide for one channel, loaded only when the sheet opens. */
+@Composable
+private fun DayGuideSheet(playlistId: String, channel: Channel) {
+    val dayStart = remember { startOfDay(System.currentTimeMillis()) }
+    val dayEnd = dayStart + 24 * 60 * 60_000L
+    var programs by remember(channel.id) { mutableStateOf<List<Program>?>(null) }
+
+    LaunchedEffect(channel.id) {
+        programs = withContext(Dispatchers.IO) {
+            AppModule.epg.guide(playlistId, dayStart, dayEnd)[channel.guideKey].orEmpty()
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp)
+            .padding(bottom = 24.dp),
+    ) {
+        Text(
+            text = channel.name,
+            style = MaterialTheme.typography.titleLarge,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+            text = formatDay(dayStart),
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(12.dp))
+
+        val loaded = programs
+        when {
+            loaded == null -> Box(
+                Modifier.fillMaxWidth().height(120.dp),
+                contentAlignment = Alignment.Center,
+            ) { CircularProgressIndicator() }
+
+            loaded.isEmpty() -> Text(
+                text = "No guide data for this channel today.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            else -> {
+                val now = System.currentTimeMillis()
+                LazyColumn(
+                    modifier = Modifier.fillMaxWidth().heightIn(max = 460.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    items(loaded) { program ->
+                        DayProgramRow(program = program, live = program.isLiveAt(now))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DayProgramRow(program: Program, live: Boolean) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (live) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f) else Color.Transparent)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = formatRange(program.start, program.stop),
+            style = MaterialTheme.typography.labelMedium,
+            color = if (live) TvGreen else MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.width(116.dp),
+            maxLines = 1,
+        )
+        Column(Modifier.weight(1f)) {
+            Text(
+                text = program.title,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = if (live) FontWeight.SemiBold else FontWeight.Normal,
+                color = if (live) Color.White else MaterialTheme.colorScheme.onSurface,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            program.description?.takeIf { it.isNotBlank() }?.let { description ->
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = description,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        if (live) {
+            Spacer(Modifier.width(8.dp))
+            LiveBadge()
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun ChannelRow(
+    channel: Channel,
+    nowPlaying: Program?,
+    nextPlaying: Program?,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+    onToggleFavorite: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+            .padding(horizontal = 8.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = channel.channelNumber.toString(),
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.width(22.dp),
+        )
+
+        ChannelLogo(url = channel.logoUrl, label = channel.name, size = 56.dp)
+
+        Spacer(Modifier.width(8.dp))
+
+        Column(Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = channel.name,
+                    style = MaterialTheme.typography.titleMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                if (nowPlaying != null) {
+                    Spacer(Modifier.width(8.dp))
+                    LiveBadge()
+                }
+            }
+
+            if (nowPlaying != null) {
+                EpgLine(label = "Now", program = nowPlaying, highlight = true)
+                nextPlaying?.let { EpgLine(label = "Next", program = it, highlight = false) }
+            } else {
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = channel.groupTitle.orEmpty().ifBlank { "No guide data" },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+
+        IconButton(onClick = onToggleFavorite, modifier = Modifier.size(40.dp)) {
+            Icon(
+                imageVector = if (channel.favorite) Icons.Filled.Star else Icons.Outlined.StarBorder,
+                contentDescription = if (channel.favorite) "Remove favourite" else "Add favourite",
+                tint = if (channel.favorite) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(20.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun EpgLine(label: String, program: Program, highlight: Boolean) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.padding(top = 2.dp),
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            color = if (highlight) TvLive else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f),
+            modifier = Modifier.width(26.dp),
+        )
+        Spacer(Modifier.width(4.dp))
+        Text(
+            text = program.title,
+            style = MaterialTheme.typography.bodyMedium,
+            color = if (highlight) TvGreen else MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Spacer(Modifier.width(4.dp))
+        Text(
+            text = formatRangeTerse(program.start, program.stop),
+            style = MaterialTheme.typography.labelMedium.copy(fontSize = 10.sp),
+            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f),
+            maxLines = 1,
+            modifier = Modifier.width(64.dp),
+        )
+    }
+}

@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="tv_background">#14181D</color>
+    <color name="tv_surface">#1B2027</color>
+    <color name="tv_accent">#2D7FF9</color>
+    <color name="tv_live">#EF4444</color>
+
+    <!-- legacy palette kept for launcher/icon resources -->
+    <color name="dark_background">#14181D</color>
+    <color name="dark_surface">#1B2027</color>
+    <color name="dark_surface_variant">#232A33</color>
+    <color name="dark_surface_elevated">#2C343F</color>
+
+    <color name="primary_accent">#22D3EE</color>
+    <color name="primary_container">#1F5FAE</color>
+    <color name="text_on_primary">#FFFFFF</color>
+
+    <color name="text_primary">#E8ECF1</color>
+    <color name="text_secondary">#97A2B0</color>
+    <color name="text_disabled">#5A6472</color>
+
+    <color name="playlist_card">#1B2027</color>
+    <color name="playlist_card_selected">#232A33</color>
+
+    <color name="divider">#2C343F</color>
+
+    <color name="epg_today">#2D7FF9</color>
+    <color name="epg_program_now">#1F5FAE</color>
+    <color name="epg_program_upcoming">#1B2027</color>
+    <color name="epg_program_past">#161A20</color>
+    <color name="epg_time_column">#1B2027</color>
+
+    <color name="player_control_bg">#CC000000</color>
+    <color name="player_control_icon">#FFFFFF</color>
+
+    <color name="error_red">#EF4444</color>
+    <color name="success_green">#3DD68C</color>
+    <color name="warning_amber">#F5A524</color>
+
+    <color name="channel_placeholder">#2C343F</color>
+</resources>

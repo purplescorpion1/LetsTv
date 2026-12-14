@@ -1,2 +1,42 @@
-# LetsTv
-Android IPTV Player App
+# LetsTv — IPTV Android app
+
+## Toolchain (pinned)
+- Gradle 9.9.4
+- Android Gradle Plugin 9.5.3
+- Kotlin 2.2.10
+- compileSdk / targetSdk: API 37
+- minSdk: API 31 (Android 12)
+- Media3 / ExoPlayer 1.11.1
+- Jetpack Compose BOM 2025.05.00
+- OkHttp 5.5.1
+- NextLib Media3 Extensions 1.11.1-0.19.0
+
+## Build
+Open the folder in Android Studio, then:
+1. Tools > SDK Manager → install Android SDK Platform 37 and Build-Tools 37.x.x
+2. Sync project with Gradle files
+3. Run on an Android 12+ device/emulator
+
+Command line:
+
+```powershell
+.\gradlew.bat :app:assembleDebug
+```
+
+## Features
+- Add M3U playlists from a URL or a local file (.m3u / .m3u8)
+- EPG via XMLTV (.xml or .gz gzip-compressed)
+- ExoPlayer playback: HLS, DASH, SmoothStreaming, RTSP, and progressive media
+- DRM: Widevine and ClearKey (license URL from playlist)
+- Adaptive-manifest MIME detection for extension-less streams
+- Protected-HLS companion discovery for incompatible SAMPLE-AES/FairPlay manifests
+- FFmpeg software-decoder fallback for audio, video, and bitmap subtitles
+- Kodi inputstream property compatibility, including request headers and forced manifest types
+- Atomic JSON-backed playlists/channels/EPG storage
+- TiviMate-inspired dark phone UI (Jetpack Compose Material 3)
+
+## Package
+`com.letstv.app`
+
+## Licence
+GPL-3.0. See [`LICENSE`](LICENSE) and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).

@@ -1,0 +1,56 @@
+package com.letstv.app.di
+
+import android.content.Context
+import com.letstv.app.data.local.AppStorage
+import com.letstv.app.data.remote.InMemoryCookieJar
+import com.letstv.app.data.remote.M3uParser
+import com.letstv.app.data.remote.PlaylistLoader
+import com.letstv.app.data.remote.XmltvParser
+import com.letstv.app.data.repository.EpgRepository
+import com.letstv.app.data.repository.PlaylistRepository
+import okhttp3.OkHttpClient
+import java.util.concurrent.TimeUnit
+
+/**
+ * Manual dependency graph. One process-wide instance, initialised from Application.onCreate().
+ * No annotation processing, no reflection — the whole graph is visible in one file.
+ */
+object AppModule {
+
+    private lateinit var appContext: Context
+    private lateinit var httpClient: OkHttpClient
+    private lateinit var loader: PlaylistLoader
+
+    lateinit var playlists: PlaylistRepository
+        private set
+    lateinit var epg: EpgRepository
+        private set
+
+    @Synchronized
+    fun init(context: Context) {
+        if (::playlists.isInitialized) return
+        appContext = context.applicationContext
+        AppStorage.init(appContext)
+
+        httpClient = OkHttpClient.Builder()
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(45, TimeUnit.SECONDS)
+            .writeTimeout(45, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .cookieJar(InMemoryCookieJar())
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build()
+
+        loader = PlaylistLoader(appContext, httpClient)
+        val m3uParser = M3uParser()
+        val xmltvParser = XmltvParser()
+
+        playlists = PlaylistRepository(loader, m3uParser)
+        epg = EpgRepository(loader, xmltvParser)
+    }
+
+    fun context(): Context = appContext
+
+    fun httpClient(): OkHttpClient = httpClient
+}
