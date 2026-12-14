@@ -2,6 +2,7 @@ package com.letstv.app.di
 
 import android.content.Context
 import com.letstv.app.data.local.AppStorage
+import com.letstv.app.data.local.PlayerPreferences
 import com.letstv.app.data.remote.InMemoryCookieJar
 import com.letstv.app.data.remote.M3uParser
 import com.letstv.app.data.remote.PlaylistLoader
@@ -26,11 +27,15 @@ object AppModule {
     lateinit var epg: EpgRepository
         private set
 
+    lateinit var playerPreferences: PlayerPreferences
+        private set
+
     @Synchronized
     fun init(context: Context) {
         if (::playlists.isInitialized) return
         appContext = context.applicationContext
         AppStorage.init(appContext)
+        playerPreferences = PlayerPreferences(appContext)
 
         httpClient = OkHttpClient.Builder()
             .connectTimeout(20, TimeUnit.SECONDS)

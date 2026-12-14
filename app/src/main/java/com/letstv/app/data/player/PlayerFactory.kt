@@ -10,6 +10,7 @@ import androidx.media3.common.DrmInitData
 import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.TrackSelectionParameters
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.ResolvingDataSource
@@ -27,6 +28,7 @@ import androidx.media3.exoplayer.drm.HttpMediaDrmCallback
 import androidx.media3.exoplayer.drm.LocalMediaDrmCallback
 import androidx.media3.exoplayer.drm.MediaDrmCallback
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.extractor.mp4.PsshAtomUtil
 import com.letstv.app.data.model.Channel
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.NextRenderersFactory
@@ -45,6 +47,9 @@ import java.util.UUID
 class ChannelPlayback internal constructor(
     val player: ExoPlayer,
     private val drmSessionManager: DrmSessionManager?,
+    val sourceUrl: String,
+    val playbackUrl: String,
+    val mimeType: String?,
 ) {
     fun release() {
         player.release()
@@ -83,6 +88,8 @@ object PlayerFactory {
         context: Context,
         channel: Channel,
         httpClient: OkHttpClient,
+        subtitlesEnabled: Boolean = false,
+        preferredSubtitleLanguage: String? = null,
     ): ChannelPlayback {
         val headers = mergedHeaders(channel)
         val userAgent = headers.entries
@@ -149,8 +156,28 @@ object PlayerFactory {
             // device cannot decode, so software fallback does not override a working hardware path.
             renderers.setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
 
+            // Highest supported quality is the default. Force-highest disables adaptive downgrade
+            // selection, so a variant playlist cannot quietly start on a low-bitrate rendition.
+            // Text tracks stay disabled until the viewer enables them; the preference is global and
+            // survives a channel change.
+            val initialTrackParameters = TrackSelectionParameters.Builder()
+                .setMaxVideoSize(Int.MAX_VALUE, Int.MAX_VALUE)
+                .setMaxVideoFrameRate(Int.MAX_VALUE)
+                .setMaxVideoBitrate(Int.MAX_VALUE)
+                .setForceLowestBitrate(false)
+                .setForceHighestSupportedBitrate(true)
+                .setSelectUndeterminedTextLanguage(true)
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, !subtitlesEnabled)
+                .apply {
+                    preferredSubtitleLanguage?.takeIf { it.isNotBlank() }
+                        ?.let(::setPreferredTextLanguage)
+                }
+                .build()
+            val trackSelector = DefaultTrackSelector(context, initialTrackParameters)
+
             val player = ExoPlayer.Builder(context, renderers)
                 .setMediaSourceFactory(mediaSourceFactory)
+                .setTrackSelector(trackSelector)
                 .setAudioAttributes(
                     AudioAttributes.Builder()
                         .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
@@ -162,7 +189,13 @@ object PlayerFactory {
                 .setHandleAudioBecomingNoisy(true)
                 .build()
             player.setMediaItem(item)
-            ChannelPlayback(player, drm?.manager)
+            ChannelPlayback(
+                player = player,
+                drmSessionManager = drm?.manager,
+                sourceUrl = channel.url,
+                playbackUrl = playbackUrl,
+                mimeType = mimeType,
+            )
         }
     }
 

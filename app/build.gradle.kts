@@ -13,8 +13,8 @@ android {
         applicationId = "com.letstv.app"
         minSdk = 31
         targetSdk = 37
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.0.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
             useSupportLibrary = true
@@ -62,6 +62,12 @@ android {
     lint {
         abortOnError = false
         checkReleaseBuilds = false
+    }
+
+    testOptions {
+        // Media3 constructs TrackGroup through android.text.TextUtils, which the plain JVM unit
+        // test runtime would otherwise reject as "not mocked". Defaults keep those calls benign.
+        unitTests.isReturnDefaultValues = true
     }
 }
 
