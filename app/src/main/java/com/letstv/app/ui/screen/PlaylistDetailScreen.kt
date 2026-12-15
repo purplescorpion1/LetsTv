@@ -149,7 +149,7 @@ fun PlaylistDetailScreen(
                 playlistName = playlist?.name ?: "Playlist"
                 playlistUrl = playlist?.url.orEmpty()
                 channels = list
-                groups = list.mapNotNull { it.groupTitle?.takeIf(String::isNotBlank) }.distinct().sorted()
+                groups = AppModule.playlists.groups(playlistId)
                 guideWindow = window
                 now = anchor
                 epgCount = sources.size

@@ -4,11 +4,17 @@ import com.letstv.app.data.local.AppStorage
 import com.letstv.app.data.model.Channel
 import com.letstv.app.data.model.EpgSource
 import com.letstv.app.data.model.Playlist
+import com.letstv.app.data.model.PlaylistOrder
 import com.letstv.app.data.model.Program
 import com.letstv.app.data.remote.M3uParser
 import com.letstv.app.data.remote.PlaylistLoader
 import com.letstv.app.data.remote.XmltvParser
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.Base64
 import java.util.UUID
+import javax.crypto.SecretKeyFactory
+import javax.crypto.spec.PBEKeySpec
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -36,13 +42,34 @@ class PlaylistRepository(
 
     fun playlist(id: String): Playlist? = AppStorage.loadPlaylists().firstOrNull { it.id == id }
 
-    fun channels(playlistId: String): List<Channel> =
-        AppStorage.loadChannels(playlistId).sortedWith(
-            compareBy<Channel> { it.channelNumber }.thenBy { it.name.lowercase() },
-        )
+    /**
+     * Channels in the order this playlist asks for. `AS_PLAYLIST` keeps the parser's own order
+     * (the order the entries first appear in the file); `ALPHABETICAL` sorts by display name.
+     */
+    fun channels(playlistId: String): List<Channel> {
+        val stored = AppStorage.loadChannels(playlistId)
+        return when (playlist(playlistId)?.channelOrder ?: PlaylistOrder.AS_PLAYLIST) {
+            PlaylistOrder.ALPHABETICAL -> stored.sortedWith(
+                compareBy<Channel> { it.name.lowercase() }.thenBy { it.channelNumber },
+            )
 
-    fun groups(playlistId: String): List<String> =
-        channels(playlistId).mapNotNull { it.groupTitle?.takeIf(String::isNotBlank) }.distinct().sorted()
+            PlaylistOrder.AS_PLAYLIST -> stored
+        }
+    }
+
+    /**
+     * Group names for the filter chips. `AS_PLAYLIST` follows the order the first channel of each
+     * group appears in the playlist file, independent of the current channel sort.
+     */
+    fun groups(playlistId: String): List<String> {
+        val firstAppearance = AppStorage.loadChannels(playlistId)
+            .mapNotNull { it.groupTitle?.takeIf(String::isNotBlank) }
+            .distinct()
+        return when (playlist(playlistId)?.groupOrder ?: PlaylistOrder.ALPHABETICAL) {
+            PlaylistOrder.ALPHABETICAL -> firstAppearance.sorted()
+            PlaylistOrder.AS_PLAYLIST -> firstAppearance
+        }
+    }
 
     suspend fun add(
         name: String,
@@ -93,6 +120,61 @@ class PlaylistRepository(
 
     fun delete(playlistId: String) = AppStorage.deletePlaylist(playlistId)
 
+    // ------------------------------------------------------- display preferences
+
+    fun setGroupOrder(playlistId: String, order: PlaylistOrder) {
+        val playlist = playlist(playlistId) ?: return
+        AppStorage.upsertPlaylist(playlist.copy(groupOrder = order))
+    }
+
+    fun setChannelOrder(playlistId: String, order: PlaylistOrder) {
+        val playlist = playlist(playlistId) ?: return
+        AppStorage.upsertPlaylist(playlist.copy(channelOrder = order))
+    }
+
+    // --------------------------------------------------------------- password
+
+    fun hasPassword(playlistId: String): Boolean =
+        playlist(playlistId)?.isPasswordProtected == true
+
+    /** Verifies a typed password against the stored salted hash. Never exposes the password. */
+    fun verifyPassword(playlistId: String, password: String): Boolean {
+        val playlist = playlist(playlistId) ?: return false
+        return verifyPassword(playlist, password)
+    }
+
+    /** Sets or replaces the password. Only the salt and hash are stored. */
+    fun setPassword(playlistId: String, password: String): Boolean {
+        if (password.isEmpty()) return false
+        val playlist = playlist(playlistId) ?: return false
+        val stored = PlaylistPassword.hash(password)
+        AppStorage.upsertPlaylist(
+            playlist.copy(passwordSalt = stored.salt, passwordHash = stored.hash),
+        )
+        return true
+    }
+
+    /** Require the current password before accepting a new one. */
+    fun changePassword(playlistId: String, currentPassword: String, newPassword: String): Boolean {
+        val playlist = playlist(playlistId) ?: return false
+        if (!verifyPassword(playlist, currentPassword)) return false
+        return setPassword(playlistId, newPassword)
+    }
+
+    /** Removes password protection; the current password must match first. */
+    fun removePassword(playlistId: String, currentPassword: String): Boolean {
+        val playlist = playlist(playlistId) ?: return false
+        if (!verifyPassword(playlist, currentPassword)) return false
+        AppStorage.upsertPlaylist(playlist.copy(passwordSalt = null, passwordHash = null))
+        return true
+    }
+
+    private fun verifyPassword(playlist: Playlist, password: String): Boolean {
+        val salt = playlist.passwordSalt ?: return false
+        val hash = playlist.passwordHash ?: return false
+        return PlaylistPassword.verify(password, salt, hash)
+    }
+
     fun setFavorite(playlistId: String, channelId: String, favorite: Boolean) =
         AppStorage.setFavorite(playlistId, channelId, favorite)
 
@@ -111,6 +193,45 @@ class PlaylistRepository(
 
 internal const val EPG_AUTO_REFRESH_INTERVAL_MS = 24L * 60L * 60L * 1_000L
 internal const val EPG_AUTO_REFRESH_WINDOW_MS = 6L * 60L * 60L * 1_000L
+
+/**
+ * Password hashing for per-playlist locks. A fresh 16-byte salt is drawn for every password and
+ * PBKDF2-HMAC-SHA256 stretches it into a 256-bit hash; only `salt` and `hash` (Base64) reach disk,
+ * so the original password can never be read back out of the playlist file.
+ */
+internal object PlaylistPassword {
+
+    private const val ITERATIONS = 120_000
+    private const val KEY_LENGTH_BITS = 256
+    private const val SALT_BYTES = 16
+
+    private val random = SecureRandom()
+
+    data class Stored(val salt: String, val hash: String)
+
+    fun hash(password: String): Stored {
+        val salt = ByteArray(SALT_BYTES).also(random::nextBytes)
+        return Stored(
+            salt = Base64.getEncoder().encodeToString(salt),
+            hash = Base64.getEncoder().encodeToString(derive(password, salt)),
+        )
+    }
+
+    fun verify(password: String, salt: String, hash: String): Boolean {
+        val saltBytes = runCatching { Base64.getDecoder().decode(salt) }.getOrNull() ?: return false
+        val expected = runCatching { Base64.getDecoder().decode(hash) }.getOrNull() ?: return false
+        if (saltBytes.isEmpty() || expected.isEmpty()) return false
+        val actual = derive(password, saltBytes)
+        return MessageDigest.isEqual(actual, expected)
+    }
+
+    private fun derive(password: String, salt: ByteArray): ByteArray {
+        val spec = PBEKeySpec(password.toCharArray(), salt, ITERATIONS, KEY_LENGTH_BITS)
+        return SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+            .generateSecret(spec)
+            .encoded
+    }
+}
 
 /**
  * Decides which linked EPG sources should refresh automatically when a playlist is opened:
