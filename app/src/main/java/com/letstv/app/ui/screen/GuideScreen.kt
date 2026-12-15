@@ -38,6 +38,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -92,10 +93,15 @@ fun GuideScreen(
     var now by remember { mutableStateOf(System.currentTimeMillis()) }
     var channels by remember { mutableStateOf<List<Channel>>(emptyList()) }
     var guide by remember { mutableStateOf<Map<String, List<Program>>>(emptyMap()) }
+    var linkedEpgIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var selectedChannelId by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(true) }
     var guideLoading by remember { mutableStateOf(true) }
     var userPicked by remember { mutableStateOf(false) }
+
+    val epgRevision by AppModule.epg.guideRevision.collectAsState()
+    val refreshingEpgIds by AppModule.epg.refreshingSourceIds.collectAsState()
+    val epgRefreshing = linkedEpgIds.any { it in refreshingEpgIds }
 
     val windowStart = remember(now) { startOfHour(now) }
     val windowEnd = windowStart + WINDOW_MINUTES * 60_000L
@@ -113,11 +119,23 @@ fun GuideScreen(
     LaunchedEffect(playlistId) {
         val list = withContext(Dispatchers.IO) { AppModule.playlists.channels(playlistId) }
         channels = list
-        if (selectedChannelId == null) selectedChannelId = list.firstOrNull()?.id
+        if (!userPicked) {
+            selectedChannelId = list.firstOrNull { ch ->
+                guide[ch.guideKey]?.any { it.isLiveAt(now) } == true
+            }?.id ?: selectedChannelId ?: list.firstOrNull()?.id
+        } else if (selectedChannelId == null) {
+            selectedChannelId = list.firstOrNull()?.id
+        }
         loading = false
     }
 
-    LaunchedEffect(playlistId, windowStart) {
+    LaunchedEffect(playlistId, epgRevision) {
+        linkedEpgIds = withContext(Dispatchers.IO) {
+            AppModule.epg.sources(playlistId).map { it.id }.toSet()
+        }
+    }
+
+    LaunchedEffect(playlistId, windowStart, epgRevision) {
         guideLoading = true
         val data = withContext(Dispatchers.IO) {
             AppModule.epg.guide(playlistId, windowStart, windowEnd)
@@ -150,10 +168,10 @@ fun GuideScreen(
                         Text(
                             text = buildString {
                                 append("${channels.size} channels")
-                                if (guideLoading) {
-                                    append(" · loading guide…")
-                                } else {
-                                    append(" · ${guide.values.sumOf { it.size }} programmes")
+                                when {
+                                    epgRefreshing -> append(" · updating guide…")
+                                    guideLoading -> append(" · loading guide…")
+                                    else -> append(" · ${guide.values.sumOf { it.size }} programmes")
                                 }
                             },
                             style = MaterialTheme.typography.labelMedium,

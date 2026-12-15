@@ -301,6 +301,12 @@ object AppStorage {
     }
 
     @Synchronized
+    fun hasPrograms(epgSourceId: String): Boolean {
+        val file = programsFile(epgSourceId)
+        return file.exists() && file.length() > 0L
+    }
+
+    @Synchronized
     fun deletePrograms(epgSourceId: String) {
         programsFile(epgSourceId).delete()
         programsIndexFile(epgSourceId).delete()
@@ -406,6 +412,54 @@ object AppStorage {
             }
         }
         builder.write(programsIndexFile(sourceId), file.length())
+    }
+
+    data class LibrarySnapshot(
+        val playlists: List<Playlist>,
+        val channelsByPlaylist: Map<String, List<Channel>>,
+        val epgSources: List<EpgSource>,
+    )
+
+    @Synchronized
+    fun exportLibraryData(): LibrarySnapshot {
+        val playlists = loadPlaylists()
+        val channelsByPlaylist = playlists.associate { it.id to loadChannels(it.id) }
+        val epgSources = loadEpgSources()
+        return LibrarySnapshot(
+            playlists = playlists,
+            channelsByPlaylist = channelsByPlaylist,
+            epgSources = epgSources,
+        )
+    }
+
+    @Synchronized
+    fun restoreLibraryData(snapshot: LibrarySnapshot) {
+        clearAll()
+        val validPlaylistIds = snapshot.playlists.map { it.id }.toSet()
+        val restoredPlaylists = snapshot.playlists.map { playlist ->
+            val channels = snapshot.channelsByPlaylist[playlist.id]
+            if (channels != null) {
+                saveChannels(playlist.id, channels)
+                playlist.copy(channelCount = channels.size)
+            } else {
+                playlist.copy(channelCount = 0)
+            }
+        }
+        savePlaylists(restoredPlaylists)
+        val restoredSources = snapshot.epgSources.mapNotNull { source ->
+            val linked = source.playlistIds.filter { it in validPlaylistIds }.distinct()
+            if (linked.isEmpty()) {
+                null
+            } else {
+                source.copy(
+                    playlistIds = linked,
+                    lastRefresh = 0L,
+                    programCount = 0,
+                    lastError = null,
+                )
+            }
+        }
+        saveEpgSources(restoredSources)
     }
 
     @Synchronized

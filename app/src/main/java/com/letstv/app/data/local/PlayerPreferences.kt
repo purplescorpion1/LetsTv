@@ -2,6 +2,13 @@ package com.letstv.app.data.local
 
 import android.content.Context
 
+/** Snapshot of all persisted player preferences for backup and restore. */
+data class PlayerSettingsSnapshot(
+    val subtitlesEnabled: Boolean = false,
+    val preferredSubtitleLanguage: String? = null,
+    val preferredSubtitleLabel: String? = null,
+)
+
 /**
  * Player-wide choices that must survive moving from one channel to the next.
  *
@@ -39,6 +46,20 @@ class PlayerPreferences(context: Context) {
     /** Disables subtitles globally without forgetting the last preferred track. */
     fun disableSubtitles() {
         prefs.edit().putBoolean(KEY_SUBTITLES_ENABLED, false).apply()
+    }
+
+    fun snapshot(): PlayerSettingsSnapshot = PlayerSettingsSnapshot(
+        subtitlesEnabled = subtitlesEnabled,
+        preferredSubtitleLanguage = preferredSubtitleLanguage,
+        preferredSubtitleLabel = preferredSubtitleLabel,
+    )
+
+    fun restore(snapshot: PlayerSettingsSnapshot) {
+        prefs.edit()
+            .putBoolean(KEY_SUBTITLES_ENABLED, snapshot.subtitlesEnabled)
+            .putOrRemove(KEY_SUBTITLE_LANGUAGE, snapshot.preferredSubtitleLanguage)
+            .putOrRemove(KEY_SUBTITLE_LABEL, snapshot.preferredSubtitleLabel)
+            .apply()
     }
 
     private fun android.content.SharedPreferences.Editor.putOrRemove(key: String, value: String?) =

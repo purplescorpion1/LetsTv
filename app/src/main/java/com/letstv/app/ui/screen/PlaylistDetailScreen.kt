@@ -45,10 +45,12 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -96,6 +98,7 @@ fun PlaylistDetailScreen(
     var groups by remember { mutableStateOf<List<String>>(emptyList()) }
     var guideWindow by remember { mutableStateOf<Map<String, List<Program>>>(emptyMap()) }
     var epgCount by remember { mutableStateOf(0) }
+    var linkedEpgIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var loading by remember { mutableStateOf(true) }
     var refreshing by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf("") }
@@ -106,13 +109,26 @@ fun PlaylistDetailScreen(
     var reloadToken by remember { mutableStateOf(0) }
     var now by remember { mutableStateOf(System.currentTimeMillis()) }
     var dayChannel by remember { mutableStateOf<Channel?>(null) }
+    var autoRefreshRequested by rememberSaveable(playlistId) { mutableStateOf(false) }
 
-    // Now/next labels must roll over while the screen is open; the guide data itself is a forward
-    // window loaded once per visit.
+    val epgRevision by AppModule.epg.guideRevision.collectAsState()
+    val refreshingEpgIds by AppModule.epg.refreshingSourceIds.collectAsState()
+    val epgRefreshing = linkedEpgIds.any { it in refreshingEpgIds }
+    var loadedEpgRevision by remember { mutableStateOf(epgRevision) }
+
+    // Now/next labels must roll over while the screen is open; the guide data itself reloads
+    // whenever an EPG refresh finishes or the user changes linked EPG sources.
     LaunchedEffect(Unit) {
         while (true) {
             delay(60_000)
             now = System.currentTimeMillis()
+        }
+    }
+
+    LaunchedEffect(playlistId) {
+        if (!autoRefreshRequested) {
+            autoRefreshRequested = true
+            AppModule.epg.autoRefreshIfNeeded(playlistId)
         }
     }
 
@@ -127,6 +143,7 @@ fun PlaylistDetailScreen(
                 anchor - 3 * 60 * 60_000L,
                 anchor + 6 * 60 * 60_000L,
             )
+            val sources = AppModule.epg.sources(playlistId)
 
             withContext(Dispatchers.Main) {
                 playlistName = playlist?.name ?: "Playlist"
@@ -135,8 +152,31 @@ fun PlaylistDetailScreen(
                 groups = list.mapNotNull { it.groupTitle?.takeIf(String::isNotBlank) }.distinct().sorted()
                 guideWindow = window
                 now = anchor
-                epgCount = AppModule.epg.sources(playlistId).size
+                epgCount = sources.size
+                linkedEpgIds = sources.map { it.id }.toSet()
+                loadedEpgRevision = epgRevision
                 loading = false
+            }
+        }
+    }
+
+    LaunchedEffect(playlistId, epgRevision) {
+        if (epgRevision == loadedEpgRevision) return@LaunchedEffect
+        withContext(Dispatchers.IO) {
+            val anchor = System.currentTimeMillis()
+            val window = AppModule.epg.guide(
+                playlistId,
+                anchor - 3 * 60 * 60_000L,
+                anchor + 6 * 60 * 60_000L,
+            )
+            val sources = AppModule.epg.sources(playlistId)
+
+            withContext(Dispatchers.Main) {
+                guideWindow = window
+                now = anchor
+                epgCount = sources.size
+                linkedEpgIds = sources.map { it.id }.toSet()
+                loadedEpgRevision = epgRevision
             }
         }
     }
@@ -165,7 +205,10 @@ fun PlaylistDetailScreen(
                     Column {
                         Text(playlistName, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text(
-                            "${channels.size} channels · $epgCount EPG",
+                            text = buildString {
+                                append("${channels.size} channels · $epgCount EPG")
+                                if (epgRefreshing) append(" · updating EPG…")
+                            },
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -335,9 +378,10 @@ fun PlaylistDetailScreen(
 private fun DayGuideSheet(playlistId: String, channel: Channel) {
     val dayStart = remember { startOfDay(System.currentTimeMillis()) }
     val dayEnd = dayStart + 24 * 60 * 60_000L
+    val epgRevision by AppModule.epg.guideRevision.collectAsState()
     var programs by remember(channel.id) { mutableStateOf<List<Program>?>(null) }
 
-    LaunchedEffect(channel.id) {
+    LaunchedEffect(channel.id, epgRevision) {
         programs = withContext(Dispatchers.IO) {
             AppModule.epg.guide(playlistId, dayStart, dayEnd)[channel.guideKey].orEmpty()
         }

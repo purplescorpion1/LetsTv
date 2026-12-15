@@ -51,6 +51,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import com.letstv.app.data.model.Playlist
 import com.letstv.app.di.AppModule
 import com.letstv.app.ui.components.EmptyState
@@ -77,6 +79,10 @@ fun HomeScreen(
     fun reload() {
         playlists = AppModule.playlists.playlists()
         epgCounts = playlists.associate { it.id to AppModule.epg.sources(it.id).size }
+    }
+
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        reload()
     }
 
     Scaffold(

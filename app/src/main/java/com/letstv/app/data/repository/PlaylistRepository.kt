@@ -9,6 +9,19 @@ import com.letstv.app.data.remote.M3uParser
 import com.letstv.app.data.remote.PlaylistLoader
 import com.letstv.app.data.remote.XmltvParser
 import java.util.UUID
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelChildren
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 
 /**
  * Playlist lifecycle: add → fetch → parse → store; refresh replaces the channel set wholesale.
@@ -96,6 +109,52 @@ class PlaylistRepository(
     }
 }
 
+internal const val EPG_AUTO_REFRESH_INTERVAL_MS = 24L * 60L * 60L * 1_000L
+internal const val EPG_AUTO_REFRESH_WINDOW_MS = 6L * 60L * 60L * 1_000L
+
+/**
+ * Decides which linked EPG sources should refresh automatically when a playlist is opened:
+ *  - if no channel in the playlist currently has guide data, every linked source (including shared
+ *    guides) is refreshed;
+ *  - otherwise, any source whose [EpgSource.lastRefresh] is missing or at least 24 hours old, or
+ *    which has no stored programmes yet, is refreshed.
+ */
+internal object EpgRefreshPolicy {
+
+    fun isStaleOrEmpty(
+        source: EpgSource,
+        now: Long,
+        hasStoredPrograms: Boolean,
+    ): Boolean {
+        if (source.lastRefresh <= 0L) return true
+        if (now - source.lastRefresh >= EPG_AUTO_REFRESH_INTERVAL_MS) return true
+        if (source.programCount <= 0 || !hasStoredPrograms) return true
+        return false
+    }
+
+    fun hasAnyChannelEpgData(
+        channels: List<Channel>,
+        guideWindow: Map<String, List<Program>>,
+        now: Long,
+    ): Boolean = channels.any { channel ->
+        guideWindow[channel.guideKey]?.any { it.stop > now } == true
+    }
+
+    fun sourcesToRefresh(
+        sources: List<EpgSource>,
+        channels: List<Channel>,
+        guideWindow: Map<String, List<Program>>,
+        now: Long,
+        hasStoredPrograms: (String) -> Boolean,
+    ): List<EpgSource> {
+        if (sources.isEmpty()) return emptyList()
+        if (channels.isNotEmpty() && !hasAnyChannelEpgData(channels, guideWindow, now)) {
+            return sources
+        }
+        return sources.filter { isStaleOrEmpty(it, now, hasStoredPrograms(it.id)) }
+    }
+}
+
 /**
  * EPG lifecycle over one global guide library. A source can serve several playlists; refreshing it
  * replaces only its own programmes, so one dead provider cannot wipe anybody's guide and a shared
@@ -104,7 +163,17 @@ class PlaylistRepository(
 class EpgRepository(
     private val loader: PlaylistLoader,
     private val xmltvParser: XmltvParser,
+    private val clock: () -> Long = System::currentTimeMillis,
 ) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val refreshLock = Any()
+    private val inFlightRefreshes = HashMap<String, Deferred<EpgSource>>()
+
+    private val _guideRevision = MutableStateFlow(0L)
+    val guideRevision: StateFlow<Long> = _guideRevision.asStateFlow()
+
+    private val _refreshingSourceIds = MutableStateFlow<Set<String>>(emptySet())
+    val refreshingSourceIds: StateFlow<Set<String>> = _refreshingSourceIds.asStateFlow()
 
     fun sources(playlistId: String): List<EpgSource> = AppStorage.sourcesForPlaylist(playlistId)
 
@@ -123,10 +192,23 @@ class EpgRepository(
             isLocal = isLocal,
         )
         AppStorage.upsertEpgSource(source)
+        _guideRevision.update { it + 1 }
         return refresh(source)
     }
 
     suspend fun refresh(source: EpgSource): EpgSource {
+        val deferred = synchronized(refreshLock) {
+            inFlightRefreshes[source.id] ?: scope.async {
+                runRefresh(source)
+            }.also { created ->
+                inFlightRefreshes[source.id] = created
+                _refreshingSourceIds.update { it + source.id }
+            }
+        }
+        return deferred.await()
+    }
+
+    private suspend fun runRefresh(source: EpgSource): EpgSource {
         return try {
             var first = true
             var count = 0
@@ -141,37 +223,82 @@ class EpgRepository(
             // A provider that returned an empty guide must not leave yesterday's programmes behind.
             if (first) AppStorage.deletePrograms(source.id)
             AppStorage.finishProgramIndex(source.id)
-            val updated = source.copy(
-                lastRefresh = System.currentTimeMillis(),
+            val latest = AppStorage.loadEpgSources().firstOrNull { it.id == source.id }
+            if (latest == null) {
+                AppStorage.deletePrograms(source.id)
+                return source
+            }
+            val updated = latest.copy(
+                lastRefresh = clock(),
                 programCount = count,
                 lastError = null,
             )
             AppStorage.upsertEpgSource(updated)
             updated
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             AppStorage.finishProgramIndex(source.id)
-            val failed = source.copy(lastError = e.message ?: "EPG refresh failed")
-            AppStorage.upsertEpgSource(failed)
+            val latest = AppStorage.loadEpgSources().firstOrNull { it.id == source.id }
+            if (latest != null) {
+                val failed = latest.copy(lastError = e.message ?: "EPG refresh failed")
+                AppStorage.upsertEpgSource(failed)
+            }
             throw e
+        } finally {
+            synchronized(refreshLock) {
+                inFlightRefreshes.remove(source.id)
+            }
+            _refreshingSourceIds.update { it - source.id }
+            _guideRevision.update { it + 1 }
+        }
+    }
+
+    /**
+     * Automatically refreshes any EPG linked to [playlistId] (including shared guides) if no
+     * channel currently has EPG data or if the source has not been refreshed within 24 hours.
+     */
+    fun autoRefreshIfNeeded(playlistId: String): Job = scope.launch {
+        val sources = sources(playlistId)
+        if (sources.isEmpty()) return@launch
+        val now = clock()
+        val channels = AppStorage.loadChannels(playlistId)
+        val currentGuide = AppStorage.loadGuideWindow(
+            playlistId,
+            now,
+            now + EPG_AUTO_REFRESH_WINDOW_MS,
+        )
+        val toRefresh = EpgRefreshPolicy.sourcesToRefresh(
+            sources = sources,
+            channels = channels,
+            guideWindow = currentGuide,
+            now = now,
+            hasStoredPrograms = AppStorage::hasPrograms,
+        )
+        toRefresh.forEach { source ->
+            runCatching { refresh(source) }
         }
     }
 
     /** Shows an existing guide in another playlist; nothing is downloaded again. */
     fun attach(sourceId: String, playlistId: String) {
         AppStorage.attachEpgSource(sourceId, playlistId)
+        _guideRevision.update { it + 1 }
     }
 
     /** Removes the guide from one playlist, deleting it only when no playlist is left. */
     fun detach(sourceId: String, playlistId: String) {
         AppStorage.detachEpgSource(sourceId, playlistId)
+        _guideRevision.update { it + 1 }
     }
 
     /**
      * Updates the single global source record. Every playlist linked to this EPG reads that same
      * record, so the new name is immediately visible everywhere the guide is attached.
      */
-    fun rename(source: EpgSource, newName: String) =
+    fun rename(source: EpgSource, newName: String) {
         AppStorage.upsertEpgSource(source.copy(name = newName.trim().ifBlank { source.name }))
+        _guideRevision.update { it + 1 }
+    }
 
     /**
      * Updates the single global source record. Every playlist linked to this EPG uses this URL for
@@ -186,9 +313,25 @@ class EpgRepository(
                 isLocal = trimmed.isLocalSourceUri(),
             ),
         )
+        _guideRevision.update { it + 1 }
     }
 
-    fun delete(source: EpgSource) = AppStorage.deleteEpgSource(source.id)
+    fun delete(source: EpgSource) {
+        AppStorage.deleteEpgSource(source.id)
+        _guideRevision.update { it + 1 }
+    }
+
+    fun cancelActiveRefreshes() {
+        scope.coroutineContext.cancelChildren()
+        synchronized(refreshLock) {
+            inFlightRefreshes.clear()
+        }
+        _refreshingSourceIds.value = emptySet()
+    }
+
+    fun notifyLibraryChanged() {
+        _guideRevision.update { it + 1 }
+    }
 
     fun guide(playlistId: String, from: Long, to: Long): Map<String, List<Program>> =
         AppStorage.loadGuideWindow(playlistId, from, to)

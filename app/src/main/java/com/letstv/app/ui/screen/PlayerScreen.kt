@@ -46,6 +46,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -169,19 +170,23 @@ fun PlayerScreen(
         revealControls()
     }
 
+    val epgRevision by AppModule.epg.guideRevision.collectAsState()
+
     LaunchedEffect(channelId) {
         channel = withContext(Dispatchers.IO) {
             AppModule.playlists.channels(playlistId).firstOrNull { it.id == channelId }
         }
-        val resolved = channel
-        if (resolved == null) {
+        if (channel == null) {
             error = "Channel not found in this playlist"
-        } else {
-            liveNow = withContext(Dispatchers.IO) {
-                val now = System.currentTimeMillis()
-                AppModule.epg.guide(playlistId, now - 60_000L, now + 60_000L)[resolved.guideKey]
-                    ?.any { it.isLiveAt(now) } == true
-            }
+        }
+    }
+
+    LaunchedEffect(channel?.id, epgRevision) {
+        val resolved = channel ?: return@LaunchedEffect
+        liveNow = withContext(Dispatchers.IO) {
+            val now = System.currentTimeMillis()
+            AppModule.epg.guide(playlistId, now - 60_000L, now + 60_000L)[resolved.guideKey]
+                ?.any { it.isLiveAt(now) } == true
         }
     }
 

@@ -1,0 +1,41 @@
+package com.letstv.app.ui.util
+
+import java.time.LocalDateTime
+import java.time.ZoneId
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class TimeTextTest {
+
+    @Test
+    fun formatRefreshTimeReturnsNeverWhenUnrefreshed() {
+        assertEquals("Never", formatRefreshTime(0L, nowMillis = 1_700_000_000_000L))
+    }
+
+    @Test
+    fun formatRefreshTimeFormatsSameDayWithTodayPrefix() {
+        val zone = ZoneId.systemDefault()
+        val now = LocalDateTime.of(2026, 12, 15, 18, 30).atZone(zone).toInstant().toEpochMilli()
+        val refreshed = LocalDateTime.of(2026, 12, 15, 9, 15).atZone(zone).toInstant().toEpochMilli()
+
+        val formatted = formatRefreshTime(refreshed, nowMillis = now)
+
+        assertTrue(formatted.startsWith("Today, "))
+        assertTrue(formatted.contains("9:15"))
+    }
+
+    @Test
+    fun formatRefreshTimeIncludesDateForPreviousDays() {
+        val zone = ZoneId.systemDefault()
+        val now = LocalDateTime.of(2026, 12, 15, 18, 30).atZone(zone).toInstant().toEpochMilli()
+        val refreshed = LocalDateTime.of(2026, 12, 13, 21, 5).atZone(zone).toInstant().toEpochMilli()
+
+        val formatted = formatRefreshTime(refreshed, nowMillis = now)
+
+        assertFalse(formatted.startsWith("Today"))
+        assertTrue(formatted.contains("2026"))
+        assertTrue(formatted.contains("9:05"))
+    }
+}

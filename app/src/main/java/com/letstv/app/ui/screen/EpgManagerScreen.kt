@@ -44,6 +44,8 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -64,6 +66,7 @@ import com.letstv.app.ui.theme.TvAmber
 import com.letstv.app.ui.theme.TvBackground
 import com.letstv.app.ui.theme.TvGreen
 import com.letstv.app.ui.util.formatAgo
+import com.letstv.app.ui.util.formatRefreshTime
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -78,7 +81,8 @@ fun EpgManagerScreen(
     // The guide library is global. Showing every source here makes it possible to inspect and edit
     // an EPG without first attaching it to this playlist.
     var sources by remember { mutableStateOf(AppModule.epg.allSources()) }
-    var refreshingId by remember { mutableStateOf<String?>(null) }
+    val guideRevision by AppModule.epg.guideRevision.collectAsState()
+    val refreshingIds by AppModule.epg.refreshingSourceIds.collectAsState()
     var showAdd by remember { mutableStateOf(false) }
     var renameTarget by remember { mutableStateOf<EpgSource?>(null) }
     var urlTarget by remember { mutableStateOf<EpgSource?>(null) }
@@ -87,6 +91,10 @@ fun EpgManagerScreen(
     var pendingFileUri by remember { mutableStateOf<String?>(null) }
 
     val attachedCount = sources.count { it.isLinkedTo(playlistId) }
+
+    LaunchedEffect(guideRevision) {
+        sources = AppModule.epg.allSources()
+    }
 
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri != null) {
@@ -151,14 +159,12 @@ fun EpgManagerScreen(
                     EpgSourceCard(
                         source = source,
                         linkedHere = source.isLinkedTo(playlistId),
-                        refreshing = refreshingId == source.id,
+                        refreshing = source.id in refreshingIds,
                         onRefresh = {
-                            if (refreshingId == null) {
-                                refreshingId = source.id
+                            if (source.id !in refreshingIds) {
                                 scope.launch {
                                     runCatching { AppModule.epg.refresh(source) }
                                         .onFailure { error = it.message ?: "EPG refresh failed" }
-                                    refreshingId = null
                                     reload()
                                 }
                             }
@@ -398,8 +404,6 @@ private fun EpgSourceCard(
             Text(
                 text = buildString {
                     append("${source.programCount} programmes")
-                    append(" · ")
-                    append(formatAgo(source.lastRefresh))
                     append(if (linkedHere) " · linked here" else " · not linked here")
                     if (source.playlistIds.size > 1) {
                         append(" · shared by ${source.playlistIds.size} playlists")
@@ -407,6 +411,22 @@ private fun EpgSourceCard(
                 },
                 style = MaterialTheme.typography.bodyMedium,
                 color = if (source.lastError != null) TvAmber else TvGreen,
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = buildString {
+                    append("Last refreshed: ")
+                    if (refreshing) {
+                        append("Refreshing…")
+                    } else {
+                        append(formatRefreshTime(source.lastRefresh))
+                        if (source.lastRefresh > 0L) {
+                            append(" (${formatAgo(source.lastRefresh)})")
+                        }
+                    }
+                },
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             source.lastError?.let {
                 Spacer(Modifier.height(2.dp))

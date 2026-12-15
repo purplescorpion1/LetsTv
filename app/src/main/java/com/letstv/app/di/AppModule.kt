@@ -2,6 +2,7 @@ package com.letstv.app.di
 
 import android.content.Context
 import com.letstv.app.data.local.AppStorage
+import com.letstv.app.data.local.BackupManager
 import com.letstv.app.data.local.PlayerPreferences
 import com.letstv.app.data.remote.InMemoryCookieJar
 import com.letstv.app.data.remote.M3uParser
@@ -29,6 +30,8 @@ object AppModule {
 
     lateinit var playerPreferences: PlayerPreferences
         private set
+    lateinit var backup: BackupManager
+        private set
 
     @Synchronized
     fun init(context: Context) {
@@ -53,6 +56,7 @@ object AppModule {
 
         playlists = PlaylistRepository(loader, m3uParser)
         epg = EpgRepository(loader, xmltvParser)
+        backup = BackupManager(appContext, epg, playerPreferences)
     }
 
     fun context(): Context = appContext

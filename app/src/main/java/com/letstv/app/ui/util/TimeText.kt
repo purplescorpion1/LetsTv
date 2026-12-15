@@ -12,6 +12,8 @@ private val minuteFmt: DateTimeFormatter = DateTimeFormatter.ofPattern("mm", Loc
 private val periodFmt: DateTimeFormatter = DateTimeFormatter.ofPattern("a", Locale.getDefault())
 private val hourFmt: DateTimeFormatter = DateTimeFormatter.ofPattern("hh:mm a", Locale.getDefault())
 private val dayFmt: DateTimeFormatter = DateTimeFormatter.ofPattern("EEE, MMM d", Locale.getDefault())
+private val refreshDateTimeFmt: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("MMM d, yyyy · h:mm a", Locale.getDefault())
 
 private fun zone(): ZoneId = ZoneId.systemDefault()
 
@@ -83,6 +85,17 @@ fun formatAgo(epochMillis: Long): String {
         minutes < 60 -> "$minutes min ago"
         minutes < 60 * 24 -> "${minutes / 60} h ago"
         else -> "${minutes / (60 * 24)} d ago"
+    }
+}
+
+fun formatRefreshTime(epochMillis: Long, nowMillis: Long = System.currentTimeMillis()): String {
+    if (epochMillis <= 0L) return "Never"
+    val instant = Instant.ofEpochMilli(epochMillis).atZone(zone())
+    val today = Instant.ofEpochMilli(nowMillis).atZone(zone()).toLocalDate()
+    return if (instant.toLocalDate() == today) {
+        "Today, ${instant.format(clockFmt)}"
+    } else {
+        instant.format(refreshDateTimeFmt)
     }
 }
 
