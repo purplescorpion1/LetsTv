@@ -3,6 +3,22 @@
 ## Disclaimer
 LetsTv is purley an IPTV player and does not include or provide any streams nor is it associated with any provider that does.
 
+## Screenshots
+<img src="/preview/1.png" alt="drawing" width="200"/><img src="/preview/2.png" alt="drawing" width="200"/><img src="/preview/3.png" alt="drawing" width="200"/>
+
+## Features
+- Add M3U playlists from a URL or a local file (.m3u / .m3u8)
+- EPG via XMLTV (.xml or .gz gzip-compressed)
+- ExoPlayer playback: HLS, DASH, SmoothStreaming, RTSP, and progressive media
+- DRM: Widevine and ClearKey (license URL from playlist)
+- Adaptive-manifest MIME detection for extension-less streams
+- Protected-HLS companion discovery for incompatible SAMPLE-AES/FairPlay manifests
+- FFmpeg software-decoder fallback for audio, video, and bitmap subtitles
+- Kodi inputstream property compatibility, including request headers and forced manifest types
+- Atomic JSON-backed playlists/channels/EPG storage
+- Dark phone UI (Jetpack Compose Material 3)
+- Backup and Restore app settings to/from exported file
+
 ## Toolchain (pinned)
 - Gradle 9.9.4
 - Android Gradle Plugin 9.5.3
@@ -25,18 +41,6 @@ Command line:
 ```powershell
 .\gradlew.bat :app:assembleDebug
 ```
-
-## Features
-- Add M3U playlists from a URL or a local file (.m3u / .m3u8)
-- EPG via XMLTV (.xml or .gz gzip-compressed)
-- ExoPlayer playback: HLS, DASH, SmoothStreaming, RTSP, and progressive media
-- DRM: Widevine and ClearKey (license URL from playlist)
-- Adaptive-manifest MIME detection for extension-less streams
-- Protected-HLS companion discovery for incompatible SAMPLE-AES/FairPlay manifests
-- FFmpeg software-decoder fallback for audio, video, and bitmap subtitles
-- Kodi inputstream property compatibility, including request headers and forced manifest types
-- Atomic JSON-backed playlists/channels/EPG storage
-- Dark phone UI (Jetpack Compose Material 3)
 
 ## Package
 `com.letstv.app`
