@@ -1,7 +1,7 @@
 # LetsTv — IPTV Android app
 
 ## Disclaimer
-LetsTv is purley an IPTV player and does not include or provide any streams nor is it associated with any provider that does.
+LetsTv is purely an IPTV player and does not include or provide any streams nor is it associated with any provider that does.
 
 ## Screenshots
 <img src="/preview/1.png" alt="drawing" width="200"/><img src="/preview/2.png" alt="drawing" width="200"/><img src="/preview/3.png" alt="drawing" width="200"/>
