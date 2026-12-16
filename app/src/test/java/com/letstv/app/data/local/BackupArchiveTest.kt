@@ -3,6 +3,7 @@ package com.letstv.app.data.local
 import com.letstv.app.data.model.Channel
 import com.letstv.app.data.model.EpgSource
 import com.letstv.app.data.model.Playlist
+import com.letstv.app.data.model.PlaylistKind
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -111,6 +112,40 @@ class BackupArchiveTest {
         assertEquals(original.playlists, restored.playlists)
         assertEquals(original.channelsByPlaylist, restored.channelsByPlaylist)
         assertEquals(original.epgSources, restored.epgSources)
+    }
+
+    @Test
+    fun roundTripsXtreamPlaylistCredentials() {
+        val xtream = Playlist(
+            id = "x1",
+            name = "Panel",
+            url = "http://panel.example.com:8080",
+            channelCount = 3,
+            kind = PlaylistKind.XTREAM,
+            xtreamServer = "http://panel.example.com:8080",
+            xtreamUsername = "alice",
+            xtreamPassword = "s3cret",
+        )
+        val payload = BackupPayload(
+            playlists = listOf(xtream),
+            epgSources = listOf(
+                EpgSource(
+                    id = "e-xtream",
+                    name = "Panel EPG",
+                    url = "http://panel.example.com:8080/xmltv.php?username=alice&password=s3cret",
+                    playlistIds = listOf("x1"),
+                ),
+            ),
+        )
+
+        val zipped = ByteArrayOutputStream().use { out ->
+            BackupArchive.writeZip(payload, out)
+            out.toByteArray()
+        }
+        val restored = BackupArchive.readZip(ByteArrayInputStream(zipped))
+
+        assertEquals(listOf(xtream), restored.playlists)
+        assertEquals(payload.epgSources, restored.epgSources)
     }
 
     @Test

@@ -3,6 +3,7 @@ package com.letstv.app.data.local
 import com.letstv.app.data.model.Channel
 import com.letstv.app.data.model.EpgSource
 import com.letstv.app.data.model.Playlist
+import com.letstv.app.data.model.PlaylistKind
 import com.letstv.app.data.model.PlaylistOrder
 import com.letstv.app.data.model.Program
 import org.json.JSONArray
@@ -29,6 +30,10 @@ internal object JsonCodec {
         put("channelOrder", p.channelOrder.name)
         put("passwordSalt", p.passwordSalt ?: JSONObject.NULL)
         put("passwordHash", p.passwordHash ?: JSONObject.NULL)
+        put("kind", p.kind.name)
+        put("xtreamServer", p.xtreamServer ?: JSONObject.NULL)
+        put("xtreamUsername", p.xtreamUsername ?: JSONObject.NULL)
+        put("xtreamPassword", p.xtreamPassword ?: JSONObject.NULL)
     }
 
     fun playlistFromJson(o: JSONObject): Playlist = Playlist(
@@ -48,11 +53,18 @@ internal object JsonCodec {
             .toPlaylistOrder(PlaylistOrder.AS_PLAYLIST),
         passwordSalt = o.optNullableString("passwordSalt"),
         passwordHash = o.optNullableString("passwordHash"),
+        kind = o.optString("kind").toPlaylistKind(PlaylistKind.M3U),
+        xtreamServer = o.optNullableString("xtreamServer"),
+        xtreamUsername = o.optNullableString("xtreamUsername"),
+        xtreamPassword = o.optNullableString("xtreamPassword"),
     )
 
     /** Unknown or missing names fall back to the playlist defaults; old files stay readable. */
     private fun String.toPlaylistOrder(fallback: PlaylistOrder): PlaylistOrder =
         PlaylistOrder.entries.firstOrNull { it.name == this } ?: fallback
+
+    private fun String.toPlaylistKind(fallback: PlaylistKind): PlaylistKind =
+        PlaylistKind.entries.firstOrNull { it.name == this } ?: fallback
 
     fun channelToJson(c: Channel): JSONObject = JSONObject().apply {
         put("id", c.id)

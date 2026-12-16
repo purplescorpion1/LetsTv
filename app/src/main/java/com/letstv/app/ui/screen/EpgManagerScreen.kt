@@ -60,6 +60,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.letstv.app.data.model.EpgSource
+import com.letstv.app.data.remote.XtreamCodes
 import com.letstv.app.di.AppModule
 import com.letstv.app.ui.components.EmptyState
 import com.letstv.app.ui.theme.TvAmber
@@ -434,7 +435,7 @@ private fun EpgSourceCard(
             }
             Spacer(Modifier.height(3.dp))
             Text(
-                source.url,
+                XtreamCodes.redact(source.url),
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
                 maxLines = 1,

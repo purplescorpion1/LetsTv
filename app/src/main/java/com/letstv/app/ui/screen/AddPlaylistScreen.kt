@@ -29,6 +29,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
@@ -42,7 +45,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.letstv.app.data.model.EpgSource
@@ -51,6 +56,8 @@ import com.letstv.app.ui.theme.TvBackground
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+private enum class AddMode { M3U, XTREAM }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -61,10 +68,14 @@ fun AddPlaylistScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
+    var mode by remember { mutableStateOf(AddMode.M3U) }
     var name by remember { mutableStateOf("") }
     var url by remember { mutableStateOf("") }
     var epgUrl by remember { mutableStateOf("") }
     var isLocal by remember { mutableStateOf(false) }
+    var server by remember { mutableStateOf("") }
+    var username by remember { mutableStateOf("") }
+    var password by remember { mutableStateOf("") }
     var existingSources by remember { mutableStateOf<List<EpgSource>>(emptyList()) }
     var selectedSourceId by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
@@ -115,89 +126,163 @@ fun AddPlaylistScreen(
                 .padding(horizontal = 20.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            Text(
-                text = "Paste an M3U / M3U8 link, or pick a playlist file from this device.",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-
-            OutlinedTextField(
-                value = name,
-                onValueChange = { name = it },
-                label = { Text("Name") },
-                placeholder = { Text("My IPTV") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
-
-            OutlinedTextField(
-                value = url,
-                onValueChange = {
-                    url = it
-                    if (!it.startsWith("content://")) isLocal = false
-                },
-                label = { Text(if (isLocal) "File URI" else "Playlist URL") },
-                placeholder = { Text("https://example.com/playlist.m3u") },
-                singleLine = true,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-                modifier = Modifier.fillMaxWidth(),
-            )
-
-            OutlinedButton(
-                onClick = { filePicker.launch(arrayOf("*/*")) },
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Text("Pick playlist file…")
-            }
-
-            if (existingSources.isNotEmpty()) {
-                Text(
-                    text = "Guide",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    FilterChip(
-                        selected = selectedSourceId == null,
-                        onClick = { selectedSourceId = null },
-                        label = { Text("New guide") },
+            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                AddMode.entries.forEachIndexed { index, item ->
+                    SegmentedButton(
+                        selected = mode == item,
+                        onClick = {
+                            if (!busy && mode != item) {
+                                mode = item
+                                error = null
+                            }
+                        },
+                        shape = SegmentedButtonDefaults.itemShape(
+                            index = index,
+                            count = AddMode.entries.size,
+                        ),
+                        label = {
+                            Text(if (item == AddMode.M3U) "M3U / URL" else "Xtream Codes")
+                        },
                     )
-                    existingSources.forEach { source ->
-                        FilterChip(
-                            selected = selectedSourceId == source.id,
-                            onClick = { selectedSourceId = source.id },
-                            label = {
-                                Text(
-                                    text = source.name,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            },
-                        )
-                    }
                 }
             }
 
-            val reusedSource = existingSources.firstOrNull { it.id == selectedSourceId }
-            if (reusedSource == null) {
-                OutlinedTextField(
-                    value = epgUrl,
-                    onValueChange = { epgUrl = it },
-                    label = { Text("EPG URL (optional)") },
-                    placeholder = { Text("https://example.com/guide.xml.gz") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            } else {
-                Text(
-                    text = "Reuses “${reusedSource.name}” — ${reusedSource.programCount} programmes already downloaded. Nothing extra to fetch.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+            when (mode) {
+                AddMode.M3U -> {
+                    Text(
+                        text = "Paste an M3U / M3U8 link, or pick a playlist file from this device.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+
+                    OutlinedTextField(
+                        value = name,
+                        onValueChange = { name = it },
+                        label = { Text("Name") },
+                        placeholder = { Text("My IPTV") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
+                    OutlinedTextField(
+                        value = url,
+                        onValueChange = {
+                            url = it
+                            if (!it.startsWith("content://")) isLocal = false
+                        },
+                        label = { Text(if (isLocal) "File URI" else "Playlist URL") },
+                        placeholder = { Text("https://example.com/playlist.m3u") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
+                    OutlinedButton(
+                        onClick = { filePicker.launch(arrayOf("*/*")) },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Pick playlist file…")
+                    }
+
+                    if (existingSources.isNotEmpty()) {
+                        Text(
+                            text = "Guide",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            FilterChip(
+                                selected = selectedSourceId == null,
+                                onClick = { selectedSourceId = null },
+                                label = { Text("New guide") },
+                            )
+                            existingSources.forEach { source ->
+                                FilterChip(
+                                    selected = selectedSourceId == source.id,
+                                    onClick = { selectedSourceId = source.id },
+                                    label = {
+                                        Text(
+                                            text = source.name,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    },
+                                )
+                            }
+                        }
+                    }
+
+                    val reusedSource = existingSources.firstOrNull { it.id == selectedSourceId }
+                    if (reusedSource == null) {
+                        OutlinedTextField(
+                            value = epgUrl,
+                            onValueChange = { epgUrl = it },
+                            label = { Text("EPG URL (optional)") },
+                            placeholder = { Text("https://example.com/guide.xml.gz") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    } else {
+                        Text(
+                            text = "Reuses “${reusedSource.name}” — ${reusedSource.programCount} programmes already downloaded. Nothing extra to fetch.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+
+                AddMode.XTREAM -> {
+                    Text(
+                        text = "Sign in with an Xtream Codes account. Its live channels and the Xtream EPG are fetched and linked automatically.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+
+                    OutlinedTextField(
+                        value = name,
+                        onValueChange = { name = it },
+                        label = { Text("Name (optional)") },
+                        placeholder = { Text("My Xtream") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
+                    OutlinedTextField(
+                        value = server,
+                        onValueChange = { server = it },
+                        label = { Text("Server address") },
+                        placeholder = { Text("http://example.com:8080") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
+                    OutlinedTextField(
+                        value = username,
+                        onValueChange = { username = it },
+                        label = { Text("Username") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
+                    OutlinedTextField(
+                        value = password,
+                        onValueChange = { password = it },
+                        label = { Text("Password") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Password,
+                            imeAction = ImeAction.Done,
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
             }
 
             error?.let {
@@ -208,42 +293,71 @@ fun AddPlaylistScreen(
 
             Button(
                 onClick = {
-                    if (url.isBlank()) {
-                        error = "Add a playlist URL or pick a file first"
-                        return@Button
-                    }
-                    busy = true
-                    error = null
-                    scope.launch {
-                        runCatching {
-                            val reuseId = selectedSourceId
-                            val playlist = AppModule.playlists.add(
-                                name = name,
-                                url = url,
-                                isLocal = isLocal,
-                                epgUrl = if (reuseId == null) epgUrl.takeIf { it.isNotBlank() } else null,
-                            )
-                            if (reuseId != null) {
-                                withContext(Dispatchers.IO) { AppModule.epg.attach(reuseId, playlist.id) }
-                            } else {
-                                epgUrl.takeIf { it.isNotBlank() }?.let { guide ->
-                                    runCatching {
-                                        AppModule.epg.add(
-                                            playlistId = playlist.id,
-                                            name = "Guide",
-                                            url = guide,
-                                            isLocal = false,
-                                        )
+                    when (mode) {
+                        AddMode.M3U -> {
+                            if (url.isBlank()) {
+                                error = "Add a playlist URL or pick a file first"
+                                return@Button
+                            }
+                            busy = true
+                            error = null
+                            scope.launch {
+                                runCatching {
+                                    val reuseId = selectedSourceId
+                                    val playlist = AppModule.playlists.add(
+                                        name = name,
+                                        url = url,
+                                        isLocal = isLocal,
+                                        epgUrl = if (reuseId == null) epgUrl.takeIf { it.isNotBlank() } else null,
+                                    )
+                                    if (reuseId != null) {
+                                        withContext(Dispatchers.IO) { AppModule.epg.attach(reuseId, playlist.id) }
+                                    } else {
+                                        epgUrl.takeIf { it.isNotBlank() }?.let { guide ->
+                                            runCatching {
+                                                AppModule.epg.add(
+                                                    playlistId = playlist.id,
+                                                    name = "Guide",
+                                                    url = guide,
+                                                    isLocal = false,
+                                                )
+                                            }
+                                        }
                                     }
+                                    playlist.id
+                                }.onSuccess { id ->
+                                    busy = false
+                                    onCreated(id)
+                                }.onFailure {
+                                    busy = false
+                                    error = it.message ?: "Couldn't load the playlist"
                                 }
                             }
-                            playlist.id
-                        }.onSuccess { id ->
-                            busy = false
-                            onCreated(id)
-                        }.onFailure {
-                            busy = false
-                            error = it.message ?: "Couldn't load the playlist"
+                        }
+
+                        AddMode.XTREAM -> {
+                            if (server.isBlank() || username.isBlank() || password.isBlank()) {
+                                error = "Add the server address, username and password first"
+                                return@Button
+                            }
+                            busy = true
+                            error = null
+                            scope.launch {
+                                runCatching {
+                                    AppModule.playlists.addXtream(
+                                        name = name,
+                                        serverAddress = server,
+                                        username = username,
+                                        password = password,
+                                    ).id
+                                }.onSuccess { id ->
+                                    busy = false
+                                    onCreated(id)
+                                }.onFailure {
+                                    busy = false
+                                    error = it.message ?: "Couldn't load the Xtream account"
+                                }
+                            }
                         }
                     }
                 },
@@ -257,7 +371,7 @@ fun AddPlaylistScreen(
                         color = MaterialTheme.colorScheme.onPrimary,
                     )
                     Spacer(Modifier.size(10.dp))
-                    Text("Loading channels…")
+                    Text(if (mode == AddMode.XTREAM) "Loading Xtream account…" else "Loading channels…")
                 } else {
                     Text("Add playlist")
                 }

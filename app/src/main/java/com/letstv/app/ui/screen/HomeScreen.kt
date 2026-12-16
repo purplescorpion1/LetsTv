@@ -149,7 +149,7 @@ fun HomeScreen(
             if (playlists.isEmpty()) {
                 EmptyState(
                     title = "No playlists yet",
-                    message = "Add an M3U link or pick a local playlist file to start watching.",
+                    message = "Add an M3U link, a local playlist file, or an Xtream Codes account to start watching.",
                     actionLabel = "Add playlist",
                     onAction = onAddPlaylist,
                     modifier = Modifier.fillMaxSize(),
@@ -221,37 +221,48 @@ fun HomeScreen(
     }
 
     urlTarget?.let { target ->
-        var value by remember(target.id) { mutableStateOf(target.url) }
-        AlertDialog(
-            onDismissRequest = { urlTarget = null },
-            title = { Text("Change playlist URL") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = value,
-                        onValueChange = { value = it },
-                        singleLine = true,
-                        label = { Text("Playlist URL or file URI") },
-                    )
-                    Text(
-                        text = "The next refresh loads channels from this URL. Cached channels stay available until then.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            },
-            confirmButton = {
-                TextButton(
-                    enabled = value.isNotBlank(),
-                    onClick = {
-                        AppModule.playlists.changeUrl(target, value)
-                        urlTarget = null
-                        reload()
-                    },
-                ) { Text("Save") }
-            },
-            dismissButton = { TextButton(onClick = { urlTarget = null }) { Text("Cancel") } },
-        )
+        if (target.isXtream) {
+            XtreamAccountDialog(
+                playlist = target,
+                onDismiss = { urlTarget = null },
+                onSaved = {
+                    urlTarget = null
+                    reload()
+                },
+            )
+        } else {
+            var value by remember(target.id) { mutableStateOf(target.url) }
+            AlertDialog(
+                onDismissRequest = { urlTarget = null },
+                title = { Text("Change playlist URL") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = value,
+                            onValueChange = { value = it },
+                            singleLine = true,
+                            label = { Text("Playlist URL or file URI") },
+                        )
+                        Text(
+                            text = "The next refresh loads channels from this URL. Cached channels stay available until then.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                },
+                confirmButton = {
+                    TextButton(
+                        enabled = value.isNotBlank(),
+                        onClick = {
+                            AppModule.playlists.changeUrl(target, value)
+                            urlTarget = null
+                            reload()
+                        },
+                    ) { Text("Save") }
+                },
+                dismissButton = { TextButton(onClick = { urlTarget = null }) { Text("Cancel") } },
+            )
+        }
     }
 
     deleteTarget?.let { target ->
@@ -356,6 +367,7 @@ private fun PlaylistCard(
                 text = buildString {
                     append("${playlist.channelCount} channels")
                     if (epgCount > 0) append(" · $epgCount EPG")
+                    if (playlist.isXtream) append(" · Xtream")
                     if (playlist.isLocal) append(" · local file")
                 },
                 style = MaterialTheme.typography.bodyMedium,
@@ -393,7 +405,7 @@ private fun PlaylistCard(
                     onClick = { menuOpen = false; onRename() },
                 )
                 DropdownMenuItem(
-                    text = { Text("Change URL") },
+                    text = { Text(if (playlist.isXtream) "Xtream account" else "Change URL") },
                     leadingIcon = { Icon(Icons.Default.Link, contentDescription = null) },
                     onClick = { menuOpen = false; onChangeUrl() },
                 )
@@ -409,6 +421,72 @@ private fun PlaylistCard(
             }
         }
     }
+}
+
+@Composable
+private fun XtreamAccountDialog(
+    playlist: Playlist,
+    onDismiss: () -> Unit,
+    onSaved: () -> Unit,
+) {
+    var server by remember(playlist.id) { mutableStateOf(playlist.xtreamServer ?: playlist.url) }
+    var username by remember(playlist.id) { mutableStateOf(playlist.xtreamUsername.orEmpty()) }
+    var password by remember(playlist.id) { mutableStateOf(playlist.xtreamPassword.orEmpty()) }
+    var error by remember(playlist.id) { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Xtream account") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = server,
+                    onValueChange = { server = it },
+                    singleLine = true,
+                    label = { Text("Server address") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                )
+                OutlinedTextField(
+                    value = username,
+                    onValueChange = { username = it },
+                    singleLine = true,
+                    label = { Text("Username") },
+                )
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = { password = it },
+                    singleLine = true,
+                    label = { Text("Password") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                )
+                error?.let {
+                    Text(
+                        text = it,
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+                Text(
+                    text = "The next refresh signs in with these details. The linked Xtream guide URL is updated too.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = server.isNotBlank() && username.isNotBlank() && password.isNotBlank(),
+                onClick = {
+                    runCatching {
+                        AppModule.playlists.changeXtream(playlist, server, username, password)
+                    }.onSuccess { onSaved() }
+                        .onFailure { error = it.message ?: "Couldn't save the Xtream account" }
+                },
+            ) { Text("Save") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
 }
 
 private fun initials(name: String): String {

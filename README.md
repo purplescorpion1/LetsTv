@@ -8,6 +8,7 @@ LetsTv is purely an IPTV player and does not include or provide any streams nor 
 
 ## Features
 - Add M3U playlists from a URL or a local file (.m3u / .m3u8)
+- Add Xtream Codes accounts (server + username + password); live channels and the account XMLTV EPG are fetched and linked automatically
 - EPG via XMLTV (.xml or .gz gzip-compressed)
 - ExoPlayer playback: HLS, DASH, SmoothStreaming, RTSP, and progressive media
 - DRM: Widevine and ClearKey (license URL from playlist)

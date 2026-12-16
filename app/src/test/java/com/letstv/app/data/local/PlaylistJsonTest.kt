@@ -1,11 +1,13 @@
 package com.letstv.app.data.local
 
 import com.letstv.app.data.model.Playlist
+import com.letstv.app.data.model.PlaylistKind
 import com.letstv.app.data.model.PlaylistOrder
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PlaylistJsonTest {
@@ -44,7 +46,43 @@ class PlaylistJsonTest {
         assertEquals(PlaylistOrder.AS_PLAYLIST, decoded.channelOrder)
         assertNull(decoded.passwordSalt)
         assertNull(decoded.passwordHash)
+        assertEquals(PlaylistKind.M3U, decoded.kind)
+        assertNull(decoded.xtreamServer)
+        assertNull(decoded.xtreamUsername)
+        assertNull(decoded.xtreamPassword)
         assertEquals(12, decoded.channelCount)
+    }
+
+    @Test
+    fun roundTripKeepsXtreamKindAndCredentials() {
+        val original = Playlist(
+            id = "x1",
+            name = "Panel",
+            url = "http://panel.example.com:8080",
+            kind = PlaylistKind.XTREAM,
+            xtreamServer = "http://panel.example.com:8080",
+            xtreamUsername = "alice",
+            xtreamPassword = "s3cret",
+        )
+
+        val decoded = JsonCodec.playlistFromJson(JsonCodec.playlistToJson(original))
+
+        assertEquals(PlaylistKind.XTREAM, decoded.kind)
+        assertTrue(decoded.isXtream)
+        assertEquals("http://panel.example.com:8080", decoded.xtreamServer)
+        assertEquals("alice", decoded.xtreamUsername)
+        assertEquals("s3cret", decoded.xtreamPassword)
+        assertEquals("http://panel.example.com:8080", decoded.url)
+    }
+
+    @Test
+    fun unknownKindFallsBackToM3u() {
+        val stored = JsonCodec.playlistToJson(
+            Playlist(id = "p4", name = "Future", url = "https://example.com/f.m3u"),
+        )
+        stored.put("kind", "SOMETHING_NEW")
+
+        assertEquals(PlaylistKind.M3U, JsonCodec.playlistFromJson(stored).kind)
     }
 
     @Test

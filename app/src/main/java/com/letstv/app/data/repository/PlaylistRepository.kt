@@ -4,11 +4,14 @@ import com.letstv.app.data.local.AppStorage
 import com.letstv.app.data.model.Channel
 import com.letstv.app.data.model.EpgSource
 import com.letstv.app.data.model.Playlist
+import com.letstv.app.data.model.PlaylistKind
 import com.letstv.app.data.model.PlaylistOrder
 import com.letstv.app.data.model.Program
 import com.letstv.app.data.remote.M3uParser
 import com.letstv.app.data.remote.PlaylistLoader
 import com.letstv.app.data.remote.XmltvParser
+import com.letstv.app.data.remote.XtreamClient
+import com.letstv.app.data.remote.XtreamCodes
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
@@ -36,6 +39,8 @@ import kotlinx.coroutines.launch
 class PlaylistRepository(
     private val loader: PlaylistLoader,
     private val m3uParser: M3uParser,
+    private val xtreamClient: XtreamClient? = null,
+    private val epgRepository: EpgRepository? = null,
 ) {
 
     fun playlists(): List<Playlist> = AppStorage.loadPlaylists()
@@ -84,16 +89,81 @@ class PlaylistRepository(
             isLocal = isLocal,
             epgUrl = epgUrl?.trim()?.takeIf(String::isNotEmpty),
         )
-        val channels = loader.loadChannels(playlist, m3uParser)
+        val channels = loadChannelsFor(playlist)
         AppStorage.saveChannels(playlist.id, channels)
         val saved = playlist.copy(channelCount = channels.size, updatedAt = System.currentTimeMillis())
         AppStorage.upsertPlaylist(saved)
         return saved
     }
 
+    /**
+     * Adds an Xtream Codes account as a playlist: authenticates, fetches live categories and live
+     * streams, stores the channels, then creates and refreshes an XMLTV guide locked to this
+     * playlist. If the guide download fails, the source stays attached with its error recorded so
+     * the next auto-refresh can retry; the channels themselves are already saved.
+     */
+    suspend fun addXtream(
+        name: String,
+        serverAddress: String,
+        username: String,
+        password: String,
+    ): Playlist {
+        val server = XtreamCodes.normalizeServer(serverAddress)
+        val user = username.trim()
+        val pass = password.trim()
+        require(user.isNotEmpty()) { "Enter the Xtream username" }
+        require(pass.isNotEmpty()) { "Enter the Xtream password" }
+        val client = xtreamClient ?: error("Xtream support is not configured")
+        val playlist = Playlist(
+            id = UUID.randomUUID().toString(),
+            name = name.trim().ifBlank { XtreamCodes.derivedName(server) },
+            url = server,
+            kind = PlaylistKind.XTREAM,
+            xtreamServer = server,
+            xtreamUsername = user,
+            xtreamPassword = pass,
+        )
+        val channels = client.loadChannels(playlist)
+        AppStorage.saveChannels(playlist.id, channels)
+        val saved = playlist.copy(channelCount = channels.size, updatedAt = System.currentTimeMillis())
+        AppStorage.upsertPlaylist(saved)
+        attachXtreamEpg(saved)
+        return saved
+    }
+
+    /** Updates the Xtream login and keeps the linked Xtream guide URL in step with it. */
+    fun changeXtream(playlist: Playlist, serverAddress: String, username: String, password: String) {
+        require(playlist.isXtream) { "Not an Xtream playlist" }
+        val server = XtreamCodes.normalizeServer(serverAddress)
+        val user = username.trim()
+        val pass = password.trim()
+        require(user.isNotEmpty()) { "Enter the Xtream username" }
+        require(pass.isNotEmpty()) { "Enter the Xtream password" }
+        val oldServer = playlist.xtreamServer ?: playlist.url
+        val oldEpgUrl = XtreamCodes.xmltvUrl(
+            oldServer,
+            playlist.xtreamUsername.orEmpty(),
+            playlist.xtreamPassword.orEmpty(),
+        )
+        val updated = playlist.copy(
+            url = server,
+            xtreamServer = server,
+            xtreamUsername = user,
+            xtreamPassword = pass,
+        )
+        AppStorage.upsertPlaylist(updated)
+        val repository = epgRepository ?: return
+        val newEpgUrl = XtreamCodes.xmltvUrl(server, user, pass)
+        repository.allSources()
+            .filter { it.isLinkedTo(playlist.id) && it.url == oldEpgUrl }
+            .forEach { source ->
+                runCatching { repository.changeUrl(source, newEpgUrl) }
+            }
+    }
+
     suspend fun refresh(playlistId: String): Int {
         val playlist = playlist(playlistId) ?: error("Playlist $playlistId not found")
-        val channels = loader.loadChannels(playlist, m3uParser)
+        val channels = loadChannelsFor(playlist)
         val favourites = AppStorage.loadChannels(playlistId).filter { it.favorite }.map { it.id }.toSet()
         val merged = channels.map { if (it.id in favourites) it.copy(favorite = true) else it }
         AppStorage.saveChannels(playlistId, merged)
@@ -103,11 +173,42 @@ class PlaylistRepository(
         return merged.size
     }
 
+    private suspend fun loadChannelsFor(playlist: Playlist): List<Channel> =
+        if (playlist.isXtream) {
+            (xtreamClient ?: error("Xtream support is not configured")).loadChannels(playlist)
+        } else {
+            loader.loadChannels(playlist, m3uParser)
+        }
+
+    private suspend fun attachXtreamEpg(playlist: Playlist) {
+        val repository = epgRepository ?: return
+        val server = playlist.xtreamServer ?: return
+        val guideUrl = XtreamCodes.xmltvUrl(
+            server,
+            playlist.xtreamUsername.orEmpty(),
+            playlist.xtreamPassword.orEmpty(),
+        )
+        try {
+            repository.add(
+                playlistId = playlist.id,
+                name = "${playlist.name} EPG",
+                url = guideUrl,
+                isLocal = false,
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // EpgRepository.add stores the source before downloading, so the guide stays linked
+            // with lastError set and autoRefreshIfNeeded retries it when the playlist is opened.
+        }
+    }
+
     fun rename(playlist: Playlist, newName: String) {
         AppStorage.upsertPlaylist(playlist.copy(name = newName.trim().ifBlank { playlist.name }))
     }
 
     fun changeUrl(playlist: Playlist, newUrl: String) {
+        require(!playlist.isXtream) { "Xtream playlists use the Xtream account editor" }
         val trimmed = newUrl.trim()
         require(trimmed.isNotEmpty()) { "Playlist URL cannot be empty" }
         AppStorage.upsertPlaylist(

@@ -55,6 +55,18 @@ class PlaylistLoader(
         }
     }
 
+    /**
+     * Fetches a JSON/API response (Xtream `player_api.php`) with the same timeout, redirect and
+     * gzip handling as other sources, capped before it can exhaust the heap.
+     */
+    suspend fun fetchText(url: String, maxBytes: Long = MAX_API_BYTES): String =
+        withContext(Dispatchers.IO) {
+            openStream(url).use { stream ->
+                val limited = SizeLimitedInputStream(stream, maxBytes, "API response")
+                limited.readBytes().toString(Charsets.UTF_8)
+            }
+        }
+
     /** Full refresh: stream the playlist body and parse it into channels. */
     suspend fun loadChannels(
         playlist: Playlist,
@@ -387,6 +399,7 @@ class PlaylistLoader(
 
     private companion object {
         const val MAX_PLAYLIST_BYTES = 64L * 1_048_576L
+        const val MAX_API_BYTES = 64L * 1_048_576L
         const val MAX_REDIRECTS = 10
         const val PLAYLIST_CALL_TIMEOUT_SECONDS = 120L
         val REDIRECT_CODES = setOf(301, 302, 303, 307, 308)

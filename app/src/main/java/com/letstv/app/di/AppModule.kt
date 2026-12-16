@@ -8,6 +8,7 @@ import com.letstv.app.data.remote.InMemoryCookieJar
 import com.letstv.app.data.remote.M3uParser
 import com.letstv.app.data.remote.PlaylistLoader
 import com.letstv.app.data.remote.XmltvParser
+import com.letstv.app.data.remote.XtreamClient
 import com.letstv.app.data.repository.EpgRepository
 import com.letstv.app.data.repository.PlaylistRepository
 import okhttp3.OkHttpClient
@@ -53,9 +54,11 @@ object AppModule {
         loader = PlaylistLoader(appContext, httpClient)
         val m3uParser = M3uParser()
         val xmltvParser = XmltvParser()
+        val xtreamClient = XtreamClient(loader)
 
-        playlists = PlaylistRepository(loader, m3uParser)
-        epg = EpgRepository(loader, xmltvParser)
+        val epgRepository = EpgRepository(loader, xmltvParser)
+        epg = epgRepository
+        playlists = PlaylistRepository(loader, m3uParser, xtreamClient, epgRepository)
         backup = BackupManager(appContext, epg, playerPreferences)
     }
 
