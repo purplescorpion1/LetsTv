@@ -3,7 +3,7 @@
 ## Disclaimer
 LetsTv is purely an IPTV player and does not include or provide any streams nor is it associated with any provider that does.
 
-### How To Install
+## How To Install
 Download zip from [Releases](https://github.com/purplescorpion1/LetsTv/releases) section <br>
 Unzip <br>
 Install APK on android mobile device (enable install from unknown devices and disable any blocks eg auto block on Samsung Devices to allow install of 3rd party apps)
