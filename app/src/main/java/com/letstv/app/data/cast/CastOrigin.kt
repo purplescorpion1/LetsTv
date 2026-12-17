@@ -1,0 +1,303 @@
+package com.letstv.app.data.cast
+
+import com.letstv.app.data.player.ClearKey
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.NetworkInterface
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+
+/** The kinds of source the origin can republish for a receiver. */
+enum class CastOriginKind {
+    /** A DASH manifest, republished as HLS with explicit segment URLs. */
+    DASH,
+
+    /** An HLS playlist, relayed with the channel's own request headers. */
+    HLS,
+
+    /** A single media file, relayed byte for byte. */
+    BYTES,
+}
+
+/** What the origin found when it looked at a source before handing it to a receiver. */
+data class CastOriginInspection(
+    val drmProtected: Boolean,
+    val drmLabel: String?,
+    val reachable: Boolean,
+)
+
+/**
+ * The phone's cast origin: a small HTTP server the receiver pulls from.
+ *
+ * The receiver's own DASH client is the reason BBC One and Channel 4 died on the TV while the
+ * phone played them. The origin moves that work to the phone, which already reads those
+ * manifests correctly, and republishes the stream as HLS the receiver understands.
+ */
+class CastOrigin(
+    private val client: OkHttpClient,
+    private val log: (String) -> Unit,
+    private val bindAddress: String? = null,
+) {
+
+    private var server: CastOriginServer? = null
+
+    @Volatile
+    var baseUrl: String? = null
+        private set
+
+    val running: Boolean get() = server != null
+
+    /** Starts the origin on the LAN address the receiver can reach. */
+    fun start(): Boolean {
+        if (server != null) return true
+        val address = bindAddress ?: lanAddress()
+        if (address == null) {
+            log("origin: no LAN address found")
+            return false
+        }
+        val instance = CastOriginServer(client, log)
+        if (!instance.start(InetAddress.getByName(address))) return false
+        server = instance
+        baseUrl = "http://$address:${instance.port}"
+        log("origin: ready at $baseUrl")
+        return true
+    }
+
+    fun stop() {
+        server?.stop()
+        server = null
+        baseUrl = null
+    }
+
+    /**
+     * Publishes a source and returns the URL the receiver should load.
+     *
+     * Returns null when the origin could not be reached, which tells the caller to fall back to
+     * handing the broadcaster URL straight to the receiver.
+     */
+    fun publish(
+        kind: CastOriginKind,
+        url: String,
+        manifestHeaders: Map<String, String>,
+        segmentHeaders: Map<String, String>,
+        clearKeys: List<ClearKey> = emptyList(),
+    ): String? {
+        val instance = server ?: return null
+        val base = baseUrl ?: return null
+        val source = CastOriginServer.Source(url, manifestHeaders, segmentHeaders, clearKeys)
+        return when (kind) {
+            CastOriginKind.DASH -> "$base/dash/${instance.registerDash(source)}"
+            CastOriginKind.HLS -> "$base/hls/${instance.registerHls(source)}"
+            CastOriginKind.BYTES -> "$base/blob/${instance.registerBlob(url, segmentHeaders)}"
+        }
+    }
+
+    /**
+     * Looks at a source before it is handed to a receiver.
+     *
+     * A DASH manifest that carries DRM declarations is checked against its own init segment: the
+     * receiver cannot decrypt protected media, so a stream that really is protected can only be
+     * republished in the clear - which the phone does when the channel declares a key.
+     */
+    suspend fun inspect(
+        kind: CastOriginKind,
+        url: String,
+        manifestHeaders: Map<String, String>,
+        segmentHeaders: Map<String, String>,
+        clearKeys: List<ClearKey> = emptyList(),
+    ): CastOriginInspection = withContext(Dispatchers.IO) {
+        if (kind != CastOriginKind.DASH) return@withContext CastOriginInspection(false, null, true)
+        val xml = fetchManifest(url, manifestHeaders) ?: return@withContext CastOriginInspection(
+            drmProtected = false,
+            drmLabel = null,
+            reachable = false,
+        )
+        val manifest = DashManifestParser.parse(xml, url) ?: return@withContext CastOriginInspection(
+            drmProtected = false,
+            drmLabel = null,
+            reachable = true,
+        )
+        if (!manifest.drm.declared) {
+            return@withContext CastOriginInspection(false, null, true)
+        }
+        val label = drmLabel(manifest.drm.schemes)
+        val video = DashPlanner.selectVideo(manifest)
+        val initUrl = video?.template?.let { template ->
+            DashPlanner.expandInitializationUrl(video.baseUrl.ifBlank { manifest.baseUrl }, video, template)
+        }
+        val encrypted = initUrl?.let { fetchBytes(it, segmentHeaders)?.let { bytes -> hasEncryptionBox(bytes) } }
+            ?: false
+        // The phone can open a ClearKey stream itself, so it is republished in the clear.
+        if (encrypted && clearKeys.isNotEmpty()) {
+            return@withContext CastOriginInspection(false, null, true)
+        }
+        CastOriginInspection(encrypted, label, true)
+    }
+
+    private fun drmLabel(schemes: List<String>): String? = when {
+        schemes.any { it.contains("9a04f079", true) } -> "Widevine"
+        schemes.any { it.contains("edef8ba9", true) } -> "PlayReady"
+        schemes.any { it.contains("e2719d58", true) } -> "ClearKey"
+        schemes.isNotEmpty() -> "DRM"
+        else -> null
+    }
+
+    /** A protected init segment carries the encryption box inside the track header. */
+    private fun hasEncryptionBox(bytes: ByteArray): Boolean {
+        val text = String(bytes, Charsets.ISO_8859_1)
+        return text.contains("tenc") || text.contains("encv") || text.contains("enca")
+    }
+
+    private fun fetchManifest(url: String, headers: Map<String, String>): String? {
+        val request = Request.Builder().url(url).apply {
+            headers.forEach { (name, value) ->
+                if (name.isNotBlank() && value.isNotBlank()) runCatching { header(name, value) }
+            }
+        }.get().build()
+        return try {
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) null else response.body?.string()
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun fetchBytes(url: String, headers: Map<String, String>): ByteArray? {
+        val request = Request.Builder().url(url).apply {
+            headers.forEach { (name, value) ->
+                if (name.isNotBlank() && value.isNotBlank()) runCatching { header(name, value) }
+            }
+        }.get().build()
+        return try {
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) null else response.body?.bytes()
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private companion object {
+
+        /**
+         * The address the receiver can reach. A private address is what a phone on the same
+         * network hands out; a carrier-grade address cannot be routed to from the television.
+         */
+        fun lanAddress(): String? {
+            val interfaces = runCatching { NetworkInterface.getNetworkInterfaces() }.getOrNull()
+                ?: return null
+            val candidates = ArrayList<Pair<String, Inet4Address>>()
+            while (interfaces.hasMoreElements()) {
+                val networkInterface = interfaces.nextElement()
+                if (!networkInterface.isUp || networkInterface.isLoopback) continue
+                val addresses = networkInterface.inetAddresses
+                while (addresses.hasMoreElements()) {
+                    val address = addresses.nextElement()
+                    if (address is Inet4Address && !address.isLoopbackAddress && !address.isAnyLocalAddress) {
+                        candidates.add(networkInterface.name to address)
+                    }
+                }
+            }
+            val private = candidates.filter { (_, address) ->
+                val host = address.hostAddress.orEmpty()
+                host.startsWith("192.168.") ||
+                    host.startsWith("10.") ||
+                    (host.startsWith("172.") && host.split('.').getOrNull(1)?.toIntOrNull()?.let {
+                        it in 16..31
+                    } == true)
+            }
+            val pool = private.ifEmpty { candidates }
+            val preferred = pool.firstOrNull { (name, _) ->
+                name.contains("wlan", true) || name.contains("wifi", true) || name.contains("eth", true)
+            }
+            return (preferred ?: pool.firstOrNull())?.second?.hostAddress
+        }
+    }
+}
+
+/** How a channel should reach the receiver. */
+sealed interface CastSourcePlan {
+
+    /** The broadcaster URL is handed to the receiver unchanged. */
+    data class Direct(val url: String) : CastSourcePlan
+
+    /** The phone republishes the stream and the receiver pulls from the phone. */
+    data class Relayed(val url: String, val kind: CastOriginKind) : CastSourcePlan
+
+    /** The receiver cannot play this source at all. */
+    data class Rejected(val reason: String) : CastSourcePlan
+}
+
+/**
+ * Chooses how a channel reaches the receiver.
+ *
+ * DASH always goes through the phone: the receiver's DASH client resolves the live segment
+ * window with older rules than the phone's, and a stream the phone plays fine is the one the
+ * receiver gets wrong. Everything else is handed over directly unless the channel carries
+ * request headers the receiver cannot send.
+ */
+object CastSourcePlanner {
+
+    fun plan(
+        mimeType: String?,
+        url: String,
+        manifestHeaders: Map<String, String>,
+        segmentHeaders: Map<String, String>,
+        origin: CastOrigin?,
+        clearKeys: List<ClearKey> = emptyList(),
+    ): CastSourcePlan {
+        val normalized = mimeType?.trim()?.lowercase()
+        val path = url.substringBefore('?').substringBefore('#').lowercase()
+        if (normalized == "application/rtsp" || normalized == "rtsp" || path.startsWith("rtsp://")) {
+            return CastSourcePlan.Rejected(
+                "RTSP streams can't be sent to the default Cast receiver",
+            )
+        }
+        val isDash = normalized == "application/dash+xml" || path.endsWith(".mpd")
+        if (isDash) {
+            val relayed = origin?.publish(
+                CastOriginKind.DASH,
+                url,
+                manifestHeaders,
+                segmentHeaders,
+                clearKeys,
+            )
+            return if (relayed != null) {
+                CastSourcePlan.Relayed(relayed, CastOriginKind.DASH)
+            } else {
+                CastSourcePlan.Direct(url)
+            }
+        }
+        val isSmooth = normalized == "application/vnd.ms-sstr+xml" || path.endsWith(".ism") ||
+            path.endsWith(".isml")
+        if (isSmooth) return CastSourcePlan.Direct(url)
+
+        if (manifestHeaders.isNotEmpty() || segmentHeaders.isNotEmpty() || clearKeys.isNotEmpty()) {
+            val detected = castContentTypeOrNull(mimeType, url)
+            val kind = if (detected == null || detected == "application/x-mpegURL" || path.endsWith(".m3u8") || path.endsWith(".m3u")) {
+                CastOriginKind.HLS
+            } else {
+                CastOriginKind.BYTES
+            }
+            val relayed = origin?.publish(kind, url, manifestHeaders, segmentHeaders, clearKeys)
+            if (relayed != null) return CastSourcePlan.Relayed(relayed, kind)
+        }
+        return CastSourcePlan.Direct(url)
+    }
+
+    /**
+     * Canonical Cast content type for a relayed stream: DASH and HLS are both served as HLS
+     * (`application/x-mpegURL`), whereas byte-relayed media keeps its original content type.
+     */
+    fun relayedMimeType(
+        kind: CastOriginKind,
+        originalMimeType: String?,
+        originalUrl: String,
+    ): String? = when (kind) {
+        CastOriginKind.DASH, CastOriginKind.HLS -> DEFAULT_CAST_CONTENT_TYPE
+        CastOriginKind.BYTES -> castContentTypeOrNull(originalMimeType, originalUrl) ?: originalMimeType
+    }
+}

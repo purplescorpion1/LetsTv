@@ -33,6 +33,20 @@ class PlaybackTracksTest {
         .setLabel(label)
         .build()
 
+    private fun audioFormat(
+        language: String?,
+        label: String?,
+        channels: Int = 2,
+        bitrate: Int = 128_000,
+        mime: String = MimeTypes.AUDIO_AAC,
+    ): Format = Format.Builder()
+        .setSampleMimeType(mime)
+        .setLanguage(language)
+        .setLabel(label)
+        .setChannelCount(channels)
+        .setAverageBitrate(bitrate)
+        .build()
+
     private fun group(vararg formats: Format, selected: IntArray = IntArray(0)): Tracks.Group {
         val support = IntArray(formats.size) { C.FORMAT_HANDLED }
         val isSelected = BooleanArray(formats.size) { index -> selected.contains(index) }
@@ -137,6 +151,59 @@ class PlaybackTracksTest {
             listOf("English (Forced)", "French · Français"),
             tracks.subtitleOptions.map { it.label },
         )
+    }
+
+    @Test
+    fun readerExposesAudioTracksAndMarksTheSelectedOne() {
+        val tracks = PlaybackTrackReader.read(
+            Tracks(
+                listOf(
+                    group(audioFormat("en", "English", channels = 2), selected = intArrayOf(0)),
+                    group(audioFormat("ga", "Irish", channels = 6, bitrate = 384_000)),
+                ),
+            ),
+        )
+
+        assertEquals(listOf("English", "Irish"), tracks.audioOptions.map { it.label })
+        assertTrue(tracks.audioOptions[0].isSelected)
+        assertEquals("en", tracks.audioOptions[0].language)
+        assertTrue(tracks.audioOptions[0].detail.orEmpty().contains("AAC"))
+        assertTrue(tracks.audioOptions[0].detail.orEmpty().contains("Stereo"))
+        assertTrue(tracks.audioOptions[1].detail.orEmpty().contains("6 channels"))
+    }
+
+    @Test
+    fun readerLabelsAudioTracksWithoutMetadata() {
+        val tracks = PlaybackTrackReader.read(
+            Tracks(listOf(group(audioFormat(null, null, bitrate = Format.NO_VALUE)))),
+        )
+
+        assertEquals(listOf("Track 1"), tracks.audioOptions.map { it.label })
+        assertNull(tracks.audioOptions.single().language)
+    }
+
+    @Test
+    fun readerGivesIdenticalAudioRenditionsDistinctKeys() {
+        val tracks = PlaybackTrackReader.read(
+            Tracks(
+                listOf(
+                    group(audioFormat("en", "English", bitrate = Format.NO_VALUE)),
+                    group(audioFormat("en", "English", bitrate = Format.NO_VALUE)),
+                ),
+            ),
+        )
+
+        assertEquals(2, tracks.audioOptions.size)
+        assertEquals(2, tracks.audioOptions.map { it.key }.toSet().size)
+    }
+
+    @Test
+    fun playbackSpeedLabelsStayCompact() {
+        assertEquals("0.5x", playbackSpeedLabel(0.5f))
+        assertEquals("0.75x", playbackSpeedLabel(0.75f))
+        assertEquals("1x", playbackSpeedLabel(1f))
+        assertEquals("1.25x", playbackSpeedLabel(1.25f))
+        assertEquals("2x", playbackSpeedLabel(2f))
     }
 
     @Test

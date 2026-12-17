@@ -37,9 +37,20 @@ internal data class SubtitleOption(
     val isSelected: Boolean,
 )
 
+internal data class AudioTrackOption(
+    val key: String,
+    val group: TrackGroup,
+    val trackIndex: Int,
+    val label: String,
+    val detail: String?,
+    val language: String?,
+    val isSelected: Boolean,
+)
+
 internal data class PlaybackTracks(
     val videoOptions: List<VideoQualityOption> = emptyList(),
     val subtitleOptions: List<SubtitleOption> = emptyList(),
+    val audioOptions: List<AudioTrackOption> = emptyList(),
 ) {
     fun preferredSubtitle(language: String?, label: String?): SubtitleOption? {
         val wantedLanguage = language?.takeIf { it.isNotBlank() }
@@ -76,6 +87,7 @@ internal object PlaybackTrackReader {
     fun read(tracks: Tracks): PlaybackTracks {
         val videos = ArrayList<VideoQualityOption>()
         val subtitles = ArrayList<SubtitleOption>()
+        val audios = ArrayList<AudioTrackOption>()
 
         tracks.groups.forEachIndexed { groupIndex, group ->
             when (group.getType()) {
@@ -132,6 +144,33 @@ internal object PlaybackTrackReader {
                         )
                     }
                 }
+
+                C.TRACK_TYPE_AUDIO -> {
+                    for (trackIndex in 0 until group.length) {
+                        if (!group.isTrackSupported(trackIndex)) continue
+                        val format = group.getTrackFormat(trackIndex)
+                        val language = format.language?.takeIf { it.isNotBlank() }
+                        val detail = listOfNotNull(
+                            codecLabel(format).takeUnless { it == UNKNOWN },
+                            channelLabel(format.channelCount).takeUnless { it == UNKNOWN },
+                            bitrateLabel(format.bitrate).takeUnless { it == UNKNOWN },
+                        ).joinToString(" · ").ifEmpty { null }
+                        audios.add(
+                            AudioTrackOption(
+                                // Keyed by position within the current list: two renditions can
+                                // share language, codec, channel count, and bitrate while differing
+                                // only by label (BipBop Audio 1 vs 2), and the key drives the radio.
+                                key = "audio:$groupIndex:$trackIndex",
+                                group = group.getMediaTrackGroup(),
+                                trackIndex = trackIndex,
+                                label = audioLabel(format, trackIndex + 1),
+                                detail = detail,
+                                language = language,
+                                isSelected = group.isTrackSelected(trackIndex),
+                            ),
+                        )
+                    }
+                }
             }
         }
 
@@ -149,7 +188,11 @@ internal object PlaybackTrackReader {
                 .thenByDescending { it.bitrate }
                 .thenByDescending { it.frameRate },
         )
-        return PlaybackTracks(videos, subtitles)
+        return PlaybackTracks(
+            videoOptions = videos,
+            subtitleOptions = subtitles,
+            audioOptions = audios,
+        )
     }
 
     private fun subtitleDetail(format: Format): String? {
@@ -169,6 +212,19 @@ internal object PlaybackTrackReader {
         return when {
             // HLS labels are often the language name again ("English (Forced)"), so the prefix is
             // only added when the manifest label actually says something else.
+            rawLabel != null && language != null &&
+                !rawLabel.startsWith(language, ignoreCase = true) -> "$language · $rawLabel"
+            rawLabel != null -> rawLabel
+            language != null -> language
+            else -> "Track $ordinal"
+        }
+    }
+
+    /** Same shape as subtitle labels: language first, manifest label only when it adds something. */
+    private fun audioLabel(format: Format, ordinal: Int): String {
+        val language = format.language?.takeIf { it.isNotBlank() }?.let(::languageName)
+        val rawLabel = format.label?.takeIf { it.isNotBlank() }
+        return when {
             rawLabel != null && language != null &&
                 !rawLabel.startsWith(language, ignoreCase = true) -> "$language · $rawLabel"
             rawLabel != null -> rawLabel
@@ -215,6 +271,14 @@ internal class PlaybackTrackController(private val player: Player) {
     fun selectSubtitle(option: SubtitleOption) {
         update {
             setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+            setOverrideForType(TrackSelectionOverride(option.group, option.trackIndex))
+        }
+    }
+
+    fun selectAudioTrack(option: AudioTrackOption) {
+        update {
+            clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+            setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
             setOverrideForType(TrackSelectionOverride(option.group, option.trackIndex))
         }
     }
@@ -273,6 +337,14 @@ internal fun buildPlaybackStreamInfo(
         streamUrl = playbackUrl,
         sourceUrl = sourceUrl.takeIf { it.isNotBlank() && it != playbackUrl },
     )
+}
+
+/** Speeds offered by the player controls, matching the Media3 cog menu's ladder. */
+internal val PLAYBACK_SPEEDS = listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f)
+
+internal fun playbackSpeedLabel(speed: Float): String {
+    val value = String.format(Locale.US, "%.2f", speed).trimEnd('0').trimEnd('.')
+    return "${value}x"
 }
 
 private const val UNKNOWN = "Not provided"

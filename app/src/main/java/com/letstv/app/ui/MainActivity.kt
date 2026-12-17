@@ -1,6 +1,7 @@
 package com.letstv.app.ui
 
 import android.os.Bundle
+import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -11,6 +12,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import com.letstv.app.data.cast.CastVolumeGuard
 import com.letstv.app.ui.screen.AddPlaylistScreen
 import com.letstv.app.ui.screen.EpgManagerScreen
 import com.letstv.app.ui.screen.GuideScreen
@@ -21,6 +23,23 @@ import com.letstv.app.ui.screen.SettingsScreen
 import com.letstv.app.ui.theme.LetsTvTheme
 
 class MainActivity : ComponentActivity() {
+
+    /**
+     * While a Cast session is running the phone's volume rocker must not reach the receiver: the
+     * Cast media session is disabled in `CastOptionsProvider` and these keys are consumed here
+     * before the window or any remote-display volume provider can see them. Local playback is
+     * stopped during a cast, so there is no local stream volume to adjust either.
+     */
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (CastVolumeGuard.castActive && isVolumeKey(event.keyCode)) return true
+        return super.dispatchKeyEvent(event)
+    }
+
+    private fun isVolumeKey(keyCode: Int): Boolean =
+        keyCode == KeyEvent.KEYCODE_VOLUME_UP ||
+            keyCode == KeyEvent.KEYCODE_VOLUME_DOWN ||
+            keyCode == KeyEvent.KEYCODE_VOLUME_MUTE
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(

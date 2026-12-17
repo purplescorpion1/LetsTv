@@ -8,6 +8,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -28,9 +29,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AspectRatio
+import androidx.compose.material.icons.filled.Audiotrack
+import androidx.compose.material.icons.filled.Cast
+import androidx.compose.material.icons.filled.CastConnected
 import androidx.compose.material.icons.filled.HighQuality
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.ScreenRotation
+import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.filled.SubtitlesOff
 import androidx.compose.material3.AlertDialog
@@ -50,6 +55,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -79,21 +85,33 @@ import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import com.letstv.app.data.cast.CastDeviceOption
+import com.letstv.app.data.cast.CastMediaRequest
+import com.letstv.app.data.cast.CastUiState
+import com.letstv.app.data.cast.isLiveCastStream
+import com.letstv.app.data.cast.manifestContentType
 import com.letstv.app.data.model.Channel
+import com.letstv.app.data.player.AudioTrackOption
 import com.letstv.app.data.player.ChannelPlayback
+import com.letstv.app.data.player.ClearKey
+import com.letstv.app.data.player.ClearKeys
+import com.letstv.app.data.player.PLAYBACK_SPEEDS
 import com.letstv.app.data.player.PlaybackStreamInfo
 import com.letstv.app.data.player.PlaybackTrackController
 import com.letstv.app.data.player.PlaybackTrackReader
 import com.letstv.app.data.player.PlaybackTracks
 import com.letstv.app.data.player.PlayerFactory
+import com.letstv.app.data.player.StreamTypeDetector
 import com.letstv.app.data.player.SubtitleOption
 import com.letstv.app.data.player.VideoQualityOption
 import com.letstv.app.data.player.buildPlaybackStreamInfo
+import com.letstv.app.data.player.playbackSpeedLabel
 import com.letstv.app.di.AppModule
 import com.letstv.app.ui.components.LiveBadge
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 @Composable
@@ -106,6 +124,8 @@ fun PlayerScreen(
     val view = LocalView.current
     val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
     val playerPreferences = AppModule.playerPreferences
+    val castController = remember { AppModule.cast() }
+    val castState by castController.state.collectAsState()
 
     var channel by remember { mutableStateOf<Channel?>(null) }
     var playback by remember { mutableStateOf<ChannelPlayback?>(null) }
@@ -117,6 +137,7 @@ fun PlayerScreen(
     var subtitlesEnabled by remember { mutableStateOf(playerPreferences.subtitlesEnabled) }
     var availableTracks by remember { mutableStateOf(PlaybackTracks()) }
     var selectedVideoQualityKey by remember { mutableStateOf<String?>(null) }
+    var playbackSpeed by remember { mutableStateOf(1f) }
     var activeDialog by remember { mutableStateOf(PlayerDialog.NONE) }
     var streamInfo by remember { mutableStateOf(PlaybackStreamInfo()) }
     // The PlayerView controller is the single source of truth for chrome visibility: its built-in
@@ -134,6 +155,24 @@ fun PlayerScreen(
     val qualityButtonLabel = selectedVideoQualityKey
         ?.let { key -> availableTracks.videoOptions.firstOrNull { it.key == key }?.label }
         ?: "Max"
+    val selectedAudio = availableTracks.audioOptions.firstOrNull { it.isSelected }
+    val audioButtonLabel = selectedAudio?.let { selected ->
+        // Two renditions often share a language (both "English"); when they do, append the
+        // ordinal so the button actually changes when the viewer switches between them.
+        val base = selected.label.substringBefore(" · ")
+        val sameBase = availableTracks.audioOptions.filter {
+            it.label.substringBefore(" · ") == base
+        }
+        if (sameBase.size > 1) {
+            val ordinal = sameBase.indexOfFirst { it.key == selected.key } + 1
+            "$base $ordinal"
+        } else {
+            base
+        }
+    } ?: availableTracks.audioOptions.firstOrNull()
+        ?.label?.substringBefore(" · ")
+        ?: "Audio"
+    val speedButtonLabel = playbackSpeedLabel(playbackSpeed)
 
     fun revealControls() {
         playerView.value?.showController()
@@ -168,6 +207,68 @@ fun PlayerScreen(
         }
         activeDialog = PlayerDialog.NONE
         revealControls()
+    }
+
+    fun chooseAudioTrack(option: AudioTrackOption) {
+        val currentPlayback = playback ?: return
+        PlaybackTrackController(currentPlayback.player).selectAudioTrack(option)
+        activeDialog = PlayerDialog.NONE
+        revealControls()
+    }
+
+    fun chooseSpeed(speed: Float) {
+        playbackSpeed = speed
+        playback?.player?.setPlaybackSpeed(speed)
+        activeDialog = PlayerDialog.NONE
+        revealControls()
+    }
+
+    val castScope = rememberCoroutineScope()
+
+    fun castToDevice(deviceId: String) {
+        val current = channel ?: return
+        castScope.launch {
+            val request = castRequestFor(current, playback, liveNow)
+            castController.castTo(deviceId, request)
+        }
+    }
+
+    DisposableEffect(castController) {
+        castController.startDiscovery()
+        onDispose { castController.stopDiscovery() }
+    }
+
+    var castHoldsPlayback by remember { mutableStateOf(false) }
+    // The phone keeps playing until the receiver confirms the channel is running on the TV, so a
+    // load the receiver turns down never leaves the viewer with a black screen. It comes back at
+    // the live edge once the cast session ends - whether the receiver or our Stop button ended
+    // it, or the connection failed.
+    LaunchedEffect(castState.playing, playback) {
+        val currentPlayer = playback?.player ?: return@LaunchedEffect
+        if (castState.playing) {
+            castHoldsPlayback = true
+            currentPlayer.playWhenReady = false
+            currentPlayer.stop()
+            buffering = false
+        }
+    }
+
+    LaunchedEffect(castState.castActive, castState.busy, playback) {
+        val currentPlayer = playback?.player ?: return@LaunchedEffect
+        if (!castState.castActive && !castState.busy && castHoldsPlayback) {
+            castHoldsPlayback = false
+            currentPlayer.seekToDefaultPosition()
+            currentPlayer.prepare()
+            currentPlayer.playWhenReady = true
+            buffering = true
+        }
+    }
+
+    // Selecting a device closes the chooser once its session is live rather than still connecting.
+    LaunchedEffect(castState.castActive, castState.busy) {
+        if (castState.castActive && !castState.busy && activeDialog == PlayerDialog.CAST) {
+            activeDialog = PlayerDialog.NONE
+        }
     }
 
     val epgRevision by AppModule.epg.guideRevision.collectAsState()
@@ -215,6 +316,7 @@ fun PlayerScreen(
         error = null
         availableTracks = PlaybackTracks()
         selectedVideoQualityKey = null
+        playbackSpeed = 1f
         activeDialog = PlayerDialog.NONE
         val current = channel ?: return@LaunchedEffect
         streamInfo = PlaybackStreamInfo(streamUrl = current.url)
@@ -286,7 +388,23 @@ fun PlayerScreen(
                 }
             })
             created.player.prepare()
-            created.player.playWhenReady = true
+            val castNow = castController.state.value
+            if (castNow.castActive || castNow.busy) {
+                // The phone opened this channel while a receiver was already casting or a route
+                // was connecting: send the new channel to the TV and let the receiver confirm
+                // playback before the local player yields.
+                castController.loadCurrentChannelIfCasting(
+                    castRequestFor(current, created, liveNow),
+                )
+                if (castNow.playing) {
+                    castHoldsPlayback = true
+                    created.player.playWhenReady = false
+                    created.player.stop()
+                    buffering = false
+                }
+            } else {
+                created.player.playWhenReady = true
+            }
             awaitCancellation()
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -311,6 +429,14 @@ fun PlayerScreen(
                     // including a tap while paused, must still expire after the same five seconds.
                     setControllerAutoShow(false)
                     setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
+                    // Subtitles, audio tracks, and speed live in the Compose overlay row; the
+                    // native CC button would duplicate them and the settings cog's popup renders
+                    // underneath that overlay window, so both leave the controller bar.
+                    setShowSubtitleButton(false)
+                    val settingsId = resources.getIdentifier("exo_settings", "id", ctx.packageName)
+                    if (settingsId != 0) {
+                        findViewById<View>(settingsId)?.visibility = View.GONE
+                    }
                     setControllerVisibilityListener(PlayerView.ControllerVisibilityListener { visibility ->
                         controlsVisible = visibility == View.VISIBLE
                     })
@@ -388,6 +514,30 @@ fun PlayerScreen(
                         maxLines = 1,
                     )
                 }
+                IconButton(
+                    onClick = {
+                        castController.clearError()
+                        activeDialog = PlayerDialog.CAST
+                    },
+                ) {
+                    Icon(
+                        imageVector = if (castState.castActive || castState.busy) {
+                            Icons.Filled.CastConnected
+                        } else {
+                            Icons.Filled.Cast
+                        },
+                        contentDescription = when {
+                            castState.connectedDeviceName != null ->
+                                "Cast: connected to ${castState.connectedDeviceName}"
+                            else -> "Cast"
+                        },
+                        tint = if (castState.castActive) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            Color.White
+                        },
+                    )
+                }
                 if (liveNow) {
                     LiveBadge()
                 }
@@ -421,6 +571,41 @@ fun PlayerScreen(
                         retryToken++
                     }) { Text("Retry") }
                     Button(onClick = onBack) { Text("Back") }
+                }
+            }
+        }
+
+        if (castState.castActive || castState.busy) {
+            Popup(
+                alignment = Alignment.Center,
+                properties = PopupProperties(
+                    focusable = false,
+                    dismissOnBackPress = false,
+                    dismissOnClickOutside = false,
+                ),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color.Black.copy(alpha = 0.72f))
+                        .padding(horizontal = 20.dp, vertical = 14.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = if (castState.busy) {
+                            "Connecting to ${castState.connectingDeviceName}…"
+                        } else {
+                            "Casting to ${castState.connectedDeviceName}"
+                        },
+                        color = Color.White,
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+                    if (castState.castActive) {
+                        TextButton(onClick = { castController.stopCasting() }) {
+                            Text("Stop casting")
+                        }
+                    }
                 }
             }
         }
@@ -470,12 +655,32 @@ fun PlayerScreen(
                         },
                     )
                     OverlayControl(
+                        icon = Icons.Filled.Audiotrack,
+                        label = audioButtonLabel,
+                        contentDescription = "Audio track: $audioButtonLabel",
+                        enabled = availableTracks.audioOptions.isNotEmpty(),
+                        onClick = {
+                            revealControls()
+                            activeDialog = PlayerDialog.AUDIO
+                        },
+                    )
+                    OverlayControl(
                         icon = Icons.Filled.Info,
                         label = "Info",
                         contentDescription = "Stream information",
                         onClick = {
                             revealControls()
                             activeDialog = PlayerDialog.INFO
+                        },
+                    )
+                    OverlayControl(
+                        icon = Icons.Filled.Speed,
+                        label = speedButtonLabel,
+                        contentDescription = "Playback speed: $speedButtonLabel",
+                        enabled = playback != null,
+                        onClick = {
+                            revealControls()
+                            activeDialog = PlayerDialog.SPEED
                         },
                     )
                     OverlayControl(
@@ -526,9 +731,39 @@ fun PlayerScreen(
                 },
             )
 
+            PlayerDialog.AUDIO -> AudioTrackDialog(
+                options = availableTracks.audioOptions,
+                selectedKey = selectedAudio?.key,
+                onChoose = ::chooseAudioTrack,
+                onDismiss = {
+                    activeDialog = PlayerDialog.NONE
+                    revealControls()
+                },
+            )
+
             PlayerDialog.INFO -> StreamInfoDialog(
                 info = streamInfo,
                 fallbackUrl = channel?.url.orEmpty(),
+                onDismiss = {
+                    activeDialog = PlayerDialog.NONE
+                    revealControls()
+                },
+            )
+
+            PlayerDialog.SPEED -> SpeedDialog(
+                currentSpeed = playbackSpeed,
+                onChoose = ::chooseSpeed,
+                onDismiss = {
+                    activeDialog = PlayerDialog.NONE
+                    revealControls()
+                },
+            )
+
+            PlayerDialog.CAST -> CastDialog(
+                state = castState,
+                onSelect = ::castToDevice,
+                onStop = { castController.stopCasting() },
+                onSearch = { castController.searchForDevices() },
                 onDismiss = {
                     activeDialog = PlayerDialog.NONE
                     revealControls()
@@ -574,7 +809,234 @@ private fun OverlayControl(
     }
 }
 
-private enum class PlayerDialog { NONE, SUBTITLES, QUALITY, INFO }
+private enum class PlayerDialog { NONE, SUBTITLES, QUALITY, AUDIO, INFO, SPEED, CAST }
+
+/**
+ * The receiver pulls the stream itself, so it needs a URL it can fetch and a content type it
+ * knows. The player already resolved both; when the cast happens before playback resolved, the
+ * playlist's `manifest_type` answers first and the endpoint is asked last.
+ */
+private suspend fun castRequestFor(
+    channel: Channel,
+    playback: ChannelPlayback?,
+    liveNow: Boolean,
+): CastMediaRequest {
+    val url = playback?.playbackUrl?.takeIf { it.isNotBlank() } ?: channel.url
+    val mime = playback?.mimeType
+        ?: manifestContentType(channel.manifestType)
+        ?: probeCastMime(url, channel)
+    return CastMediaRequest(
+        url = url,
+        mimeType = mime,
+        title = channel.name,
+        subtitle = channel.groupTitle?.takeIf { it.isNotBlank() },
+        live = isLiveCastStream(liveNow, mime, url),
+        manifestHeaders = castManifestHeaders(channel),
+        segmentHeaders = castSegmentHeaders(channel),
+        clearKeys = castClearKeys(channel),
+    )
+}
+
+/**
+ * The ClearKey pairs the channel declares. The receiver cannot use them; the phone opens the
+ * stream with them and republishes it in the clear.
+ */
+private fun castClearKeys(channel: Channel): List<ClearKey> {
+    val declared = channel.licenseType?.lowercase().orEmpty()
+    val raw = channel.licenseKey?.trim().orEmpty()
+    if (raw.isEmpty()) return emptyList()
+    if (declared.isNotEmpty() && !declared.contains("clearkey") && !raw.contains(':')) return emptyList()
+    return ClearKeys.parse(raw).orEmpty()
+}
+
+/**
+ * The request headers the local player sends for the manifest itself. The receiver cannot send
+ * them, so the phone's origin fetches with them instead.
+ */
+private fun castManifestHeaders(channel: Channel): Map<String, String> {
+    val headers = LinkedHashMap<String, String>()
+    channel.headers.forEach { (key, value) -> if (value.isNotBlank()) headers[key] = value }
+    channel.manifestHeaders.forEach { (key, value) -> if (value.isNotBlank()) headers[key] = value }
+    return headers
+}
+
+/** The request headers every media request carries. */
+private fun castSegmentHeaders(channel: Channel): Map<String, String> {
+    val headers = LinkedHashMap<String, String>()
+    channel.headers.forEach { (key, value) -> if (value.isNotBlank()) headers[key] = value }
+    channel.streamHeaders.forEach { (key, value) -> if (value.isNotBlank()) headers[key] = value }
+    return headers
+}
+
+/**
+ * Asks the endpoint what it serves when neither the player nor the playlist says. The probe
+ * reads the same resource the player would and never decodes it.
+ */
+private suspend fun probeCastMime(url: String, channel: Channel): String? {
+    val headers = LinkedHashMap<String, String>()
+    channel.headers.forEach { (key, value) -> if (value.isNotBlank()) headers[key] = value }
+    channel.streamHeaders.forEach { (key, value) -> if (value.isNotBlank()) headers[key] = value }
+    return withContext(Dispatchers.IO) {
+        runCatching { StreamTypeDetector.detect(AppModule.httpClient(), url, headers) }.getOrNull()
+    }
+}
+
+@Composable
+private fun CastDialog(
+    state: CastUiState,
+    onSelect: (String) -> Unit,
+    onStop: () -> Unit,
+    onSearch: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Cast to device") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .heightIn(max = 360.dp)
+                    .verticalScroll(rememberScrollState()),
+            ) {
+                if (!state.available) {
+                    Text(
+                        text = "Casting isn't available on this device. Google Play services are required.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = 8.dp),
+                    )
+                } else {
+                    if (state.connectedDeviceName != null) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    text = "Connected to ${state.connectedDeviceName}",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                )
+                                Text(
+                                    text = if (state.playing) {
+                                        "Playing on the cast device. Stop casting to resume here."
+                                    } else {
+                                        "Waiting for the cast device to start this channel."
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            TextButton(onClick = onStop) { Text("Stop") }
+                        }
+                        HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
+                    }
+                    if (state.connectingDeviceName != null) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                            )
+                            Text(
+                                text = "Connecting to ${state.connectingDeviceName}…",
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
+                        }
+                    }
+                    if (state.devices.isEmpty()) {
+                        Text(
+                            text = "No cast devices found yet. Make sure your phone is on the same Wi-Fi network as your Chromecast or Android TV.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(vertical = 8.dp),
+                        )
+                    } else {
+                        state.devices.forEach { device ->
+                            CastDeviceRow(
+                                device = device,
+                                onSelect = { onSelect(device.id) },
+                            )
+                        }
+                    }
+                    state.error?.let { message ->
+                        Text(
+                            text = message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.padding(top = 8.dp),
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Row {
+                if (state.available) {
+                    TextButton(onClick = onSearch) { Text("Search") }
+                }
+                TextButton(onClick = onDismiss) { Text("Close") }
+            }
+        },
+    )
+}
+
+@Composable
+private fun CastDeviceRow(
+    device: CastDeviceOption,
+    onSelect: () -> Unit,
+) {
+    val selectable = device.enabled && !device.selected && !device.connecting
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(enabled = selectable, onClick = onSelect)
+            .padding(vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Icon(
+            imageVector = if (device.selected) Icons.Filled.CastConnected else Icons.Filled.Cast,
+            contentDescription = null,
+            tint = when {
+                device.selected -> MaterialTheme.colorScheme.primary
+                device.enabled -> MaterialTheme.colorScheme.onSurface
+                else -> MaterialTheme.colorScheme.onSurfaceVariant
+            },
+        )
+        Column(Modifier.weight(1f)) {
+            Text(
+                text = device.name,
+                style = MaterialTheme.typography.bodyLarge,
+                color = if (device.enabled) {
+                    MaterialTheme.colorScheme.onSurface
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                },
+            )
+            if (device.description.isNotBlank() && device.description != device.name) {
+                Text(
+                    text = device.description,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        when {
+            device.selected -> Text(
+                text = "Connected",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.primary,
+            )
+            device.connecting -> CircularProgressIndicator(
+                modifier = Modifier.size(18.dp),
+                strokeWidth = 2.dp,
+            )
+        }
+    }
+}
 
 @Composable
 private fun SubtitlesDialog(
@@ -663,6 +1125,78 @@ private fun VideoQualityDialog(
                             onClick = { onChoose(option) },
                         )
                     }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Done") }
+        },
+    )
+}
+
+@Composable
+private fun AudioTrackDialog(
+    options: List<AudioTrackOption>,
+    selectedKey: String?,
+    onChoose: (AudioTrackOption) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Audio track") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .heightIn(max = 360.dp)
+                    .verticalScroll(rememberScrollState()),
+            ) {
+                if (options.isEmpty()) {
+                    Text(
+                        text = "This stream has no selectable audio tracks.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = 12.dp),
+                    )
+                } else {
+                    options.forEach { option ->
+                        TrackChoiceRow(
+                            label = option.label,
+                            detail = option.detail.orEmpty(),
+                            selected = option.key == selectedKey,
+                            onClick = { onChoose(option) },
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Done") }
+        },
+    )
+}
+
+@Composable
+private fun SpeedDialog(
+    currentSpeed: Float,
+    onChoose: (Float) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Playback speed") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .heightIn(max = 360.dp)
+                    .verticalScroll(rememberScrollState()),
+            ) {
+                PLAYBACK_SPEEDS.forEach { speed ->
+                    TrackChoiceRow(
+                        label = playbackSpeedLabel(speed),
+                        detail = if (speed == 1f) "Normal speed" else "",
+                        selected = speed == currentSpeed,
+                        onClick = { onChoose(speed) },
+                    )
                 }
             }
         },

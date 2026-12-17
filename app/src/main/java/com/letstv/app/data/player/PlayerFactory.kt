@@ -376,22 +376,8 @@ object PlayerFactory {
      * `kid:key` pairs, comma separated when a stream uses several keys. KIDs shorter than 16 bytes
      * are left-padded; the Android ClearKey CDM matches on the full 16-byte value.
      */
-    private fun parseClearKey(raw: String): List<Pair<ByteArray, ByteArray>>? {
-        val body = raw.substringBefore('|').trim()
-        if (body.isEmpty()) return null
-        if (body.startsWith("http://", true) || body.startsWith("https://", true)) return null
-
-        val pairs = ArrayList<Pair<ByteArray, ByteArray>>()
-        body.split(',').forEach { group ->
-            val parts = group.trim().split(':')
-            if (parts.size != 2) return null
-            val kid = kidBytes(parts[0]) ?: return null
-            val key = parts[1].hexToBytes() ?: return null
-            if (key.size != 16) return null
-            pairs.add(kid to key)
-        }
-        return pairs.takeIf { it.isNotEmpty() }
-    }
+    private fun parseClearKey(raw: String): List<Pair<ByteArray, ByteArray>>? =
+        ClearKeys.parse(raw)?.map { it.kid to it.key }
 
     /** The key response the ClearKey CDM consumes: a JWK set of octet keys. */
     private fun jwkSet(keys: List<Pair<ByteArray, ByteArray>>): ByteArray {
@@ -411,14 +397,6 @@ object PlayerFactory {
             .toByteArray(Charsets.UTF_8)
     }
 
-    private fun kidBytes(hex: String): ByteArray? {
-        var clean = hex.trim().removePrefix("0x").removePrefix("0X")
-        if (clean.isEmpty() || clean.length > 32) return null
-        if (clean.length % 2 == 1) clean = "0$clean"
-        if (clean.length < 32) clean = "0".repeat(32 - clean.length) + clean
-        return clean.hexToBytes()
-    }
-
     private fun b64url(bytes: ByteArray): String =
         Base64.encodeToString(bytes, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
 
@@ -426,15 +404,5 @@ object PlayerFactory {
     private fun bytesToUuid(bytes: ByteArray): UUID {
         val buffer = java.nio.ByteBuffer.wrap(bytes)
         return UUID(buffer.long, buffer.long)
-    }
-
-    private fun String.hexToBytes(): ByteArray? {
-        val clean = trim().removePrefix("0x").removePrefix("0X")
-        if (clean.length % 2 != 0 || clean.isEmpty()) return null
-        return runCatching {
-            ByteArray(clean.length / 2) { i ->
-                clean.substring(i * 2, i * 2 + 2).toInt(16).toByte()
-            }
-        }.getOrNull()
     }
 }

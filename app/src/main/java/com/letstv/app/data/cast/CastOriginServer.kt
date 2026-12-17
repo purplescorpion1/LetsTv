@@ -1,0 +1,859 @@
+package com.letstv.app.data.cast
+
+import com.letstv.app.data.player.ClearKey
+import java.io.BufferedOutputStream
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.SocketTimeoutException
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import okhttp3.OkHttpClient
+import okhttp3.Request
+
+/**
+ * The phone's own media origin for a cast session.
+ *
+ * The receiver pulls every playlist and every segment from this server instead of from the
+ * broadcaster. That buys three things the receiver cannot do for itself:
+ *
+ *  - the request headers the channel declares (referer, origin, user agent, cookies) travel with
+ *    every fetch, because the phone makes the fetch;
+ *  - a DASH stream is republished as HLS with explicit segment URLs, so the receiver never has to
+ *    resolve a live segment window itself - the failure that killed BBC One and Channel 4;
+ *  - segment bytes are cached, so a segment the broadcaster has already dropped is still served
+ *    to a receiver that asks for it a second late.
+ *
+ * The server binds a LAN address so the receiver can reach it, and every resource is addressed by
+ * an opaque id: the receiver never learns a broadcaster URL, and the server never proxies an
+ * address it did not issue itself.
+ */
+class CastOriginServer(
+    private val client: OkHttpClient,
+    private val log: (String) -> Unit,
+) {
+
+    /**
+     * A source the origin may fetch on the receiver's behalf. Manifest requests and media
+     * requests carry different header bags, exactly as the local player sends them: a playlist
+     * may need a referer that its segments must not repeat.
+     */
+    data class Source(
+        val url: String,
+        val manifestHeaders: Map<String, String>,
+        val segmentHeaders: Map<String, String>,
+        /** The ClearKey pairs the channel declares. The receiver cannot use them; the phone can. */
+        val clearKeys: List<ClearKey> = emptyList(),
+    )
+
+    /** What a registered byte resource holds. */
+    enum class BlobKind {
+        /** A media segment: its samples may have to be decrypted. */
+        MEDIA,
+
+        /** An init segment: its protection boxes have to be taken out. */
+        INIT,
+    }
+
+    private data class BlobTarget(
+        val source: Source,
+        /** The decode time the segment must carry, in the media timescale of its track. */
+        val decodeTime: Long?,
+        val kind: BlobKind,
+        /** The protection the samples carry, when they carry any. */
+        val protection: CencDecryptor.Protection?,
+    )
+
+    private val dashSources = IdRegistry<Source>(64)
+    private val hlsSources = IdRegistry<Source>(256)
+    private val blobs = IdRegistry<BlobTarget>(8_192)
+    private val blobCache = ByteCache<CastOriginCachedResponse>(maxBytes = 96L * 1024 * 1024)
+    private val manifestCache = TimedCache<String, FetchedManifest>(ttlMs = 1_500L)
+    private val timescaleCache = ConcurrentHashMap<String, Long>()
+    private val protectionCache = ConcurrentHashMap<String, CencDecryptor.Protection>()
+    private val dashOrigins = ConcurrentHashMap<String, Long>()
+    private val dashSequences = ConcurrentHashMap<String, SequenceTracker>()
+    private val running = AtomicBoolean(false)
+    private val workers = Executors.newCachedThreadPool { runnable ->
+        Thread(runnable, "lets-tv-cast-origin").apply { isDaemon = true }
+    }
+
+    @Volatile
+    private var serverSocket: ServerSocket? = null
+
+    @Volatile
+    var port: Int = 0
+        private set
+
+    /** Starts the server on the given bind address. Returns false when the port cannot be taken. */
+    fun start(bindAddress: InetAddress): Boolean {
+        if (running.get()) return true
+        val socket = try {
+            ServerSocket(0, 64, bindAddress)
+        } catch (failure: Exception) {
+            log("origin: bind failed (${failure.message})")
+            return false
+        }
+        serverSocket = socket
+        port = socket.localPort
+        running.set(true)
+        workers.execute {
+            while (running.get()) {
+                val clientSocket = try {
+                    socket.accept()
+                } catch (_: Exception) {
+                    if (running.get()) continue else break
+                }
+                workers.execute { serve(clientSocket) }
+            }
+        }
+        log("origin: listening on ${bindAddress.hostAddress}:$port")
+        return true
+    }
+
+    fun stop() {
+        if (!running.getAndSet(false)) return
+        runCatching { serverSocket?.close() }
+        serverSocket = null
+        workers.shutdownNow()
+        blobCache.clear()
+        manifestCache.clear()
+        timescaleCache.clear()
+        protectionCache.clear()
+        dashOrigins.clear()
+        dashSequences.clear()
+    }
+
+    /** Registers a DASH manifest and returns the id the receiver addresses it by. */
+    fun registerDash(source: Source): String = newId().also { dashSources[it] = source }
+
+    /** Registers an HLS playlist and returns the id the receiver addresses it by. */
+    fun registerHls(source: Source): String = newId().also { hlsSources[it] = source }
+
+    /**
+     * Registers a byte resource. [decodeTime] is the base media decode time the segment has to
+     * carry once it is republished, which is what keeps a segment in step with the playlist that
+     * points at it.
+     */
+    fun registerBlob(
+        url: String,
+        headers: Map<String, String>,
+        decodeTime: Long? = null,
+        kind: BlobKind = BlobKind.MEDIA,
+        protection: CencDecryptor.Protection? = null,
+        clearKeys: List<ClearKey> = emptyList(),
+    ): String = newId().also {
+        blobs[it] = BlobTarget(Source(url, emptyMap(), headers, clearKeys), decodeTime, kind, protection)
+    }
+
+    private fun newId(): String = java.util.UUID.randomUUID().toString().replace("-", "")
+
+    // ------------------------------------------------------------------ routing
+
+    private fun serve(socket: Socket) {
+        try {
+            socket.soTimeout = 30_000
+            val reader = socket.getInputStream().bufferedReader(Charsets.ISO_8859_1)
+            val requestLine = reader.readLine() ?: return
+            val parts = requestLine.split(' ')
+            if (parts.size < 2) {
+                respond(socket, 400, "text/plain", "bad request".toByteArray())
+                return
+            }
+            val method = parts[0].uppercase()
+            val path = parts[1].substringBefore('?')
+            val headers = HashMap<String, String>()
+            while (true) {
+                val line = reader.readLine() ?: break
+                if (line.isEmpty()) break
+                val separator = line.indexOf(':')
+                if (separator > 0) {
+                    headers[line.substring(0, separator).trim().lowercase()] =
+                        line.substring(separator + 1).trim()
+                }
+            }
+            if (method == "OPTIONS") {
+                respondPreflight(socket, headers)
+                return
+            }
+            if (method != "GET" && method != "HEAD") {
+                respond(socket, 405, "text/plain", "method not allowed".toByteArray(), headers)
+                return
+            }
+            route(socket, method, path, headers)
+        } catch (_: SocketTimeoutException) {
+            // A receiver that walked away mid-request leaves nothing to report.
+        } catch (_: Exception) {
+            // Connection-level failures are the receiver's business, not the origin's.
+        } finally {
+            runCatching { socket.close() }
+        }
+    }
+
+    private fun route(
+        socket: Socket,
+        method: String,
+        path: String,
+        headers: Map<String, String>,
+    ) {
+        val segments = path.trim('/').split('/').filter { it.isNotEmpty() }
+        val headOnly = method == "HEAD"
+        when {
+            segments.size >= 2 && segments[0] == "blob" -> serveBlob(socket, segments[1], headers, headOnly)
+            segments.size >= 2 && segments[0] == "dash" -> serveDash(socket, segments, headers, headOnly)
+            segments.size >= 2 && segments[0] == "hls" -> serveHls(socket, segments[1], headers, headOnly)
+            else -> {
+                log("origin: $method $path -> 404")
+                respond(socket, 404, "text/plain", "unknown resource".toByteArray(), headers, headOnly = headOnly)
+            }
+        }
+    }
+
+    private fun serveBlob(
+        socket: Socket,
+        id: String,
+        headers: Map<String, String>,
+        headOnly: Boolean,
+    ) {
+        val target = blobs[id] ?: run {
+            log("origin: blob $id -> 404 (expired or unknown)")
+            return respond(
+                socket,
+                404,
+                "text/plain",
+                "unknown resource".toByteArray(),
+                headers,
+                headOnly = headOnly,
+            )
+        }
+        val range = headers["range"]
+        val cacheKey = target.source.url + "|" + (range ?: "")
+        val cached = blobCache.get(cacheKey)
+        if (cached != null) {
+            respond(
+                socket,
+                cached.status,
+                cached.contentType,
+                applyDecodeTime(cached.body, target),
+                headers,
+                cached.contentRange,
+                headOnly = headOnly,
+            )
+            return
+        }
+        val request = Request.Builder().url(target.source.url).apply {
+            target.source.segmentHeaders.forEach { (name, value) ->
+                if (name.isNotBlank() && value.isNotBlank()) runCatching { header(name, value) }
+            }
+            if (!range.isNullOrBlank()) header("Range", range)
+        }.get().build()
+        try {
+            client.newCall(request).execute().use { response ->
+                val body = response.body?.bytes() ?: ByteArray(0)
+                val contentType = response.header("Content-Type") ?: "application/octet-stream"
+                val contentRange = response.header("Content-Range")
+                if (response.isSuccessful && body.size <= MAX_CACHED_BLOB) {
+                    blobCache.put(
+                        cacheKey,
+                        CastOriginCachedResponse(response.code, contentType, contentRange, body),
+                    )
+                }
+                if (!response.isSuccessful) {
+                    log("origin: upstream blob ${response.code} for ${target.source.url}")
+                }
+                respond(
+                    socket,
+                    response.code,
+                    contentType,
+                    applyDecodeTime(body, target),
+                    headers,
+                    contentRange,
+                    headOnly = headOnly,
+                )
+            }
+        } catch (failure: Exception) {
+            log("origin: blob fetch failed (${failure.message})")
+            respond(socket, 502, "text/plain", "upstream failed".toByteArray(), headers, headOnly = headOnly)
+        }
+    }
+
+    /**
+     * Puts the segment on the playlist's own timeline, and takes the protection off it when the
+     * channel's key is available.
+     *
+     * The broadcaster's segments carry the broadcaster's absolute media time; the republished
+     * playlist starts at zero. The receiver's player reads the timestamp out of the segment and
+     * checks it against the playlist, so the two have to agree.
+     */
+    private fun applyDecodeTime(body: ByteArray, target: BlobTarget): ByteArray {
+        val cleared = when {
+            target.kind == BlobKind.INIT && target.source.clearKeys.isNotEmpty() ->
+                CencDecryptor.decryptInit(body) ?: body
+            target.kind == BlobKind.MEDIA && target.protection != null ->
+                CencDecryptor.decryptSegment(body, target.protection) ?: body
+            else -> body
+        }
+        val decodeTime = target.decodeTime ?: return cleared
+        return Mp4MediaTime.setDecodeTime(cleared, decodeTime) ?: cleared
+    }
+
+    private fun serveDash(
+        socket: Socket,
+        segments: List<String>,
+        requestHeaders: Map<String, String>,
+        headOnly: Boolean,
+    ) {
+        val id = segments[1]
+        val source = dashSources[id] ?: return respond(
+            socket,
+            404,
+            "text/plain",
+            "unknown resource".toByteArray(),
+            requestHeaders,
+            headOnly = headOnly,
+        )
+        val fetched = fetchManifest(source) ?: return respond(
+            socket,
+            502,
+            "text/plain",
+            "manifest fetch failed".toByteArray(),
+            requestHeaders,
+            headOnly = headOnly,
+        )
+        val manifest = DashManifestParser.parse(fetched.body, fetched.finalUrl) ?: return respond(
+            socket,
+            502,
+            "text/plain",
+            "manifest parse failed".toByteArray(),
+            requestHeaders,
+            headOnly = headOnly,
+        )
+        val video = DashPlanner.selectVideo(manifest)
+        val audio = DashPlanner.selectAudio(manifest)
+        val window = DashPlanner.commonWindow(
+            manifest,
+            listOfNotNull(video, audio),
+            System.currentTimeMillis(),
+        )
+        // Both renditions are published on one timeline: the origin is anchored once on the first
+        // poll so live refreshes keep incrementing decode times instead of jumping back to zero.
+        val videoSegments = window?.let { value ->
+            video?.let { DashPlanner.covering(manifest, it, value) }.orEmpty()
+        }.orEmpty()
+        val audioSegments = window?.let { value ->
+            audio?.let { DashPlanner.covering(manifest, it, value) }.orEmpty()
+        }.orEmpty()
+        val candidateOrigin = listOfNotNull(
+            videoSegments.firstOrNull()?.startTimeMs,
+            audioSegments.firstOrNull()?.startTimeMs,
+        ).minOrNull() ?: window?.startMs ?: 0L
+        val origin = dashOrigins.putIfAbsent(id, candidateOrigin) ?: candidateOrigin
+        val rendition = segments.getOrNull(2)
+        val body = when (rendition) {
+            null -> buildMaster(
+                manifest,
+                id,
+                if (videoSegments.isNotEmpty()) video else null,
+                if (audioSegments.isNotEmpty()) audio else null,
+            )
+            "v" -> buildMediaPlaylist(id, "v", manifest, source, video, videoSegments, origin)
+            "a" -> buildMediaPlaylist(id, "a", manifest, source, audio, audioSegments, origin)
+            else -> null
+        }
+        if (body == null) {
+            log("origin: dash $id/${rendition ?: "master"} -> 404 (no playable rendition)")
+            respond(socket, 404, "text/plain", "no playable rendition".toByteArray(), requestHeaders, headOnly = headOnly)
+            return
+        }
+        log("origin: dash $id/${rendition ?: "master"} -> 200")
+        respond(socket, 200, "application/vnd.apple.mpegurl", body.toByteArray(), requestHeaders, headOnly = headOnly)
+    }
+
+    private fun buildMaster(
+        manifest: DashManifest,
+        id: String,
+        video: DashRepresentation?,
+        audio: DashRepresentation?,
+    ): String? {
+        if (video == null && audio == null) return null
+        val builder = StringBuilder()
+        builder.append("#EXTM3U\n")
+        builder.append("#EXT-X-VERSION:7\n")
+        if (audio != null) {
+            builder.append(
+                "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a1\"," +
+                    "NAME=\"${audio.language ?: "Audio"}\"," +
+                    (audio.language?.let { "LANGUAGE=\"$it\"," } ?: "") +
+                    "DEFAULT=YES,AUTOSELECT=YES," +
+                    "URI=\"/dash/$id/a\"\n",
+            )
+        }
+        val bandwidth = (video?.bandwidth ?: 0L) + (audio?.bandwidth ?: 0L)
+        val resolution = video?.let { "${it.width ?: 0}x${it.height ?: 0}" }
+        val codecs = listOfNotNull(video?.codecs, audio?.codecs).joinToString(",")
+        builder.append("#EXT-X-STREAM-INF:BANDWIDTH=$bandwidth")
+        if (audio != null) builder.append(",AUDIO=\"a1\"")
+        if (resolution != null && !resolution.startsWith("0x")) builder.append(",RESOLUTION=$resolution")
+        if (codecs.isNotBlank()) builder.append(",CODECS=\"$codecs\"")
+        builder.append('\n')
+        builder.append(if (video != null) "/dash/$id/v" else "/dash/$id/a")
+        builder.append('\n')
+        return builder.toString()
+    }
+
+    /**
+     * The media playlist of one rendition: the segments that cover the shared window, with the
+     * decode time each segment has to carry so the receiver's timeline and the playlist agree.
+     */
+    private fun buildMediaPlaylist(
+        dashId: String,
+        rendition: String,
+        manifest: DashManifest,
+        source: Source,
+        representation: DashRepresentation?,
+        segments: List<PlannedSegment>,
+        originMs: Long,
+    ): String? {
+        if (representation == null) return null
+        val template = representation.template ?: return null
+        if (segments.isEmpty()) return null
+
+        val effectiveBase = representation.baseUrl.ifBlank { manifest.baseUrl }
+        val initUrl = DashPlanner.expandInitializationUrl(effectiveBase, representation, template)
+        val timescale = initUrl?.let { mediaTimescale(it, source.segmentHeaders) }
+        val scheme = CencDecryptor.Scheme.from(manifest.drm.mp4Scheme)
+        val protection = initUrl?.let { mediaProtection(it, source, scheme) }
+
+        val sequences = if (representation.timeline.isNotEmpty()) {
+            val tracker = dashSequences.computeIfAbsent("$dashId:$rendition") { SequenceTracker() }
+            tracker.assign(segments)
+        } else {
+            segments.map { it.sequence }
+        }
+
+        val builder = StringBuilder()
+        builder.append("#EXTM3U\n")
+        builder.append("#EXT-X-VERSION:7\n")
+        if (!manifest.dynamic) {
+            builder.append("#EXT-X-PLAYLIST-TYPE:VOD\n")
+        }
+        val target = segments.maxOf { it.durationMs }.coerceAtLeast(1L)
+        builder.append("#EXT-X-TARGETDURATION:").append((target + 999) / 1000).append('\n')
+        builder.append("#EXT-X-MEDIA-SEQUENCE:").append(sequences.first()).append('\n')
+        if (initUrl != null) {
+            val initId = registerBlob(
+                url = initUrl,
+                headers = source.segmentHeaders,
+                kind = BlobKind.INIT,
+                clearKeys = source.clearKeys,
+            )
+            builder.append("#EXT-X-MAP:URI=\"/blob/$initId\"\n")
+        }
+        segments.forEach { segment ->
+            val offsetMs = (segment.startTimeMs - originMs).coerceAtLeast(0L)
+            val decodeTime = timescale?.let { offsetMs * it / 1000L }
+            val segmentId = registerBlob(
+                url = segment.url,
+                headers = source.segmentHeaders,
+                decodeTime = decodeTime,
+                protection = protection,
+            )
+            val seconds = segment.durationMs / 1000.0
+            builder.append("#EXTINF:").append(String.format(java.util.Locale.US, "%.3f", seconds)).append(",\n")
+            builder.append("/blob/").append(segmentId).append('\n')
+        }
+        if (!manifest.dynamic) {
+            builder.append("#EXT-X-ENDLIST\n")
+        }
+        return builder.toString()
+    }
+
+    /**
+     * The media timescale of a track, read from its init segment.
+     *
+     * The manifest's own timescale counts segment boundaries; the samples inside the fragments
+     * run on the track's timescale, and the two differ on live feeds. A timestamp only means
+     * anything in the timescale the samples use, so the init segment is the authority.
+     */
+    private fun mediaTimescale(initUrl: String, headers: Map<String, String>): Long? {
+        timescaleCache[initUrl]?.let { return it }
+        val bytes = fetchBytes(initUrl, headers) ?: return null
+        val timescale = Mp4MediaTime.mediaTimescale(bytes) ?: return null
+        timescaleCache[initUrl] = timescale
+        return timescale
+    }
+
+    /** The protection the track's samples carry, when the channel declares a key for them. */
+    private fun mediaProtection(
+        initUrl: String,
+        source: Source,
+        scheme: CencDecryptor.Scheme,
+    ): CencDecryptor.Protection? {
+        if (source.clearKeys.isEmpty()) return null
+        val cacheKey = "$initUrl|${scheme.name}"
+        protectionCache[cacheKey]?.let { return it }
+        val bytes = fetchBytes(initUrl, source.segmentHeaders) ?: return null
+        return CencDecryptor.protection(bytes, source.clearKeys, scheme)?.also {
+            protectionCache[cacheKey] = it
+        }
+    }
+
+    private fun serveHls(
+        socket: Socket,
+        id: String,
+        requestHeaders: Map<String, String>,
+        headOnly: Boolean,
+    ) {
+        val source = hlsSources[id] ?: run {
+            log("origin: hls $id -> 404")
+            return respond(
+                socket,
+                404,
+                "text/plain",
+                "unknown resource".toByteArray(),
+                requestHeaders,
+                headOnly = headOnly,
+            )
+        }
+        val fetched = fetchManifest(source) ?: run {
+            log("origin: hls $id -> 502 (fetch failed)")
+            return respond(
+                socket,
+                502,
+                "text/plain",
+                "playlist fetch failed".toByteArray(),
+                requestHeaders,
+                headOnly = headOnly,
+            )
+        }
+        val rewritten = HlsPlaylistRewriter.rewrite(fetched.body, fetched.finalUrl) { uri, isInit, isPlaylist ->
+            if (isPlaylist || isPlaylistUri(uri)) {
+                "/hls/" + registerHls(
+                    CastOriginServer.Source(
+                        uri,
+                        source.manifestHeaders,
+                        source.segmentHeaders,
+                        source.clearKeys,
+                    ),
+                )
+            } else {
+                "/blob/" + registerBlob(
+                    url = uri,
+                    headers = source.segmentHeaders,
+                    kind = if (isInit) BlobKind.INIT else BlobKind.MEDIA,
+                    clearKeys = source.clearKeys,
+                )
+            }
+        }
+        log("origin: hls $id -> 200")
+        respond(socket, 200, "application/vnd.apple.mpegurl", rewritten.toByteArray(), requestHeaders, headOnly = headOnly)
+    }
+
+    private fun isPlaylistUri(uri: String): Boolean {
+        val path = uri.substringBefore('?').substringBefore('#').lowercase()
+        return path.endsWith(".m3u8") || path.endsWith(".m3u")
+    }
+
+    private fun fetchManifest(source: Source): FetchedManifest? {
+        manifestCache.get(source.url)?.let { return it }
+        val request = Request.Builder().url(source.url).apply {
+            source.manifestHeaders.forEach { (name, value) ->
+                if (name.isNotBlank() && value.isNotBlank()) runCatching { header(name, value) }
+            }
+        }.get().build()
+        return try {
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    log("origin: manifest ${response.code} for ${source.url}")
+                    return null
+                }
+                val bytes = response.body?.bytes() ?: return null
+                val fetched = FetchedManifest(
+                    finalUrl = response.request.url.toString(),
+                    body = String(bytes, Charsets.UTF_8),
+                )
+                manifestCache.put(source.url, fetched)
+                fetched
+            }
+        } catch (failure: Exception) {
+            log("origin: fetch failed for ${source.url} (${failure.message})")
+            null
+        }
+    }
+
+    private fun fetchBytes(url: String, headers: Map<String, String>): ByteArray? {
+        val request = Request.Builder().url(url).apply {
+            headers.forEach { (name, value) ->
+                if (name.isNotBlank() && value.isNotBlank()) runCatching { header(name, value) }
+            }
+        }.get().build()
+        return try {
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) null else response.body?.bytes()
+            }
+        } catch (failure: Exception) {
+            log("origin: fetch failed for $url (${failure.message})")
+            null
+        }
+    }
+
+    private fun respondPreflight(socket: Socket, requestHeaders: Map<String, String>) {
+        val allowHeaders = requestHeaders["access-control-request-headers"]
+            ?.takeIf { it.isNotBlank() }
+            ?: DEFAULT_CORS_ALLOW_HEADERS
+        val head = buildString {
+            append("HTTP/1.1 204 No Content\r\n")
+            appendCorsHeaders(this, allowHeaders)
+            append("Access-Control-Max-Age: 86400\r\n")
+            append("Content-Length: 0\r\n")
+            append("Cache-Control: no-store\r\n")
+            append("Connection: close\r\n\r\n")
+        }
+        BufferedOutputStream(socket.getOutputStream()).use { out ->
+            out.write(head.toByteArray(Charsets.ISO_8859_1))
+            out.flush()
+        }
+    }
+
+    private fun respond(
+        socket: Socket,
+        status: Int,
+        contentType: String,
+        body: ByteArray,
+        requestHeaders: Map<String, String> = emptyMap(),
+        contentRange: String? = null,
+        headOnly: Boolean = false,
+    ) {
+        val allowHeaders = requestHeaders["access-control-request-headers"]
+            ?.takeIf { it.isNotBlank() }
+            ?: DEFAULT_CORS_ALLOW_HEADERS
+        val head = buildString {
+            append("HTTP/1.1 ").append(status).append(' ').append(reason(status)).append("\r\n")
+            append("Content-Type: ").append(contentType).append("\r\n")
+            append("Content-Length: ").append(body.size).append("\r\n")
+            append("Accept-Ranges: bytes\r\n")
+            if (contentRange != null) append("Content-Range: ").append(contentRange).append("\r\n")
+            appendCorsHeaders(this, allowHeaders)
+            append("Cache-Control: no-store\r\n")
+            append("Connection: close\r\n\r\n")
+        }
+        BufferedOutputStream(socket.getOutputStream()).use { out ->
+            out.write(head.toByteArray(Charsets.ISO_8859_1))
+            if (!headOnly && body.isNotEmpty()) {
+                out.write(body)
+            }
+            out.flush()
+        }
+    }
+
+    private fun appendCorsHeaders(builder: StringBuilder, allowHeaders: String) {
+        builder.append("Access-Control-Allow-Origin: *\r\n")
+        builder.append("Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n")
+        builder.append("Access-Control-Allow-Headers: ").append(allowHeaders).append("\r\n")
+        builder.append("Access-Control-Expose-Headers: Content-Length, Content-Range, Content-Type, Accept-Ranges\r\n")
+        builder.append("Access-Control-Allow-Private-Network: true\r\n")
+    }
+
+    private fun reason(status: Int): String = when (status) {
+        200 -> "OK"
+        204 -> "No Content"
+        206 -> "Partial Content"
+        400 -> "Bad Request"
+        404 -> "Not Found"
+        405 -> "Method Not Allowed"
+        502 -> "Bad Gateway"
+        else -> "Error"
+    }
+
+    private data class FetchedManifest(
+        val finalUrl: String,
+        val body: String,
+    )
+
+    private class SequenceTracker {
+        private val assigned = HashMap<Long, Long>()
+        private var nextSequence = 1L
+
+        @Synchronized
+        fun assign(segments: List<PlannedSegment>): List<Long> = segments.map { segment ->
+            assigned[segment.startTimeMs] ?: nextSequence++.also { seq ->
+                assigned[segment.startTimeMs] = seq
+            }
+        }.also {
+            if (assigned.size > 128) {
+                val oldest = assigned.keys.sorted().take(assigned.size - 64)
+                oldest.forEach(assigned::remove)
+            }
+        }
+    }
+
+    private companion object {
+        const val MAX_CACHED_BLOB = 32 * 1024 * 1024
+        const val DEFAULT_CORS_ALLOW_HEADERS =
+            "Range, Origin, Accept, Content-Type, Access-Control-Request-Private-Network"
+    }
+}
+
+/** Rewrites the child references of an HLS playlist so they point at the origin. */
+object HlsPlaylistRewriter {
+
+    private val uriAttribute = Regex("""URI="([^"]*)"""", RegexOption.IGNORE_CASE)
+
+    /**
+     * [resolve] maps an absolute child URI to the path the receiver should request. The second
+     * argument marks an init segment (`#EXT-X-MAP`), and the third marks a child HLS playlist
+     * (`#EXT-X-STREAM-INF`, `#EXT-X-MEDIA`, `#EXT-X-I-FRAME-STREAM-INF`).
+     */
+    fun rewrite(
+        playlist: String,
+        baseUrl: String,
+        resolve: (uri: String, isInit: Boolean, isPlaylist: Boolean) -> String,
+    ): String {
+        val output = StringBuilder()
+        var nextLineIsPlaylist = false
+        playlist.lineSequence().forEach { rawLine ->
+            val line = rawLine.trimEnd('\r')
+            val trimmed = line.trim()
+            if (trimmed.isEmpty()) {
+                output.append('\n')
+                return@forEach
+            }
+            if (trimmed.startsWith("#")) {
+                if (trimmed.startsWith("#EXT-X-STREAM-INF", ignoreCase = true)) {
+                    nextLineIsPlaylist = true
+                }
+                val isInit = trimmed.startsWith("#EXT-X-MAP", ignoreCase = true)
+                val isPlaylistTag = trimmed.startsWith("#EXT-X-MEDIA", ignoreCase = true) ||
+                    trimmed.startsWith("#EXT-X-I-FRAME-STREAM-INF", ignoreCase = true)
+                output.append(rewriteTags(line, baseUrl, resolve, isInit, isPlaylistTag)).append('\n')
+                return@forEach
+            }
+            val isPlaylist = nextLineIsPlaylist
+            nextLineIsPlaylist = false
+            val absolute = DashPlanner.resolveUrl(baseUrl, trimmed)
+            if (absolute == null) {
+                output.append(line).append('\n')
+            } else {
+                output.append(resolve(absolute, false, isPlaylist)).append('\n')
+            }
+        }
+        return output.toString()
+    }
+
+    private fun rewriteTags(
+        line: String,
+        baseUrl: String,
+        resolve: (String, Boolean, Boolean) -> String,
+        isInit: Boolean,
+        isPlaylist: Boolean,
+    ): String =
+        uriAttribute.replace(line) { match ->
+            val raw = match.groupValues[1]
+            if (raw.startsWith("data:", ignoreCase = true)) {
+                match.value
+            } else {
+                val absolute = DashPlanner.resolveUrl(baseUrl, raw)
+                if (absolute == null) {
+                    match.value
+                } else {
+                    "URI=\"${resolve(absolute, isInit, isPlaylist)}\""
+                }
+            }
+        }
+}
+
+/** A cached upstream response, kept so a late segment request still succeeds. */
+internal data class CastOriginCachedResponse(
+    val status: Int,
+    val contentType: String,
+    val contentRange: String?,
+    val body: ByteArray,
+)
+
+/**
+ * A bounded map of the ids the origin hands out.
+ *
+ * Every playlist the origin publishes registers fresh ids, so a cast that runs for hours would
+ * otherwise leave the registry behind the stream. The oldest ids are dropped first; the receiver
+ * only ever asks for the ids of the playlist it is playing.
+ */
+private class IdRegistry<V>(private val maxEntries: Int) {
+
+    private val entries = object : LinkedHashMap<String, V>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, V>?): Boolean =
+            size > maxEntries
+    }
+
+    @Synchronized
+    operator fun get(id: String): V? = entries[id]
+
+    @Synchronized
+    operator fun set(id: String, value: V) {
+        entries[id] = value
+    }
+
+    @Synchronized
+    fun clear() {
+        entries.clear()
+    }
+}
+
+/** A byte cache with a size budget, evicting the least recently used entry first. */
+private class ByteCache<V : Any>(private val maxBytes: Long) {
+
+    private val entries = object : LinkedHashMap<String, V>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, V>?): Boolean {
+            var total = 0L
+            values.forEach { value -> total += sizeOf(value) }
+            return total > maxBytes || size > 512
+        }
+    }
+
+    private fun sizeOf(value: V): Long = when (value) {
+        is ByteArray -> value.size.toLong()
+        is CastOriginCachedResponse -> value.body.size.toLong()
+        else -> 0L
+    }
+
+    @Synchronized
+    fun get(key: String): V? = entries[key]
+
+    @Synchronized
+    fun put(key: String, value: V) {
+        entries[key] = value
+    }
+
+    @Synchronized
+    fun clear() {
+        entries.clear()
+    }
+}
+
+/** A short-lived cache for manifests that are refreshed while the stream runs. */
+private class TimedCache<K, V>(private val ttlMs: Long) {
+
+    private data class Entry<V>(val value: V, val storedAtMs: Long)
+
+    private val entries = HashMap<K, Entry<V>>()
+
+    @Synchronized
+    fun get(key: K): V? {
+        val entry = entries[key] ?: return null
+        if (System.currentTimeMillis() - entry.storedAtMs > ttlMs) {
+            entries.remove(key)
+            return null
+        }
+        return entry.value
+    }
+
+    @Synchronized
+    fun put(key: K, value: V) {
+        entries[key] = Entry(value, System.currentTimeMillis())
+    }
+
+    @Synchronized
+    fun clear() {
+        entries.clear()
+    }
+}

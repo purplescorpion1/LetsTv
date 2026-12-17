@@ -1,6 +1,7 @@
 package com.letstv.app.di
 
 import android.content.Context
+import com.letstv.app.data.cast.CastController
 import com.letstv.app.data.local.AppStorage
 import com.letstv.app.data.local.BackupManager
 import com.letstv.app.data.local.PlayerPreferences
@@ -65,4 +66,11 @@ object AppModule {
     fun context(): Context = appContext
 
     fun httpClient(): OkHttpClient = httpClient
+
+    private var castController: CastController? = null
+
+    @Synchronized
+    fun cast(): CastController = castController ?: CastController(appContext, httpClient).also {
+        castController = it
+    }
 }
