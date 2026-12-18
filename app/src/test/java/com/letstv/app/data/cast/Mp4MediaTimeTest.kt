@@ -49,6 +49,18 @@ class Mp4MediaTimeTest {
         assertEquals(90_000L, Mp4MediaTime.mediaTimescale(versionOne))
     }
 
+    @Test
+    fun dashIndexBoxesAreStrippedWhenNoExplicitBaseDataOffsetIsUsed() {
+        val sidx = box("sidx", ByteArray(24))
+        val prft = box("prft", ByteArray(16))
+        val tfhd = box("tfhd", byteArrayOf(0, 2, 0, 0) + intBytes(1))
+        val moof = box("moof", box("mfhd", ByteArray(4)) + box("traf", tfhd))
+        val mdat = box("mdat", ByteArray(16))
+        val stripped = Mp4MediaTime.stripDashIndexBoxes(sidx + prft + moof + mdat)
+        val types = Mp4Boxes.topLevel(stripped).map { it.type }
+        assertEquals(listOf("moof", "mdat"), types)
+    }
+
     /** Builds a minimal `moof`/`traf`/`tfdt` chain. */
     private fun buildSegment(baseMediaDecodeTime: Long, version: Int): ByteArray {
         val tfdt = if (version == 1) {

@@ -117,7 +117,7 @@ class CencDecryptorTest {
             "senc",
             version = 0,
             flags = 0x2,
-            payload = intBytes(1) + iv16 + shortBytes(1) + shortBytes(0) + shortBytes(plain.size),
+            payload = intBytes(1) + iv16 + shortBytes(1) + shortBytes(0) + intBytes(plain.size),
         )
         val tfhd = fullBox("tfhd", version = 0, flags = 0, payload = ByteArray(4))
         val tfdt = fullBox("tfdt", version = 1, flags = 0, payload = longBytes(90_000L))
@@ -138,6 +138,184 @@ class CencDecryptorTest {
         val clear = CencDecryptor.decryptSegment(segment, protection)
         assertNotNull(clear)
         assertArrayEquals(plain, mediaData(clear!!))
+    }
+
+    @Test
+    fun schmBoxOverridesSchemeAndConstantIvCbcsDecryptsMultiSubsamples() {
+        val constIv = ByteArray(16) { index -> (0x30 + index).toByte() }
+        val pssh = box("pssh", ByteArray(24))
+        val tenc = fullBox(
+            "tenc",
+            version = 1,
+            flags = 0,
+            payload = byteArrayOf(0, ((1 shl 4) or 9).toByte(), 1, 0) +
+                kid + byteArrayOf(constIv.size.toByte()) + constIv,
+        )
+        val schm = fullBox("schm", version = 0, flags = 0, payload = "cbcs".toByteArray(Charsets.US_ASCII) + intBytes(0x10000))
+        val schi = box("schi", tenc)
+        val frma = box("frma", "avc1".toByteArray(Charsets.US_ASCII))
+        val sinf = box("sinf", frma + schm + schi)
+        val encv = box("encv", ByteArray(16) + sinf)
+        val stsd = box("stsd", byteArrayOf(0, 0, 0, 0) + intBytes(1) + encv)
+        val init = pssh + box("moov", box("trak", box("mdia", box("minf", box("stbl", stsd)))))
+
+        val protection = CencDecryptor.protection(init, listOf(ClearKey(kid, key)), CencDecryptor.Scheme.CENC)!!
+        assertEquals(CencDecryptor.Scheme.CBCS, protection.scheme)
+        assertEquals(1 to 9, protection.pattern)
+        assertEquals(0, protection.ivSize)
+        assertArrayEquals(constIv, protection.constantIv)
+
+        // Two subsamples in one sample: each resets CBC chain to constIv per ISO/IEC 23001-7 §10.4.2.
+        val part1 = ByteArray(20) { index -> (index + 1).toByte() }
+        val part2 = ByteArray(32) { index -> (index + 50).toByte() }
+        val plain = ByteArray(4) + part1 + ByteArray(4) + part2
+        val cipher = ByteArray(4) + cbcEncrypt(part1, constIv, key, 1 to 9) +
+            ByteArray(4) + cbcEncrypt(part2, constIv, key, 1 to 9)
+        val senc = fullBox(
+            "senc",
+            version = 0,
+            flags = 0x2,
+            payload = intBytes(1) +
+                shortBytes(2) +
+                shortBytes(4) + intBytes(part1.size) +
+                shortBytes(4) + intBytes(part2.size),
+        )
+        val tfhd = fullBox("tfhd", version = 0, flags = 0, payload = ByteArray(4))
+        val tfdt = fullBox("tfdt", version = 1, flags = 0, payload = longBytes(90_000L))
+        fun moofWithOffset(dataOffset: Int): ByteArray {
+            val trun = fullBox(
+                "trun",
+                version = 0,
+                flags = 0x1 or 0x200,
+                payload = intBytes(1) + intBytes(dataOffset) + intBytes(plain.size),
+            )
+            return box("moof", box("mfhd", intBytes(1)) + box("traf", tfhd + tfdt + trun + senc))
+        }
+        val moof = moofWithOffset(0)
+        val segment = moofWithOffset(moof.size + 8) + box("mdat", cipher)
+        val clear = CencDecryptor.decryptSegment(segment, protection)!!
+        assertArrayEquals(plain, mediaData(clear))
+    }
+
+    @Test
+    fun chunkedSegmentWithMultipleMoofsDecryptsAllFragments() {
+        val plain1 = ByteArray(32) { index -> (index + 1).toByte() }
+        val plain2 = ByteArray(32) { index -> (index + 40).toByte() }
+        val seg1 = protectedSegment(plain1, iv, key)
+        val seg2 = protectedSegment(plain2, iv, key)
+        val protection = CencDecryptor.Protection(key, CencDecryptor.Scheme.CENC)
+        val clear = CencDecryptor.decryptSegment(seg1 + seg2, protection)!!
+        val mdats = Mp4Boxes.topLevel(clear).filter { it.type == "mdat" }
+        assertEquals(2, mdats.size)
+        assertArrayEquals(plain1, clear.copyOfRange(mdats[0].payloadStart, mdats[0].end))
+        assertArrayEquals(plain2, clear.copyOfRange(mdats[1].payloadStart, mdats[1].end))
+        assertFalse(String(clear, Charsets.ISO_8859_1).contains("senc"))
+    }
+
+    @Test
+    fun clearKeysParsesUuidHyphensSemicolonsAndJsonFormats() {
+        val uuidStyle = "00000000-0000-0000-0000-00000000000a:5ce85f1a-a577-1900-b952-f0ba58857d7a"
+        val parsedUuid = com.letstv.app.data.player.ClearKeys.parse(uuidStyle)
+        assertNotNull(parsedUuid)
+        assertEquals(1, parsedUuid!!.size)
+        assertEquals(0x0a.toByte(), parsedUuid[0].kid[15])
+
+        val jwk = """{"keys":[{"kty":"oct","kid":"AAAAAAAAAAAAAAAABjNC","k":"XOhfGqV3GQC5UvC6WIV9eg"}]}"""
+        val parsedJwk = com.letstv.app.data.player.ClearKeys.parse(jwk)
+        assertNotNull(parsedJwk)
+        assertEquals(1, parsedJwk!!.size)
+        assertEquals(16, parsedJwk[0].kid.size)
+        assertEquals(16, parsedJwk[0].key.size)
+
+        val mapJson = """{"0000000000000000000000000063340a":"5ce85f1aa5771900b952f0ba58857d7a"}"""
+        val parsedMap = com.letstv.app.data.player.ClearKeys.parse(mapJson)
+        assertNotNull(parsedMap)
+        assertEquals(0x63.toByte(), parsedMap!![0].kid[13])
+    }
+
+    @Test
+    fun seigSampleGroupBoxesAreStrippedWhileOtherGroupsRemainAndOffsetsStayExact() {
+        val plain = ByteArray(32) { index -> (index * 3 + 7).toByte() }
+        val cipherText = ctrEncrypt(plain, iv, key)
+        val senc = fullBox(
+            "senc",
+            version = 0,
+            flags = 0x2,
+            payload = intBytes(1) + iv + shortBytes(1) + shortBytes(0) + intBytes(plain.size),
+        )
+        val sbgpSeig = fullBox(
+            "sbgp",
+            version = 0,
+            flags = 0,
+            payload = "seig".toByteArray(Charsets.US_ASCII) + intBytes(1) + intBytes(1) + intBytes(0x10001),
+        )
+        val sgpdSeig = fullBox(
+            "sgpd",
+            version = 1,
+            flags = 0,
+            payload = "seig".toByteArray(Charsets.US_ASCII) + intBytes(20) + intBytes(1) +
+                byteArrayOf(0, 0, 1, 8) + kid,
+        )
+        val sbgpRoll = fullBox(
+            "sbgp",
+            version = 0,
+            flags = 0,
+            payload = "roll".toByteArray(Charsets.US_ASCII) + intBytes(1) + intBytes(1) + intBytes(1),
+        )
+        val tfhd = fullBox("tfhd", version = 0, flags = 0x20000, payload = intBytes(1))
+        val tfdt = fullBox("tfdt", version = 1, flags = 0, payload = longBytes(90_000L))
+        fun moofWithOffset(dataOffset: Int): ByteArray {
+            val trun = fullBox(
+                "trun",
+                version = 0,
+                flags = 0x1 or 0x200,
+                payload = intBytes(1) + intBytes(dataOffset) + intBytes(plain.size),
+            )
+            val traf = box("traf", tfhd + tfdt + trun + senc + sbgpSeig + sgpdSeig + sbgpRoll)
+            return box("moof", box("mfhd", intBytes(1)) + traf)
+        }
+        val moof = moofWithOffset(0)
+        val segment = moofWithOffset(moof.size + 8) + box("mdat", cipherText)
+        val clear = CencDecryptor.decryptSegment(
+            segment,
+            CencDecryptor.Protection(key, CencDecryptor.Scheme.CENC),
+        )!!
+
+        val clearText = String(clear, Charsets.ISO_8859_1)
+        assertFalse(clearText.contains("seig"))
+        assertFalse(clearText.contains("sgpd"))
+        assertTrue(clearText.contains("roll"))
+        assertArrayEquals(plain, mediaData(clear))
+
+        val outMoof = Mp4Boxes.topLevel(clear).first { it.type == "moof" }
+        val outMdat = Mp4Boxes.topLevel(clear).first { it.type == "mdat" }
+        val outTraf = Mp4Boxes.children(clear, outMoof).first { it.type == "traf" }
+        val outTrun = Mp4Boxes.children(clear, outTraf).first { it.type == "trun" }
+        val dataOffset = Mp4Boxes.readInt(clear, outTrun.payloadStart + 8)
+        assertEquals(outMdat.payloadStart, outMoof.start + dataOffset)
+    }
+
+    @Test
+    fun muxedMultiTrackInitResolvesPerTrackClearKeys() {
+        val kid2 = ByteArray(16) { index -> (0xB0 + index).toByte() }
+        val key2 = ByteArray(16) { index -> (index * 11 + 3).toByte() }
+        fun trakWithId(id: Int, trackKid: ByteArray): ByteArray {
+            val tkhd = fullBox("tkhd", version = 0, flags = 7, payload = intBytes(0) + intBytes(0) + intBytes(id) + ByteArray(72))
+            val tenc = fullBox("tenc", version = 0, flags = 0, payload = byteArrayOf(0, 0, 1, 8) + trackKid)
+            val sinf = box("sinf", box("frma", "avc1".toByteArray(Charsets.US_ASCII)) + box("schi", tenc))
+            val encv = box("encv", ByteArray(16) + sinf)
+            val stsd = box("stsd", byteArrayOf(0, 0, 0, 0) + intBytes(1) + encv)
+            return box("trak", tkhd + box("mdia", box("minf", box("stbl", stsd))))
+        }
+        val init = box("moov", trakWithId(1, kid) + trakWithId(2, kid2))
+        val protection = CencDecryptor.protection(
+            init,
+            listOf(ClearKey(kid, key), ClearKey(kid2, key2)),
+            CencDecryptor.Scheme.CENC,
+        )!!
+        assertEquals(2, protection.byTrackId.size)
+        assertArrayEquals(key, protection.byTrackId[1]?.key)
+        assertArrayEquals(key2, protection.byTrackId[2]?.key)
     }
 
     @Test
@@ -211,7 +389,7 @@ class CencDecryptorTest {
             "senc",
             version = 0,
             flags = 0x2,
-            payload = intBytes(1) + iv + shortBytes(1) + shortBytes(0) + shortBytes(plain.size),
+            payload = intBytes(1) + iv + shortBytes(1) + shortBytes(0) + intBytes(plain.size),
         )
         val tfhd = fullBox("tfhd", version = 0, flags = 0, payload = ByteArray(4))
         val tfdt = fullBox("tfdt", version = 1, flags = 0, payload = longBytes(90_000L))
@@ -274,7 +452,7 @@ class CencDecryptorTest {
         val cipher = Cipher.getInstance("AES/ECB/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"))
         val output = ByteArray(input.size)
-        var chain = iv.copyOf(8) + ByteArray(8)
+        var chain = if (iv.size >= 16) iv.copyOf(16) else iv.copyOf(8) + ByteArray(8)
         val period = pattern.first + pattern.second
         var offset = 0
         var blockIndex = 0

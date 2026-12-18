@@ -447,39 +447,62 @@ class CastController(
      */
     private suspend fun planRequest(request: CastMediaRequest): PlannedRequest {
         origin.start()
+        var effectiveRequest = request
+        val clearKeyUrl = effectiveRequest.clearKeyLicenseUrl
+        if (effectiveRequest.clearKeys.isEmpty() && !clearKeyUrl.isNullOrBlank()) {
+            val contentType = castContentTypeOrNull(effectiveRequest.mimeType, effectiveRequest.url)
+            val kind = when (contentType) {
+                "application/dash+xml" -> CastOriginKind.DASH
+                "application/x-mpegURL" -> CastOriginKind.HLS
+                else -> null
+            }
+            if (kind != null) {
+                val resolved = origin.resolveClearKeys(
+                    kind = kind,
+                    url = effectiveRequest.url,
+                    manifestHeaders = effectiveRequest.manifestHeaders,
+                    segmentHeaders = effectiveRequest.segmentHeaders,
+                    clearKeyLicenseUrl = clearKeyUrl,
+                    licenseHeaders = effectiveRequest.licenseHeaders,
+                )
+                if (resolved.isNotEmpty()) {
+                    effectiveRequest = effectiveRequest.copy(clearKeys = resolved)
+                }
+            }
+        }
         val plan = CastSourcePlanner.plan(
-            mimeType = request.mimeType,
-            url = request.url,
-            manifestHeaders = request.manifestHeaders,
-            segmentHeaders = request.segmentHeaders,
+            mimeType = effectiveRequest.mimeType,
+            url = effectiveRequest.url,
+            manifestHeaders = effectiveRequest.manifestHeaders,
+            segmentHeaders = effectiveRequest.segmentHeaders,
             origin = origin,
-            clearKeys = request.clearKeys,
+            clearKeys = effectiveRequest.clearKeys,
         )
         if (plan is CastSourcePlan.Rejected) {
-            return PlannedRequest(request, plan)
+            return PlannedRequest(effectiveRequest, plan)
         }
         if (plan is CastSourcePlan.Relayed) {
             val inspection = origin.inspect(
                 kind = plan.kind,
-                url = request.url,
-                manifestHeaders = request.manifestHeaders,
-                segmentHeaders = request.segmentHeaders,
-                clearKeys = request.clearKeys,
+                url = effectiveRequest.url,
+                manifestHeaders = effectiveRequest.manifestHeaders,
+                segmentHeaders = effectiveRequest.segmentHeaders,
+                clearKeys = effectiveRequest.clearKeys,
             )
             if (inspection.drmProtected) {
-                Log.w(TAG, "origin: ${request.url} is ${inspection.drmLabel ?: "DRM"}-protected")
+                Log.w(TAG, "origin: ${effectiveRequest.url} is ${inspection.drmLabel ?: "DRM"}-protected")
                 return PlannedRequest(
-                    request,
+                    effectiveRequest,
                     CastSourcePlan.Rejected(
                         "This channel is ${inspection.drmLabel ?: "DRM"}-protected. " +
                             "The default Cast receiver cannot decrypt it, so it stays on the phone.",
                     ),
                 )
             }
-            Log.i(TAG, "origin: ${request.url} -> ${plan.url}")
-            return PlannedRequest(relayedRequest(request, plan.url, plan.kind), plan)
+            Log.i(TAG, "origin: ${effectiveRequest.url} -> ${plan.url}")
+            return PlannedRequest(relayedRequest(effectiveRequest, plan.url, plan.kind), plan)
         }
-        return PlannedRequest(request, plan)
+        return PlannedRequest(effectiveRequest, plan)
     }
 
     /** A request that has been routed to the receiver, or refused with a reason. */

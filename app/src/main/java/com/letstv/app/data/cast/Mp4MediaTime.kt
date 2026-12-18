@@ -87,6 +87,33 @@ object Mp4MediaTime {
         return setDecodeTime(data, shifted)
     }
 
+    /**
+     * Strips DASH-specific `sidx` and `prft` boxes when a segment is republished into HLS.
+     *
+     * Those boxes carry the broadcaster's original byte sizes and absolute timestamps; once CENC
+     * boxes are removed or `tfdt` is rebased, stale `sidx` sizes/timestamps can trip strict MSE
+     * parsers. Left untouched if any `tfhd` carries an explicit file-relative `base_data_offset`.
+     */
+    fun stripDashIndexBoxes(data: ByteArray): ByteArray {
+        val top = Mp4Boxes.topLevel(data)
+        if (top.none { it.type == "sidx" || it.type == "prft" }) return data
+        val usesBaseOffset = top.filter { it.type == "moof" }.any { moof ->
+            Mp4Boxes.children(data, moof).filter { it.type == "traf" }.any { traf ->
+                val tfhd = Mp4Boxes.find(data, traf, "tfhd") ?: return@any false
+                val payload = tfhd.payloadStart
+                payload + 4 <= tfhd.end && (data[payload + 3].toInt() and 0x1) != 0
+            }
+        }
+        if (usesBaseOffset) return data
+        val out = java.io.ByteArrayOutputStream(data.size)
+        top.forEach { box ->
+            if (box.type != "sidx" && box.type != "prft") {
+                out.write(data, box.start, box.size)
+            }
+        }
+        return out.toByteArray()
+    }
+
     private data class Box(
         val type: String,
         val start: Int,

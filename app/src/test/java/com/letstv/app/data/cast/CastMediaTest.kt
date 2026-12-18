@@ -74,4 +74,22 @@ class CastMediaTest {
         assertFalse(isLiveCastStream(false, null, "https://example.test/movie.mp4"))
         assertTrue(isLiveCastStream(true, "video/mp4", "https://example.test/movie.mp4"))
     }
+
+    @Test
+    fun progressiveSniffingRecognisesMpegTsMp4AndWebm() {
+        val tsPrefix = ByteArray(190).also {
+            it[0] = 0x47
+            it[188] = 0x47
+        }
+        assertEquals("video/mp2t", detectProgressiveCastContentType("application/octet-stream", tsPrefix))
+        assertEquals("video/mp2t", detectProgressiveCastContentType("video/mp2t", ByteArray(0)))
+        assertEquals(
+            "video/mp4",
+            detectProgressiveCastContentType(null, byteArrayOf(0, 0, 0, 24, 'f'.code.toByte(), 't'.code.toByte(), 'y'.code.toByte(), 'p'.code.toByte())),
+        )
+        assertEquals(
+            "video/webm",
+            detectProgressiveCastContentType(null, byteArrayOf(0x1A, 0x45, 0xDF.toByte(), 0xA3.toByte())),
+        )
+    }
 }

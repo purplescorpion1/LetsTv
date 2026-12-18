@@ -6,6 +6,8 @@ import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketTimeoutException
+import java.net.URLDecoder
+import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -67,7 +69,7 @@ class CastOriginServer(
 
     private val dashSources = IdRegistry<Source>(64)
     private val hlsSources = IdRegistry<Source>(256)
-    private val blobs = IdRegistry<BlobTarget>(8_192)
+    private val blobs = IdRegistry<BlobTarget>(32_768)
     private val blobCache = ByteCache<CastOriginCachedResponse>(maxBytes = 96L * 1024 * 1024)
     private val manifestCache = TimedCache<String, FetchedManifest>(ttlMs = 1_500L)
     private val timescaleCache = ConcurrentHashMap<String, Long>()
@@ -228,16 +230,22 @@ class CastOriginServer(
             )
         }
         val range = headers["range"]
-        val cacheKey = target.source.url + "|" + (range ?: "")
+        val transformsBytes = (target.kind == BlobKind.INIT && target.source.clearKeys.isNotEmpty()) ||
+            target.protection != null ||
+            target.decodeTime != null
+        val upstreamRange = if (transformsBytes) null else range
+        val cacheKey = target.source.url + "|" + (upstreamRange ?: "")
         val cached = blobCache.get(cacheKey)
         if (cached != null) {
-            respond(
-                socket,
-                cached.status,
-                cached.contentType,
-                applyDecodeTime(cached.body, target),
-                headers,
-                cached.contentRange,
+            val transformed = applyDecodeTime(cached.body, target)
+            respondPossiblyRanged(
+                socket = socket,
+                status = cached.status,
+                contentType = cached.contentType,
+                body = transformed,
+                requestHeaders = headers,
+                upstreamContentRange = cached.contentRange,
+                requestedRange = if (transformsBytes) range else null,
                 headOnly = headOnly,
             )
             return
@@ -246,13 +254,29 @@ class CastOriginServer(
             target.source.segmentHeaders.forEach { (name, value) ->
                 if (name.isNotBlank() && value.isNotBlank()) runCatching { header(name, value) }
             }
-            if (!range.isNullOrBlank()) header("Range", range)
+            if (!upstreamRange.isNullOrBlank()) header("Range", upstreamRange)
         }.get().build()
         try {
-            client.newCall(request).execute().use { response ->
-                val body = response.body?.bytes() ?: ByteArray(0)
+            executeWithSingleRetry(request).use { response ->
                 val contentType = response.header("Content-Type") ?: "application/octet-stream"
                 val contentRange = response.header("Content-Range")
+                val upstreamLength = response.body?.contentLength() ?: -1L
+                val canStreamRaw = !transformsBytes && !headOnly &&
+                    response.isSuccessful &&
+                    (upstreamLength < 0L || upstreamLength > MAX_CACHED_BLOB)
+                if (canStreamRaw) {
+                    streamRawResponse(
+                        socket = socket,
+                        status = response.code,
+                        contentType = contentType,
+                        contentLength = upstreamLength.takeIf { it >= 0L },
+                        contentRange = contentRange,
+                        requestHeaders = headers,
+                        body = response.body,
+                    )
+                    return
+                }
+                val body = response.body?.bytes() ?: ByteArray(0)
                 if (response.isSuccessful && body.size <= MAX_CACHED_BLOB) {
                     blobCache.put(
                         cacheKey,
@@ -262,13 +286,15 @@ class CastOriginServer(
                 if (!response.isSuccessful) {
                     log("origin: upstream blob ${response.code} for ${target.source.url}")
                 }
-                respond(
-                    socket,
-                    response.code,
-                    contentType,
-                    applyDecodeTime(body, target),
-                    headers,
-                    contentRange,
+                val transformed = if (response.isSuccessful) applyDecodeTime(body, target) else body
+                respondPossiblyRanged(
+                    socket = socket,
+                    status = response.code,
+                    contentType = contentType,
+                    body = transformed,
+                    requestHeaders = headers,
+                    upstreamContentRange = contentRange,
+                    requestedRange = if (transformsBytes && response.isSuccessful) range else null,
                     headOnly = headOnly,
                 )
             }
@@ -276,6 +302,103 @@ class CastOriginServer(
             log("origin: blob fetch failed (${failure.message})")
             respond(socket, 502, "text/plain", "upstream failed".toByteArray(), headers, headOnly = headOnly)
         }
+    }
+
+    private fun executeWithSingleRetry(request: Request): okhttp3.Response {
+        return try {
+            client.newCall(request).execute()
+        } catch (first: java.io.IOException) {
+            log("origin: retrying transient upstream error (${first.message})")
+            client.newCall(request).execute()
+        }
+    }
+
+    private fun streamRawResponse(
+        socket: Socket,
+        status: Int,
+        contentType: String,
+        contentLength: Long?,
+        contentRange: String?,
+        requestHeaders: Map<String, String>,
+        body: okhttp3.ResponseBody?,
+    ) {
+        val allowHeaders = requestHeaders["access-control-request-headers"]
+            ?.takeIf { it.isNotBlank() }
+            ?: DEFAULT_CORS_ALLOW_HEADERS
+        val head = buildString {
+            append("HTTP/1.1 ").append(status).append(' ').append(reason(status)).append("\r\n")
+            append("Content-Type: ").append(contentType).append("\r\n")
+            if (contentLength != null) append("Content-Length: ").append(contentLength).append("\r\n")
+            append("Accept-Ranges: bytes\r\n")
+            if (contentRange != null) append("Content-Range: ").append(contentRange).append("\r\n")
+            appendCorsHeaders(this, allowHeaders)
+            append("Cache-Control: no-store\r\n")
+            append("Connection: close\r\n\r\n")
+        }
+        BufferedOutputStream(socket.getOutputStream()).use { out ->
+            out.write(head.toByteArray(Charsets.ISO_8859_1))
+            out.flush()
+            val input = body?.byteStream() ?: return
+            val buffer = ByteArray(16_384)
+            while (true) {
+                val read = input.read(buffer)
+                if (read <= 0) break
+                out.write(buffer, 0, read)
+            }
+            out.flush()
+        }
+    }
+
+    private fun respondPossiblyRanged(
+        socket: Socket,
+        status: Int,
+        contentType: String,
+        body: ByteArray,
+        requestHeaders: Map<String, String>,
+        upstreamContentRange: String?,
+        requestedRange: String?,
+        headOnly: Boolean,
+    ) {
+        if (requestedRange != null && status == 200) {
+            val slice = parseByteRange(requestedRange, body.size)
+            if (slice != null) {
+                val (start, endInclusive) = slice
+                val sliced = body.copyOfRange(start, endInclusive + 1)
+                respond(
+                    socket = socket,
+                    status = 206,
+                    contentType = contentType,
+                    body = sliced,
+                    requestHeaders = requestHeaders,
+                    contentRange = "bytes $start-$endInclusive/${body.size}",
+                    headOnly = headOnly,
+                )
+                return
+            }
+        }
+        respond(socket, status, contentType, body, requestHeaders, upstreamContentRange, headOnly)
+    }
+
+    private fun parseByteRange(header: String, totalLength: Int): Pair<Int, Int>? {
+        if (totalLength <= 0) return null
+        val spec = header.trim().lowercase().removePrefix("bytes=").substringBefore(',').trim()
+        val dash = spec.indexOf('-')
+        if (dash < 0) return null
+        val startStr = spec.substring(0, dash).trim()
+        val endStr = spec.substring(dash + 1).trim()
+        val start: Int
+        val end: Int
+        if (startStr.isEmpty()) {
+            val suffix = endStr.toIntOrNull() ?: return null
+            if (suffix <= 0) return null
+            start = (totalLength - suffix).coerceAtLeast(0)
+            end = totalLength - 1
+        } else {
+            start = startStr.toIntOrNull() ?: return null
+            end = (endStr.toIntOrNull() ?: (totalLength - 1)).coerceAtMost(totalLength - 1)
+        }
+        if (start < 0 || start > end || start >= totalLength) return null
+        return start to end
     }
 
     /**
@@ -294,8 +417,17 @@ class CastOriginServer(
                 CencDecryptor.decryptSegment(body, target.protection) ?: body
             else -> body
         }
-        val decodeTime = target.decodeTime ?: return cleared
-        return Mp4MediaTime.setDecodeTime(cleared, decodeTime) ?: cleared
+        val decodeTime = target.decodeTime
+        val reTimed = if (decodeTime != null) {
+            Mp4MediaTime.setDecodeTime(cleared, decodeTime) ?: cleared
+        } else {
+            cleared
+        }
+        return if (target.kind == BlobKind.MEDIA && (target.protection != null || decodeTime != null)) {
+            Mp4MediaTime.stripDashIndexBoxes(reTimed)
+        } else {
+            reTimed
+        }
     }
 
     private fun serveDash(
@@ -329,35 +461,47 @@ class CastOriginServer(
             requestHeaders,
             headOnly = headOnly,
         )
-        val video = DashPlanner.selectVideo(manifest)
+        val videos = DashPlanner.selectCastVideos(manifest)
+        val defaultVideo = videos.firstOrNull()
         val audio = DashPlanner.selectAudio(manifest)
+        val rendition = segments.getOrNull(2)
+        val requestedVideo = if (rendition == "v") {
+            val requestedId = segments.getOrNull(3)?.let {
+                runCatching { URLDecoder.decode(it, "UTF-8") }.getOrDefault(it)
+            }
+            if (requestedId != null) {
+                manifest.videoRepresentations.firstOrNull { it.id == requestedId } ?: defaultVideo
+            } else {
+                defaultVideo
+            }
+        } else {
+            defaultVideo
+        }
         val window = DashPlanner.commonWindow(
             manifest,
-            listOfNotNull(video, audio),
+            listOfNotNull(requestedVideo, audio),
             System.currentTimeMillis(),
         )
         // Both renditions are published on one timeline: the origin is anchored once on the first
-        // poll so live refreshes keep incrementing decode times instead of jumping back to zero.
+        // poll (including periodStartMs so multi-period transitions keep monotonic decode times).
         val videoSegments = window?.let { value ->
-            video?.let { DashPlanner.covering(manifest, it, value) }.orEmpty()
+            requestedVideo?.let { DashPlanner.covering(manifest, it, value) }.orEmpty()
         }.orEmpty()
         val audioSegments = window?.let { value ->
             audio?.let { DashPlanner.covering(manifest, it, value) }.orEmpty()
         }.orEmpty()
-        val candidateOrigin = listOfNotNull(
+        val candidateOrigin = manifest.periodStartMs + (listOfNotNull(
             videoSegments.firstOrNull()?.startTimeMs,
             audioSegments.firstOrNull()?.startTimeMs,
-        ).minOrNull() ?: window?.startMs ?: 0L
+        ).minOrNull() ?: window?.startMs ?: 0L)
         val origin = dashOrigins.putIfAbsent(id, candidateOrigin) ?: candidateOrigin
-        val rendition = segments.getOrNull(2)
         val body = when (rendition) {
             null -> buildMaster(
-                manifest,
-                id,
-                if (videoSegments.isNotEmpty()) video else null,
-                if (audioSegments.isNotEmpty()) audio else null,
+                id = id,
+                videos = if (videoSegments.isNotEmpty()) videos else emptyList(),
+                audio = if (audioSegments.isNotEmpty()) audio else null,
             )
-            "v" -> buildMediaPlaylist(id, "v", manifest, source, video, videoSegments, origin)
+            "v" -> buildMediaPlaylist(id, "v", manifest, source, requestedVideo, videoSegments, origin)
             "a" -> buildMediaPlaylist(id, "a", manifest, source, audio, audioSegments, origin)
             else -> null
         }
@@ -371,12 +515,11 @@ class CastOriginServer(
     }
 
     private fun buildMaster(
-        manifest: DashManifest,
         id: String,
-        video: DashRepresentation?,
+        videos: List<DashRepresentation>,
         audio: DashRepresentation?,
     ): String? {
-        if (video == null && audio == null) return null
+        if (videos.isEmpty() && audio == null) return null
         val builder = StringBuilder()
         builder.append("#EXTM3U\n")
         builder.append("#EXT-X-VERSION:7\n")
@@ -389,16 +532,30 @@ class CastOriginServer(
                     "URI=\"/dash/$id/a\"\n",
             )
         }
-        val bandwidth = (video?.bandwidth ?: 0L) + (audio?.bandwidth ?: 0L)
-        val resolution = video?.let { "${it.width ?: 0}x${it.height ?: 0}" }
-        val codecs = listOfNotNull(video?.codecs, audio?.codecs).joinToString(",")
-        builder.append("#EXT-X-STREAM-INF:BANDWIDTH=$bandwidth")
-        if (audio != null) builder.append(",AUDIO=\"a1\"")
-        if (resolution != null && !resolution.startsWith("0x")) builder.append(",RESOLUTION=$resolution")
-        if (codecs.isNotBlank()) builder.append(",CODECS=\"$codecs\"")
-        builder.append('\n')
-        builder.append(if (video != null) "/dash/$id/v" else "/dash/$id/a")
-        builder.append('\n')
+        if (videos.isEmpty()) {
+            val bandwidth = audio?.bandwidth ?: 0L
+            val codecs = audio?.codecs.orEmpty()
+            builder.append("#EXT-X-STREAM-INF:BANDWIDTH=$bandwidth,AUDIO=\"a1\"")
+            if (codecs.isNotBlank()) builder.append(",CODECS=\"$codecs\"")
+            builder.append('\n').append("/dash/$id/a\n")
+            return builder.toString()
+        }
+        videos.forEachIndexed { index, video ->
+            val bandwidth = video.bandwidth + (audio?.bandwidth ?: 0L)
+            val resolution = "${video.width ?: 0}x${video.height ?: 0}"
+            val codecs = listOfNotNull(video.codecs, audio?.codecs).joinToString(",")
+            builder.append("#EXT-X-STREAM-INF:BANDWIDTH=$bandwidth")
+            if (audio != null) builder.append(",AUDIO=\"a1\"")
+            if (!resolution.startsWith("0x")) builder.append(",RESOLUTION=$resolution")
+            if (codecs.isNotBlank()) builder.append(",CODECS=\"$codecs\"")
+            builder.append('\n')
+            if (index == 0) {
+                builder.append("/dash/$id/v\n")
+            } else {
+                val encodedId = URLEncoder.encode(video.id, "UTF-8")
+                builder.append("/dash/$id/v/$encodedId\n")
+            }
+        }
         return builder.toString()
     }
 
@@ -427,7 +584,7 @@ class CastOriginServer(
 
         val sequences = if (representation.timeline.isNotEmpty()) {
             val tracker = dashSequences.computeIfAbsent("$dashId:$rendition") { SequenceTracker() }
-            tracker.assign(segments)
+            tracker.assign(segments, manifest.periodStartMs)
         } else {
             segments.map { it.sequence }
         }
@@ -451,7 +608,7 @@ class CastOriginServer(
             builder.append("#EXT-X-MAP:URI=\"/blob/$initId\"\n")
         }
         segments.forEach { segment ->
-            val offsetMs = (segment.startTimeMs - originMs).coerceAtLeast(0L)
+            val offsetMs = ((manifest.periodStartMs + segment.startTimeMs) - originMs).coerceAtLeast(0L)
             val decodeTime = timescale?.let { offsetMs * it / 1000L }
             val segmentId = registerBlob(
                 url = segment.url,
@@ -527,7 +684,18 @@ class CastOriginServer(
                 headOnly = headOnly,
             )
         }
-        val rewritten = HlsPlaylistRewriter.rewrite(fetched.body, fetched.finalUrl) { uri, isInit, isPlaylist ->
+        val protection = if (source.clearKeys.isNotEmpty()) {
+            HlsPlaylistRewriter.firstMapUri(fetched.body, fetched.finalUrl)?.let { mapUrl ->
+                mediaProtection(mapUrl, source, CencDecryptor.Scheme.CENC)
+            }
+        } else {
+            null
+        }
+        val rewritten = HlsPlaylistRewriter.rewrite(
+            playlist = fetched.body,
+            baseUrl = fetched.finalUrl,
+            stripSampleAesKeys = protection != null,
+        ) { uri, isInit, isPlaylist ->
             if (isPlaylist || isPlaylistUri(uri)) {
                 "/hls/" + registerHls(
                     CastOriginServer.Source(
@@ -542,6 +710,7 @@ class CastOriginServer(
                     url = uri,
                     headers = source.segmentHeaders,
                     kind = if (isInit) BlobKind.INIT else BlobKind.MEDIA,
+                    protection = if (isInit) null else protection,
                     clearKeys = source.clearKeys,
                 )
             }
@@ -589,7 +758,7 @@ class CastOriginServer(
             }
         }.get().build()
         return try {
-            client.newCall(request).execute().use { response ->
+            executeWithSingleRetry(request).use { response ->
                 if (!response.isSuccessful) null else response.body?.bytes()
             }
         } catch (failure: Exception) {
@@ -676,9 +845,10 @@ class CastOriginServer(
         private var nextSequence = 1L
 
         @Synchronized
-        fun assign(segments: List<PlannedSegment>): List<Long> = segments.map { segment ->
-            assigned[segment.startTimeMs] ?: nextSequence++.also { seq ->
-                assigned[segment.startTimeMs] = seq
+        fun assign(segments: List<PlannedSegment>, periodStartMs: Long = 0L): List<Long> = segments.map { segment ->
+            val key = periodStartMs + segment.startTimeMs
+            assigned[key] ?: nextSequence++.also { seq ->
+                assigned[key] = seq
             }
         }.also {
             if (assigned.size > 128) {
@@ -699,6 +869,19 @@ class CastOriginServer(
 object HlsPlaylistRewriter {
 
     private val uriAttribute = Regex("""URI="([^"]*)"""", RegexOption.IGNORE_CASE)
+    private val methodAttribute = Regex("""METHOD=([^,\s]+)""", RegexOption.IGNORE_CASE)
+
+    /** Returns the resolved URI of the first `#EXT-X-MAP` tag in [playlist], if any. */
+    fun firstMapUri(playlist: String, baseUrl: String): String? {
+        playlist.lineSequence().forEach { rawLine ->
+            val trimmed = rawLine.trim()
+            if (trimmed.startsWith("#EXT-X-MAP", ignoreCase = true)) {
+                val rawUri = uriAttribute.find(trimmed)?.groupValues?.getOrNull(1) ?: return@forEach
+                return DashPlanner.resolveUrl(baseUrl, rawUri)
+            }
+        }
+        return null
+    }
 
     /**
      * [resolve] maps an absolute child URI to the path the receiver should request. The second
@@ -708,6 +891,7 @@ object HlsPlaylistRewriter {
     fun rewrite(
         playlist: String,
         baseUrl: String,
+        stripSampleAesKeys: Boolean = false,
         resolve: (uri: String, isInit: Boolean, isPlaylist: Boolean) -> String,
     ): String {
         val output = StringBuilder()
@@ -720,6 +904,15 @@ object HlsPlaylistRewriter {
                 return@forEach
             }
             if (trimmed.startsWith("#")) {
+                if (stripSampleAesKeys &&
+                    (trimmed.startsWith("#EXT-X-KEY", ignoreCase = true) ||
+                        trimmed.startsWith("#EXT-X-SESSION-KEY", ignoreCase = true))
+                ) {
+                    val method = methodAttribute.find(trimmed)?.groupValues?.getOrNull(1)?.uppercase()
+                    if (method != null && method != "NONE" && method != "AES-128") {
+                        return@forEach
+                    }
+                }
                 if (trimmed.startsWith("#EXT-X-STREAM-INF", ignoreCase = true)) {
                     nextLineIsPlaylist = true
                 }

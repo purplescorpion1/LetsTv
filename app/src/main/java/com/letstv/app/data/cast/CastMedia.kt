@@ -30,6 +30,10 @@ data class CastMediaRequest(
      * stream with them and republishes it in the clear.
      */
     val clearKeys: List<ClearKey> = emptyList(),
+    /** Optional ClearKey licence server URL when `license_type=clearkey` points at an endpoint. */
+    val clearKeyLicenseUrl: String? = null,
+    /** Headers sent when querying [clearKeyLicenseUrl]. */
+    val licenseHeaders: Map<String, String> = emptyMap(),
 )
 
 /** A compatible Cast route as shown in the device chooser. */
@@ -132,6 +136,40 @@ fun castContentTypeOrNull(mimeType: String?, url: String): String? {
  */
 fun castContentType(mimeType: String?, url: String): String =
     castContentTypeOrNull(mimeType, url) ?: DEFAULT_CAST_CONTENT_TYPE
+
+/**
+ * Classifies a non-adaptive HTTP stream response when [com.letstv.app.data.player.StreamTypeDetector]
+ * did not recognise an adaptive manifest (e.g. extensionless MPEG-TS or MP4 IPTV endpoints).
+ */
+fun detectProgressiveCastContentType(contentType: String?, prefix: ByteArray): String? {
+    val mime = contentType?.substringBefore(';')?.trim()?.lowercase().orEmpty()
+    if (mime.isNotEmpty() && mime != "application/octet-stream" && mime != "binary/octet-stream") {
+        castContentTypeOrNull(mime, "")?.let { return it }
+    }
+    if (prefix.size >= 8 &&
+        prefix[4] == 'f'.code.toByte() &&
+        prefix[5] == 't'.code.toByte() &&
+        prefix[6] == 'y'.code.toByte() &&
+        prefix[7] == 'p'.code.toByte()
+    ) {
+        return "video/mp4"
+    }
+    if (prefix.size >= 4 &&
+        prefix[0] == 0x1A.toByte() &&
+        prefix[1] == 0x45.toByte() &&
+        prefix[2] == 0xDF.toByte() &&
+        prefix[3] == 0xA3.toByte()
+    ) {
+        return "video/webm"
+    }
+    // MPEG-TS packets are 188 bytes starting with sync byte 0x47.
+    if (prefix.isNotEmpty() && prefix[0] == 0x47.toByte()) {
+        if (prefix.size < 189 || prefix[188] == 0x47.toByte()) {
+            return "video/mp2t"
+        }
+    }
+    return null
+}
 
 /**
  * Live IPTV transports are live even when EPG has no matching programme. Adaptive manifests

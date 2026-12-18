@@ -70,6 +70,23 @@ class M3uParserTest {
     }
 
     @Test
+    fun splitsPipeAndAmpersandSeparatedKodiStreamHeaders() {
+        val content = """
+            #EXTM3U
+            #EXTINF:-1 tvg-name="Channel 5",5
+            #KODIPROP:inputstream.adaptive.license_type=clearkey
+            #KODIPROP:inputstream.adaptive.license_key=b46a7a9372b43ecb9fe9fc77ebcb3f2c:ebfa4ce97a6ef6516bbb07056e9d50f0
+            #KODIPROP:inputstream.adaptive.manifest_type=mpd
+            #KODIPROP:inputstream.adaptive.stream_headers=User-Agent=Mozilla/5.0%20(Windows%20NT%2010.0;%20Win64;%20x64)%20Chrome/123.0|Origin=https://www.channel5.com
+            https://dai.google.com/linear/dash/pa/event/test/manifest.mpd
+        """.trimIndent()
+
+        val channel = parser.parse(content, "playlist").single()
+        assertEquals("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/123.0", channel.streamHeaders["User-Agent"])
+        assertEquals("https://www.channel5.com", channel.streamHeaders["Origin"])
+    }
+
+    @Test
     fun rejectsHlsMasterPlaylistWithAChannelSpecificMessage() {
         val content = """
             #EXTM3U

@@ -88,6 +88,7 @@ import androidx.media3.ui.PlayerView
 import com.letstv.app.data.cast.CastDeviceOption
 import com.letstv.app.data.cast.CastMediaRequest
 import com.letstv.app.data.cast.CastUiState
+import com.letstv.app.data.cast.detectProgressiveCastContentType
 import com.letstv.app.data.cast.isLiveCastStream
 import com.letstv.app.data.cast.manifestContentType
 import com.letstv.app.data.model.Channel
@@ -834,6 +835,8 @@ private suspend fun castRequestFor(
         manifestHeaders = castManifestHeaders(channel),
         segmentHeaders = castSegmentHeaders(channel),
         clearKeys = castClearKeys(channel),
+        clearKeyLicenseUrl = castClearKeyLicenseUrl(channel),
+        licenseHeaders = channel.licenseHeaders,
     )
 }
 
@@ -849,13 +852,24 @@ private fun castClearKeys(channel: Channel): List<ClearKey> {
     return ClearKeys.parse(raw).orEmpty()
 }
 
+/** ClearKey HTTP licence endpoint when `license_type=clearkey` points to a server URL. */
+private fun castClearKeyLicenseUrl(channel: Channel): String? {
+    val declared = channel.licenseType?.lowercase().orEmpty()
+    if (!declared.contains("clearkey")) return null
+    val explicit = channel.licenseUrl?.trim().orEmpty()
+    if (explicit.startsWith("http://", true) || explicit.startsWith("https://", true)) return explicit
+    val rawKey = channel.licenseKey?.trim().orEmpty()
+    return rawKey.takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) }
+}
+
 /**
- * The request headers the local player sends for the manifest itself. The receiver cannot send
- * them, so the phone's origin fetches with them instead.
+ * The request headers the local player sends for the manifest itself: generic channel headers,
+ * `stream_headers` (which apply to every request), and `manifest_headers`.
  */
 private fun castManifestHeaders(channel: Channel): Map<String, String> {
     val headers = LinkedHashMap<String, String>()
     channel.headers.forEach { (key, value) -> if (value.isNotBlank()) headers[key] = value }
+    channel.streamHeaders.forEach { (key, value) -> if (value.isNotBlank()) headers[key] = value }
     channel.manifestHeaders.forEach { (key, value) -> if (value.isNotBlank()) headers[key] = value }
     return headers
 }
@@ -873,12 +887,51 @@ private fun castSegmentHeaders(channel: Channel): Map<String, String> {
  * reads the same resource the player would and never decodes it.
  */
 private suspend fun probeCastMime(url: String, channel: Channel): String? {
-    val headers = LinkedHashMap<String, String>()
-    channel.headers.forEach { (key, value) -> if (value.isNotBlank()) headers[key] = value }
-    channel.streamHeaders.forEach { (key, value) -> if (value.isNotBlank()) headers[key] = value }
+    val headers = castManifestHeaders(channel)
     return withContext(Dispatchers.IO) {
-        runCatching { StreamTypeDetector.detect(AppModule.httpClient(), url, headers) }.getOrNull()
+        val client = AppModule.httpClient()
+        runCatching { StreamTypeDetector.detect(client, url, headers) }.getOrNull()
+            ?: probeProgressiveCastMime(client, url, headers)
     }
+}
+
+private fun probeProgressiveCastMime(
+    client: okhttp3.OkHttpClient,
+    url: String,
+    headers: Map<String, String>,
+): String? {
+    if (!url.startsWith("http://", true) && !url.startsWith("https://", true)) return null
+    val request = okhttp3.Request.Builder()
+        .url(url)
+        .get()
+        .apply {
+            headers.forEach { (name, value) ->
+                if (name.isNotBlank() && value.isNotBlank()) runCatching { header(name, value) }
+            }
+        }
+        .build()
+    val probeClient = client.newBuilder()
+        .callTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
+        .build()
+    return runCatching {
+        probeClient.newCall(request).execute().use { response ->
+            val ct = response.header("Content-Type")
+            val source = response.body?.source()
+            val prefix = if (source == null) {
+                ByteArray(0)
+            } else {
+                val buf = ByteArray(512)
+                var count = 0
+                while (count < buf.size) {
+                    val read = source.read(buf, count, buf.size - count)
+                    if (read <= 0) break
+                    count += read
+                }
+                buf.copyOf(count)
+            }
+            detectProgressiveCastContentType(ct, prefix)
+        }
+    }.getOrNull()
 }
 
 @Composable

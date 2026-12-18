@@ -241,4 +241,69 @@ class DashManifestTest {
         val segs = DashPlanner.segments(manifest, video, 12_000L)
         assertTrue(segs.first().url.endsWith("v720_00007.m4s"))
     }
+
+    @Test
+    fun castLadderPrefersBroadH264AndMainAudioOverDescription() {
+        val manifest = DashManifestParser.parse(
+            """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT12S">
+              <Period id="1" start="PT0S">
+                <AdaptationSet contentType="video" mimeType="video/mp4">
+                  <SegmentTemplate initialization="seg_${'$'}RepresentationID${'$'}_init.mp4"
+                    media="seg_${'$'}RepresentationID${'$'}_${'$'}Number${'$'}.mp4" timescale="25" duration="100"/>
+                  <Representation id="1080p6000K" bandwidth="6000000" width="1920" height="1080" codecs="avc1.64002A"/>
+                  <Representation id="1080p4000K" bandwidth="4000000" width="1920" height="1080" codecs="avc1.640028"/>
+                  <Representation id="720p2000K" bandwidth="2500000" width="1280" height="720" codecs="avc1.64001F"/>
+                </AdaptationSet>
+                <AdaptationSet contentType="audio" mimeType="audio/mp4" lang="en">
+                  <Role schemeIdUri="urn:mpeg:dash:role:2011" value="description"/>
+                  <SegmentTemplate initialization="seg_${'$'}RepresentationID${'$'}_init.mp4"
+                    media="seg_${'$'}RepresentationID${'$'}_${'$'}Number${'$'}.mp4" timescale="48000" duration="184320"/>
+                  <Representation id="desc" bandwidth="128000" codecs="mp4a.40.2"/>
+                </AdaptationSet>
+                <AdaptationSet contentType="audio" mimeType="audio/mp4" lang="en">
+                  <Role schemeIdUri="urn:mpeg:dash:role:2011" value="main"/>
+                  <SegmentTemplate initialization="seg_${'$'}RepresentationID${'$'}_init.mp4"
+                    media="seg_${'$'}RepresentationID${'$'}_${'$'}Number${'$'}.mp4" timescale="48000" duration="184320"/>
+                  <Representation id="main" bandwidth="96000" codecs="mp4a.40.2"/>
+                </AdaptationSet>
+              </Period>
+            </MPD>
+            """.trimIndent(),
+            "https://feed.example/live.mpd",
+        )
+        requireNotNull(manifest)
+        val ladder = DashPlanner.selectCastVideos(manifest)
+        assertEquals("1080p4000K", ladder.first().id)
+        assertTrue(ladder.any { it.id == "1080p6000K" })
+        assertTrue(ladder.any { it.id == "720p2000K" })
+        assertEquals("main", DashPlanner.selectAudio(manifest)?.id)
+    }
+
+    @Test
+    fun periodLevelSegmentTemplateAndAacPreferenceAreSupported() {
+        val manifest = DashManifestParser.parse(
+            """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT12S">
+              <Period id="1" start="PT0S">
+                <SegmentTemplate initialization="${'$'}RepresentationID${'$'}_init.mp4"
+                  media="${'$'}RepresentationID${'$'}_${'$'}Number${'$'}.mp4" timescale="25" duration="100"/>
+                <AdaptationSet contentType="video" mimeType="video/mp4">
+                  <Representation id="v1" bandwidth="2000000" width="1280" height="720" codecs="avc1.4D401F"/>
+                </AdaptationSet>
+                <AdaptationSet contentType="audio" mimeType="audio/mp4" lang="en">
+                  <Representation id="ac3" bandwidth="384000" codecs="ac-3"/>
+                  <Representation id="aac" bandwidth="128000" codecs="mp4a.40.2"/>
+                </AdaptationSet>
+              </Period>
+            </MPD>
+            """.trimIndent(),
+            "https://feed.example/live.mpd",
+        )
+        requireNotNull(manifest)
+        assertEquals("v1", DashPlanner.selectVideo(manifest)?.id)
+        assertEquals("aac", DashPlanner.selectAudio(manifest)?.id)
+    }
 }

@@ -51,15 +51,24 @@ object CencDecryptor {
         val scheme: Scheme,
         /** The crypt and skip block counts of a patterned scheme, in 16 byte blocks. */
         val pattern: Pair<Int, Int>? = null,
-        /** Per-sample initialisation vector size declared by `tenc` (8 or 16 bytes). */
+        /** Per-sample initialisation vector size declared by `tenc` (0, 8, or 16 bytes). */
         val ivSize: Int = 8,
+        /** Constant initialisation vector when `ivSize == 0` (e.g. patterned `cbcs`). */
+        val constantIv: ByteArray? = null,
+        /** Per-track overrides when a muxed init segment carries multiple encrypted tracks. */
+        val byTrackId: Map<Int, Protection> = emptyMap(),
     ) {
         override fun equals(other: Any?): Boolean =
             other is Protection && key.contentEquals(other.key) && scheme == other.scheme &&
-                pattern == other.pattern && ivSize == other.ivSize
+                pattern == other.pattern && ivSize == other.ivSize &&
+                (constantIv?.contentEquals(other.constantIv) ?: (other.constantIv == null)) &&
+                byTrackId == other.byTrackId
 
-        override fun hashCode(): Int =
-            (31 * ((31 * (31 * key.contentHashCode() + scheme.hashCode())) + (pattern?.hashCode() ?: 0))) + ivSize
+        override fun hashCode(): Int {
+            var result = 31 * ((31 * ((31 * (31 * key.contentHashCode() + scheme.hashCode())) + (pattern?.hashCode() ?: 0))) + ivSize)
+            result += constantIv?.contentHashCode() ?: 0
+            return 31 * result + byTrackId.hashCode()
+        }
     }
 
     /** The sample entry types a protected track uses. */
@@ -67,6 +76,18 @@ object CencDecryptor {
 
     /** The boxes that only make sense while the media is protected. */
     private val protectionBoxes = setOf("pssh", "senc", "saiz", "saio")
+
+    /** True for protection boxes and `seig` sample-group encryption metadata (`sbgp`/`sgpd`). */
+    private fun isEncryptionBox(data: ByteArray, box: Mp4Box): Boolean {
+        if (box.type in protectionBoxes) return true
+        if (box.type == "sbgp" || box.type == "sgpd") {
+            val groupingOffset = box.payloadStart + 4
+            if (groupingOffset + 4 <= box.end) {
+                return Mp4Boxes.type(data, groupingOffset) == "seig"
+            }
+        }
+        return false
+    }
 
     /**
      * The clear form of an init segment: the protection boxes are gone and the protected sample
@@ -102,13 +123,51 @@ object CencDecryptor {
         return init.copyOfRange(kidStart, kidStart + 16)
     }
 
-    /** The per-sample IV size carried by the track encryption box (8 or 16 bytes). */
+    /** The per-sample IV size carried by the track encryption box (0, 8, or 16 bytes). */
     fun defaultIvSize(init: ByteArray): Int {
         val tenc = findTenc(init) ?: return 8
         val payload = tenc.payloadStart
         if (payload + 8 > tenc.end) return 8
         val ivSize = init[payload + 7].toInt() and 0xFF
-        return if (ivSize == 16) 16 else 8
+        return when (ivSize) {
+            0, 8, 16 -> ivSize
+            else -> 8
+        }
+    }
+
+    /** The constant IV carried by a `tenc` box when `default_Per_Sample_IV_Size == 0`. */
+    fun defaultConstantIv(init: ByteArray): ByteArray? {
+        val tenc = findTenc(init) ?: return null
+        val payload = tenc.payloadStart
+        if (payload + 25 > tenc.end) return null
+        val isProtected = init[payload + 6].toInt() and 0xFF
+        val ivSize = init[payload + 7].toInt() and 0xFF
+        if (isProtected == 0 || ivSize != 0) return null
+        val constIvSize = init[payload + 24].toInt() and 0xFF
+        if (constIvSize <= 0 || payload + 25 + constIvSize > tenc.end) return null
+        return init.copyOfRange(payload + 25, payload + 25 + constIvSize)
+    }
+
+    /** The protection scheme declared by the init segment's `schm` box, if present. */
+    fun initScheme(init: ByteArray): Scheme? {
+        val moov = Mp4Boxes.topLevel(init).firstOrNull { it.type == "moov" } ?: return null
+        Mp4Boxes.children(init, moov).filter { it.type == "trak" }.forEach { trak ->
+            val mdia = Mp4Boxes.find(init, trak, "mdia") ?: return@forEach
+            val minf = Mp4Boxes.find(init, mdia, "minf") ?: return@forEach
+            val stbl = Mp4Boxes.find(init, minf, "stbl") ?: return@forEach
+            val stsd = Mp4Boxes.find(init, stbl, "stsd") ?: return@forEach
+            Mp4Boxes.children(init, stsd).forEach { entry ->
+                val sinf = Mp4Boxes.findScanned(init, entry, "sinf") ?: return@forEach
+                val schm = Mp4Boxes.find(init, sinf, "schm") ?: return@forEach
+                if (schm.payloadStart + 8 <= schm.end) {
+                    val type = Mp4Boxes.type(init, schm.payloadStart + 4).lowercase()
+                    if (type in setOf("cenc", "cbcs", "cbc1")) {
+                        return Scheme.from(type)
+                    }
+                }
+            }
+        }
+        return null
     }
 
     /** The crypt and skip block counts of a patterned scheme, read from the track encryption box. */
@@ -140,53 +199,153 @@ object CencDecryptor {
         scheme: Scheme,
     ): Protection? {
         if (keys.isEmpty()) return null
+        val perTrack = trackProtections(init, keys, scheme)
+        if (perTrack.isNotEmpty()) {
+            val first = perTrack.values.first()
+            return if (perTrack.size == 1) first else first.copy(byTrackId = perTrack)
+        }
         val key = selectKey(keys, defaultKeyId(init)) ?: return null
-        val pattern = if (scheme == Scheme.CBCS) tencPattern(init) else null
-        return Protection(key, scheme, pattern, defaultIvSize(init))
+        val resolvedScheme = initScheme(init) ?: scheme
+        val pattern = if (resolvedScheme == Scheme.CBCS) tencPattern(init) else null
+        val ivSize = defaultIvSize(init)
+        val constantIv = if (ivSize == 0) defaultConstantIv(init) else null
+        return Protection(key, resolvedScheme, pattern, ivSize, constantIv)
+    }
+
+    private fun trackProtections(
+        init: ByteArray,
+        keys: List<ClearKey>,
+        fallbackScheme: Scheme,
+    ): Map<Int, Protection> {
+        val moov = Mp4Boxes.topLevel(init).firstOrNull { it.type == "moov" } ?: return emptyMap()
+        val result = LinkedHashMap<Int, Protection>()
+        Mp4Boxes.children(init, moov).filter { it.type == "trak" }.forEach { trak ->
+            val trackId = trackId(init, trak) ?: return@forEach
+            val mdia = Mp4Boxes.find(init, trak, "mdia") ?: return@forEach
+            val minf = Mp4Boxes.find(init, mdia, "minf") ?: return@forEach
+            val stbl = Mp4Boxes.find(init, minf, "stbl") ?: return@forEach
+            val stsd = Mp4Boxes.find(init, stbl, "stsd") ?: return@forEach
+            Mp4Boxes.children(init, stsd).forEach { entry ->
+                val sinf = Mp4Boxes.findScanned(init, entry, "sinf") ?: return@forEach
+                val schi = Mp4Boxes.find(init, sinf, "schi") ?: return@forEach
+                val tenc = Mp4Boxes.find(init, schi, "tenc") ?: return@forEach
+                val payload = tenc.payloadStart
+                val kid = if (payload + 24 <= tenc.end) init.copyOfRange(payload + 8, payload + 24) else null
+                val key = selectKey(keys, kid) ?: return@forEach
+                val schm = Mp4Boxes.find(init, sinf, "schm")
+                val resolvedScheme = schm?.takeIf { it.payloadStart + 8 <= it.end }?.let {
+                    val type = Mp4Boxes.type(init, it.payloadStart + 4).lowercase()
+                    if (type in setOf("cenc", "cbcs", "cbc1")) Scheme.from(type) else null
+                } ?: fallbackScheme
+                val version = if (payload < tenc.end) init[payload].toInt() and 0xFF else 0
+                val pattern = if (resolvedScheme == Scheme.CBCS && version >= 1 && payload + 6 <= tenc.end) {
+                    val b = init[payload + 5].toInt() and 0xFF
+                    ((b ushr 4) and 0x0F) to (b and 0x0F)
+                } else {
+                    null
+                }
+                val ivSize = if (payload + 8 <= tenc.end) {
+                    when (val raw = init[payload + 7].toInt() and 0xFF) {
+                        0, 8, 16 -> raw
+                        else -> 8
+                    }
+                } else {
+                    8
+                }
+                val constIv = if (ivSize == 0 && payload + 25 <= tenc.end && (init[payload + 6].toInt() and 0xFF) != 0) {
+                    val len = init[payload + 24].toInt() and 0xFF
+                    if (len > 0 && payload + 25 + len <= tenc.end) {
+                        init.copyOfRange(payload + 25, payload + 25 + len)
+                    } else {
+                        null
+                    }
+                } else {
+                    null
+                }
+                result[trackId] = Protection(key, resolvedScheme, pattern, ivSize, constIv)
+            }
+        }
+        return result
+    }
+
+    private fun trackId(init: ByteArray, trak: Mp4Box): Int? {
+        val tkhd = Mp4Boxes.find(init, trak, "tkhd") ?: return null
+        val payload = tkhd.payloadStart
+        if (payload + 4 > tkhd.end) return null
+        val version = init[payload].toInt() and 0xFF
+        val idOffset = if (version == 1) payload + 20 else payload + 12
+        if (idOffset + 4 > tkhd.end) return null
+        return Mp4Boxes.readInt(init, idOffset)
     }
 
     /**
-     * The clear form of a media segment: the samples are decrypted and the boxes that described
-     * their protection are taken out, with the fragment's own offsets corrected so the samples
-     * still sit where the fragment says they do.
+     * The clear form of an init segment: the protection boxes are gone and the protected sample
+     * entries carry their original format again.
      */
     fun decryptSegment(segment: ByteArray, protection: Protection): ByteArray? {
-        val top = Mp4Boxes.topLevel(segment)
-        val moof = top.firstOrNull { it.type == "moof" } ?: return segment
-        val trafs = Mp4Boxes.children(segment, moof).filter { it.type == "traf" }
-        if (trafs.isEmpty()) return segment
-        val mdat = top.firstOrNull { it.type == "mdat" }
-
-        val working = segment.copyOf()
-        var decrypted = false
-        trafs.forEach { traf ->
-            val senc = Mp4Boxes.find(working, traf, "senc") ?: return@forEach
-            val encryption = parseSenc(working, senc, protection.ivSize) ?: return@forEach
-            val header = parseTfhd(working, traf) ?: return@forEach
-            val runs = parseRuns(working, traf, header.defaultSampleSize)
-            if (runs.isEmpty()) return@forEach
-            val layout = sampleLayout(working, moof, mdat, header, runs)
-            if (layout.sizes.size < encryption.ivs.size) return@forEach
-
-            encryption.ivs.forEachIndexed { index, iv ->
-                val size = layout.sizes.getOrNull(index) ?: return@forEachIndexed
-                val offset = layout.offsets.getOrNull(index)?.toInt() ?: return@forEachIndexed
-                val subsamples = encryption.subsamples.getOrNull(index).orEmpty()
-                val plain = decryptSample(
-                    data = working,
-                    offset = offset,
-                    size = size,
-                    subsamples = subsamples,
-                    iv = iv,
-                    key = protection.key,
-                    scheme = protection.scheme,
-                    pattern = protection.pattern,
-                )
-                if (plain) decrypted = true
+        var working = segment.copyOf()
+        var index = 0
+        while (true) {
+            val top = Mp4Boxes.topLevel(working)
+            val moofs = top.filter { it.type == "moof" }
+            if (index >= moofs.size) break
+            val moof = moofs[index]
+            val mdat = top.firstOrNull { it.type == "mdat" && it.start >= moof.end }
+                ?: top.firstOrNull { it.type == "mdat" }
+            val trafs = Mp4Boxes.children(working, moof).filter { it.type == "traf" }
+            var sawProtection = false
+            trafs.forEach { traf ->
+                if (Mp4Boxes.children(working, traf).any { isEncryptionBox(working, it) }) {
+                    sawProtection = true
+                }
+                val senc = Mp4Boxes.find(working, traf, "senc")
+                val header = parseTfhd(working, traf) ?: return@forEach
+                val trackProtection = header.trackId?.let { protection.byTrackId[it] } ?: protection
+                val runs = parseRuns(working, traf, header.defaultSampleSize)
+                if (runs.isEmpty()) return@forEach
+                val layout = sampleLayout(working, moof, mdat, header, runs)
+                val encryption = senc?.let { parseSenc(working, it, trackProtection.ivSize) }
+                if (encryption != null) {
+                    sawProtection = true
+                    if (layout.sizes.size < encryption.ivs.size) return@forEach
+                    encryption.ivs.forEachIndexed { sampleIdx, rawIv ->
+                        val iv = if (rawIv.isNotEmpty()) rawIv else trackProtection.constantIv ?: return@forEachIndexed
+                        val size = layout.sizes.getOrNull(sampleIdx) ?: return@forEachIndexed
+                        val offset = layout.offsets.getOrNull(sampleIdx)?.toInt() ?: return@forEachIndexed
+                        val subsamples = encryption.subsamples.getOrNull(sampleIdx).orEmpty()
+                        decryptSample(
+                            data = working,
+                            offset = offset,
+                            size = size,
+                            subsamples = subsamples,
+                            iv = iv,
+                            key = trackProtection.key,
+                            scheme = trackProtection.scheme,
+                            pattern = trackProtection.pattern,
+                        )
+                    }
+                } else if (trackProtection.constantIv != null && layout.sizes.isNotEmpty()) {
+                    sawProtection = true
+                    layout.sizes.indices.forEach { sampleIdx ->
+                        decryptSample(
+                            data = working,
+                            offset = layout.offsets[sampleIdx].toInt(),
+                            size = layout.sizes[sampleIdx],
+                            subsamples = emptyList(),
+                            iv = trackProtection.constantIv,
+                            key = trackProtection.key,
+                            scheme = trackProtection.scheme,
+                            pattern = trackProtection.pattern,
+                        )
+                    }
+                }
             }
+            if (sawProtection) {
+                working = rebuildSegment(working, moof)
+            }
+            index++
         }
-        if (!decrypted) return segment
-        return rebuildSegment(working, moof)
+        return working
     }
 
     // ------------------------------------------------------------------ init segment
@@ -217,7 +376,7 @@ object CencDecryptor {
         payload.write(data, box.payloadStart, Mp4Boxes.prefixSize(box.type))
         children.forEach { child ->
             when {
-                child.type in protectionBoxes -> Unit
+                isEncryptionBox(data, child) -> Unit
                 child.type == "trak" || child.type == "mdia" || child.type == "minf" ||
                     child.type == "stbl" -> payload.write(rebuildContainer(data, child))
                 child.type == "stsd" -> payload.write(rebuildStsd(data, child))
@@ -244,16 +403,24 @@ object CencDecryptor {
      */
     private fun restoreSampleEntry(data: ByteArray, entry: Mp4Box): ByteArray {
         if (entry.type !in protectedEntries) return data.copyOfRange(entry.start, entry.end)
-        val sinf = Mp4Boxes.findScanned(data, entry, "sinf")
-            ?: return data.copyOfRange(entry.start, entry.end)
-        val frma = Mp4Boxes.find(data, sinf, "frma") ?: return data.copyOfRange(entry.start, entry.end)
-        // ISO/IEC 14496-12 `frma` is a regular Box whose 4-byte payload is `data_format`.
-        val original = Mp4Boxes.type(data, frma.payloadStart)
-        val payload = data.copyOfRange(entry.payloadStart, entry.end)
-        val from = sinf.start - entry.payloadStart
-        val to = sinf.end - entry.payloadStart
-        val clear = payload.copyOfRange(0, from) + payload.copyOfRange(to, payload.size)
-        return Mp4Boxes.intBytes(8 + clear.size) + original.toByteArray(Charsets.US_ASCII) + clear
+        var current = data.copyOfRange(entry.start, entry.end)
+        var originalType: String? = null
+        while (true) {
+            val box = Mp4Boxes.topLevel(current).firstOrNull() ?: break
+            val sinf = Mp4Boxes.findScanned(current, box, "sinf") ?: break
+            if (originalType == null) {
+                val frma = Mp4Boxes.find(current, sinf, "frma") ?: break
+                // ISO/IEC 14496-12 `frma` is a regular Box whose 4-byte payload is `data_format`.
+                originalType = Mp4Boxes.type(current, frma.payloadStart)
+            }
+            val payload = current.copyOfRange(box.payloadStart, box.end)
+            val from = sinf.start - box.payloadStart
+            val to = sinf.end - box.payloadStart
+            val clear = payload.copyOfRange(0, from) + payload.copyOfRange(to, payload.size)
+            current = Mp4Boxes.intBytes(8 + clear.size) +
+                originalType.toByteArray(Charsets.US_ASCII) + clear
+        }
+        return current
     }
 
     // ------------------------------------------------------------------ media segment
@@ -264,6 +431,7 @@ object CencDecryptor {
     )
 
     private class FragmentHeader(
+        val trackId: Int?,
         val baseDataOffset: Long?,
         val defaultSampleSize: Int?,
     )
@@ -292,7 +460,7 @@ object CencDecryptor {
         val subsamples = ArrayList<List<IntArray>>()
         repeat(count) {
             if (offset + ivSize > data.size) return null
-            ivs.add(data.copyOfRange(offset, offset + ivSize))
+            ivs.add(if (ivSize == 0) ByteArray(0) else data.copyOfRange(offset, offset + ivSize))
             offset += ivSize
             if (flags and 0x2 != 0) {
                 if (offset + 2 > data.size) return null
@@ -302,11 +470,11 @@ object CencDecryptor {
                 offset += 2
                 val list = ArrayList<IntArray>()
                 repeat(subCount) {
-                    if (offset + 4 > data.size) return null
-                    // Both counts are sixteen bit fields.
+                    if (offset + 6 > data.size) return null
+                    // ISO/IEC 23001-7: 16-bit BytesOfClearData followed by 32-bit BytesOfEncryptedData.
                     val clear = readShort(data, offset)
-                    val encrypted = readShort(data, offset + 2)
-                    offset += 4
+                    val encrypted = Mp4Boxes.readInt(data, offset + 2)
+                    offset += 6
                     list.add(intArrayOf(clear, encrypted))
                 }
                 subsamples.add(list)
@@ -324,6 +492,7 @@ object CencDecryptor {
         val flags = ((data[payload + 1].toInt() and 0xFF) shl 16) or
             ((data[payload + 2].toInt() and 0xFF) shl 8) or
             (data[payload + 3].toInt() and 0xFF)
+        val trackId = Mp4Boxes.readInt(data, payload + 4)
         var offset = payload + 8
         var base: Long? = null
         if (flags and 0x1 != 0) {
@@ -338,7 +507,7 @@ object CencDecryptor {
             if (offset + 4 > data.size) return null
             defaultSize = Mp4Boxes.readInt(data, offset)
         }
-        return FragmentHeader(base, defaultSize)
+        return FragmentHeader(trackId, base, defaultSize)
     }
 
     private fun parseRuns(
@@ -438,6 +607,20 @@ object CencDecryptor {
         }
         val total = ranges.sumOf { it[1] }
         if (total <= 0) return false
+        if (scheme == Scheme.CBCS) {
+            // ISO/IEC 23001-7 §10.4.2: in `cbcs`, each subsample resets the CBC IV chain.
+            var any = false
+            ranges.forEach { range ->
+                val start = range[0]
+                val len = range[1]
+                if (start < 0 || len <= 0 || start + len > data.size) return@forEach
+                val slice = data.copyOfRange(start, start + len)
+                val plain = cbcDecrypt(slice, iv, key, pattern) ?: return false
+                System.arraycopy(plain, 0, data, start, len)
+                any = true
+            }
+            return any
+        }
         val input = ByteArray(total)
         var cursor = 0
         ranges.forEach { range ->
@@ -448,7 +631,7 @@ object CencDecryptor {
         val plain = when (scheme) {
             Scheme.CENC -> ctrDecrypt(input, iv, key)
             Scheme.CBC1 -> cbcDecrypt(input, iv, key, null)
-            Scheme.CBCS -> cbcDecrypt(input, iv, key, pattern)
+            Scheme.CBCS -> return false
         } ?: return false
         var write = 0
         ranges.forEach { range ->
@@ -539,7 +722,7 @@ object CencDecryptor {
         var removed = 0
         children.forEach { child ->
             when {
-                child.type in protectionBoxes -> removed += child.size
+                isEncryptionBox(data, child) -> removed += child.size
                 child.type == "traf" -> {
                     val rebuilt = rebuildTraf(data, child)
                     removed += child.size - rebuilt.size
@@ -568,7 +751,7 @@ object CencDecryptor {
 
         val output = ByteArrayOutputStream()
         Mp4Boxes.topLevel(data).forEach { box ->
-            if (box.type == "moof") {
+            if (box.start == moof.start) {
                 output.write(corrected)
             } else {
                 output.write(data, box.start, box.size)
@@ -583,7 +766,7 @@ object CencDecryptor {
         val payload = ByteArrayOutputStream()
         var removed = 0
         children.forEach { child ->
-            if (child.type in protectionBoxes) {
+            if (isEncryptionBox(data, child)) {
                 removed += child.size
             } else {
                 payload.write(data, child.start, child.size)
@@ -617,34 +800,39 @@ object CencDecryptor {
         base: Long?,
     ): ByteArray {
         val rebuiltMoofBox = Mp4Boxes.topLevel(rebuiltMoof).firstOrNull() ?: return rebuiltMoof
-        val traf = Mp4Boxes.children(rebuiltMoof, rebuiltMoofBox).firstOrNull { it.type == "traf" }
-            ?: return rebuiltMoof
-        if (baseMoved && base != null) {
-            val tfhd = Mp4Boxes.find(rebuiltMoof, traf, "tfhd")
-            if (tfhd != null) {
-                val field = tfhd.payloadStart + 8
-                if (field + 8 <= rebuiltMoof.size) {
-                    System.arraycopy(
-                        Mp4Boxes.longBytes(base - removed),
-                        0,
-                        rebuiltMoof,
-                        field,
-                        8,
-                    )
+        val trafs = Mp4Boxes.children(rebuiltMoof, rebuiltMoofBox).filter { it.type == "traf" }
+        if (trafs.isEmpty()) return rebuiltMoof
+        val origTrafs = Mp4Boxes.children(data, moof).filter { it.type == "traf" }
+        trafs.forEachIndexed { idx, traf ->
+            val origTraf = origTrafs.getOrNull(idx) ?: return@forEachIndexed
+            val trafBase = parseTfhd(data, origTraf)?.baseDataOffset
+            if (trafBase != null && trafBase > moof.start) {
+                val tfhd = Mp4Boxes.find(rebuiltMoof, traf, "tfhd")
+                if (tfhd != null) {
+                    val field = tfhd.payloadStart + 8
+                    if (field + 8 <= rebuiltMoof.size) {
+                        System.arraycopy(
+                            Mp4Boxes.longBytes(trafBase - removed),
+                            0,
+                            rebuiltMoof,
+                            field,
+                            8,
+                        )
+                    }
+                }
+            } else {
+                Mp4Boxes.children(rebuiltMoof, traf).filter { it.type == "trun" }.forEach { trun ->
+                    val payload = trun.payloadStart
+                    val flags = ((rebuiltMoof[payload + 1].toInt() and 0xFF) shl 16) or
+                        ((rebuiltMoof[payload + 2].toInt() and 0xFF) shl 8) or
+                        (rebuiltMoof[payload + 3].toInt() and 0xFF)
+                    if (flags and 0x1 == 0) return@forEach
+                    val field = payload + 8
+                    if (field + 4 > rebuiltMoof.size) return@forEach
+                    val value = Mp4Boxes.readInt(rebuiltMoof, field) - removed
+                    System.arraycopy(Mp4Boxes.intBytes(value), 0, rebuiltMoof, field, 4)
                 }
             }
-            return rebuiltMoof
-        }
-        Mp4Boxes.children(rebuiltMoof, traf).filter { it.type == "trun" }.forEach { trun ->
-            val payload = trun.payloadStart
-            val flags = ((rebuiltMoof[payload + 1].toInt() and 0xFF) shl 16) or
-                ((rebuiltMoof[payload + 2].toInt() and 0xFF) shl 8) or
-                (rebuiltMoof[payload + 3].toInt() and 0xFF)
-            if (flags and 0x1 == 0) return@forEach
-            val field = payload + 8
-            if (field + 4 > rebuiltMoof.size) return@forEach
-            val value = Mp4Boxes.readInt(rebuiltMoof, field) - removed
-            System.arraycopy(Mp4Boxes.intBytes(value), 0, rebuiltMoof, field, 4)
         }
         return rebuiltMoof
     }

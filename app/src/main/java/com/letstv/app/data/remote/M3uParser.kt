@@ -365,15 +365,17 @@ class M3uParser {
         fun Map<String, String>.valueFor(name: String): String? =
             entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value
 
+        private val HEADER_PAIR_SPLIT = Regex("""[&|](?=[A-Za-z0-9._-]+=)""")
+
         /**
-         * `K=V&K2=V2` used by `manifest_headers` / `stream_headers`, the licence-key pipe, and
-         * inline URL headers. Values are often percent-encoded; decode only when a percent sign is
-         * present so base64 payloads containing `+` survive untouched.
+         * `K=V&K2=V2` (or `K=V|K2=V2`) used by `manifest_headers` / `stream_headers`, the
+         * licence-key pipe, and inline URL headers. Values are often percent-encoded; decode only
+         * when a percent sign is present so base64 payloads containing `+` survive untouched.
          */
         fun parseHeaderString(raw: String?): Map<String, String> {
             if (raw.isNullOrBlank()) return emptyMap()
             val out = LinkedHashMap<String, String>()
-            raw.split('&').forEach { token ->
+            raw.split(HEADER_PAIR_SPLIT).forEach { token ->
                 val key = token.substringBefore('=', "").trim()
                 val value = token.substringAfter('=', "").trim()
                 if (key.isEmpty() || value.isEmpty()) return@forEach

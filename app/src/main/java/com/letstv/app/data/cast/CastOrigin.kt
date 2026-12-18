@@ -1,13 +1,19 @@
 package com.letstv.app.data.cast
 
 import com.letstv.app.data.player.ClearKey
+import com.letstv.app.data.player.ClearKeys
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.NetworkInterface
+import java.util.Base64
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
 
 /** The kinds of source the origin can republish for a receiver. */
 enum class CastOriginKind {
@@ -94,12 +100,62 @@ class CastOrigin(
         }
     }
 
+    suspend fun resolveClearKeys(
+        kind: CastOriginKind,
+        url: String,
+        manifestHeaders: Map<String, String>,
+        segmentHeaders: Map<String, String>,
+        clearKeyLicenseUrl: String,
+        licenseHeaders: Map<String, String>,
+    ): List<ClearKey> = withContext(Dispatchers.IO) {
+        val kids = discoverKeyIds(kind, url, manifestHeaders, segmentHeaders)
+        if (kids.isNotEmpty()) {
+            val payload = JSONObject()
+                .put("kids", JSONArray().apply {
+                    kids.forEach { kid ->
+                        put(Base64.getUrlEncoder().withoutPadding().encodeToString(kid))
+                    }
+                })
+                .put("type", "temporary")
+                .toString()
+            val posted = postJson(clearKeyLicenseUrl, licenseHeaders, payload)
+                ?.let { ClearKeys.parseJson(it) }
+            if (!posted.isNullOrEmpty()) return@withContext posted
+        }
+        fetchManifest(clearKeyLicenseUrl, licenseHeaders)
+            ?.let { ClearKeys.parseJson(it) }
+            .orEmpty()
+    }
+
+    private fun discoverKeyIds(
+        kind: CastOriginKind,
+        url: String,
+        manifestHeaders: Map<String, String>,
+        segmentHeaders: Map<String, String>,
+    ): List<ByteArray> {
+        if (kind != CastOriginKind.DASH) return emptyList()
+        val xml = fetchManifest(url, manifestHeaders) ?: return emptyList()
+        val manifest = DashManifestParser.parse(xml, url) ?: return emptyList()
+        val kids = ArrayList<ByteArray>()
+        listOfNotNull(DashPlanner.selectVideo(manifest), DashPlanner.selectAudio(manifest))
+            .forEach { rep ->
+                val initUrl = rep.template?.let { template ->
+                    DashPlanner.expandInitializationUrl(rep.baseUrl.ifBlank { manifest.baseUrl }, rep, template)
+                } ?: return@forEach
+                val bytes = fetchBytes(initUrl, segmentHeaders) ?: return@forEach
+                val kid = CencDecryptor.defaultKeyId(bytes) ?: return@forEach
+                if (kids.none { it.contentEquals(kid) }) kids.add(kid)
+            }
+        return kids
+    }
+
     /**
      * Looks at a source before it is handed to a receiver.
      *
-     * A DASH manifest that carries DRM declarations is checked against its own init segment: the
-     * receiver cannot decrypt protected media, so a stream that really is protected can only be
-     * republished in the clear - which the phone does when the channel declares a key.
+     * A DASH or HLS manifest that carries DRM declarations is checked against its own init
+     * segment / key tags: the receiver cannot decrypt protected media, so a stream that really is
+     * protected can only be republished in the clear - which the phone does when the channel
+     * declares a ClearKey.
      */
     suspend fun inspect(
         kind: CastOriginKind,
@@ -108,6 +164,9 @@ class CastOrigin(
         segmentHeaders: Map<String, String>,
         clearKeys: List<ClearKey> = emptyList(),
     ): CastOriginInspection = withContext(Dispatchers.IO) {
+        if (kind == CastOriginKind.HLS) {
+            return@withContext inspectHls(url, manifestHeaders, clearKeys)
+        }
         if (kind != CastOriginKind.DASH) return@withContext CastOriginInspection(false, null, true)
         val xml = fetchManifest(url, manifestHeaders) ?: return@withContext CastOriginInspection(
             drmProtected = false,
@@ -123,12 +182,16 @@ class CastOrigin(
             return@withContext CastOriginInspection(false, null, true)
         }
         val label = drmLabel(manifest.drm.schemes)
-        val video = DashPlanner.selectVideo(manifest)
-        val initUrl = video?.template?.let { template ->
-            DashPlanner.expandInitializationUrl(video.baseUrl.ifBlank { manifest.baseUrl }, video, template)
+        val initUrls = listOfNotNull(DashPlanner.selectVideo(manifest), DashPlanner.selectAudio(manifest))
+            .mapNotNull { rep ->
+                rep.template?.let { template ->
+                    DashPlanner.expandInitializationUrl(rep.baseUrl.ifBlank { manifest.baseUrl }, rep, template)
+                }
+            }
+            .distinct()
+        val encrypted = initUrls.any { initUrl ->
+            fetchBytes(initUrl, segmentHeaders)?.let { bytes -> hasEncryptionBox(bytes) } == true
         }
-        val encrypted = initUrl?.let { fetchBytes(it, segmentHeaders)?.let { bytes -> hasEncryptionBox(bytes) } }
-            ?: false
         // The phone can open a ClearKey stream itself, so it is republished in the clear.
         if (encrypted && clearKeys.isNotEmpty()) {
             return@withContext CastOriginInspection(false, null, true)
@@ -136,12 +199,92 @@ class CastOrigin(
         CastOriginInspection(encrypted, label, true)
     }
 
+    private fun inspectHls(
+        url: String,
+        manifestHeaders: Map<String, String>,
+        clearKeys: List<ClearKey>,
+    ): CastOriginInspection {
+        val body = fetchManifest(url, manifestHeaders) ?: return CastOriginInspection(false, null, false)
+        val firstChild = firstHlsVariant(body, url)
+        val playlists = listOfNotNull(body, firstChild?.let { fetchManifest(it, manifestHeaders) })
+        var hasMap = false
+        var unsupportedDrm: String? = null
+        playlists.forEach { playlist ->
+            playlist.lineSequence().forEach { raw ->
+                val line = raw.trim()
+                if (line.startsWith("#EXT-X-MAP", ignoreCase = true)) {
+                    hasMap = true
+                } else if (line.startsWith("#EXT-X-KEY", ignoreCase = true) ||
+                    line.startsWith("#EXT-X-SESSION-KEY", ignoreCase = true)
+                ) {
+                    val method = hlsAttr(line, "METHOD")?.uppercase()
+                    if (method != null && method != "NONE" && method != "AES-128") {
+                        unsupportedDrm = unsupportedDrm ?: hlsDrmLabel(line)
+                    }
+                }
+            }
+        }
+        val drm = unsupportedDrm ?: return CastOriginInspection(false, null, true)
+        if (hasMap && clearKeys.isNotEmpty()) {
+            return CastOriginInspection(false, null, true)
+        }
+        return CastOriginInspection(true, drm, true)
+    }
+
+    private fun firstHlsVariant(playlist: String, baseUrl: String): String? {
+        var expectUri = false
+        playlist.lineSequence().forEach { raw ->
+            val line = raw.trim()
+            if (line.isEmpty()) return@forEach
+            if (line.startsWith("#")) {
+                if (line.startsWith("#EXT-X-STREAM-INF", ignoreCase = true)) expectUri = true
+                return@forEach
+            }
+            if (expectUri) {
+                return DashPlanner.resolveUrl(baseUrl, line)
+            }
+        }
+        return null
+    }
+
+    private fun hlsAttr(line: String, key: String): String? {
+        val match = Regex("""$key=([^,\s]+|"[^"]*")""", RegexOption.IGNORE_CASE).find(line)
+        return match?.groupValues?.getOrNull(1)?.trim('"')
+    }
+
+    private fun hlsDrmLabel(line: String): String {
+        val lower = line.lowercase()
+        return when {
+            lower.contains("edef8ba9") || lower.contains("widevine") -> "Widevine"
+            lower.contains("9a04f079") || lower.contains("playready") -> "PlayReady"
+            lower.contains("streamingkeydelivery") || lower.contains("fairplay") -> "FairPlay"
+            lower.contains("e2719d58") || lower.contains("clearkey") -> "ClearKey"
+            else -> "DRM"
+        }
+    }
+
     private fun drmLabel(schemes: List<String>): String? = when {
-        schemes.any { it.contains("9a04f079", true) } -> "Widevine"
-        schemes.any { it.contains("edef8ba9", true) } -> "PlayReady"
+        schemes.any { it.contains("edef8ba9", true) } -> "Widevine"
+        schemes.any { it.contains("9a04f079", true) } -> "PlayReady"
         schemes.any { it.contains("e2719d58", true) } -> "ClearKey"
         schemes.isNotEmpty() -> "DRM"
         else -> null
+    }
+
+    private fun postJson(url: String, headers: Map<String, String>, json: String): String? {
+        val body = json.toRequestBody("application/json; charset=utf-8".toMediaType())
+        val request = Request.Builder().url(url).apply {
+            headers.forEach { (name, value) ->
+                if (name.isNotBlank() && value.isNotBlank()) runCatching { header(name, value) }
+            }
+        }.post(body).build()
+        return try {
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) null else response.body?.string()
+            }
+        } catch (_: Exception) {
+            null
+        }
     }
 
     /** A protected init segment carries the encryption box inside the track header. */

@@ -115,15 +115,17 @@ object DashManifestParser {
         val location = firstText(root, "Location")?.let { DashPlanner.resolveUrl(manifestUrl, it) }
         val dynamic = root.getAttribute("type").equals("dynamic", ignoreCase = true)
 
+        val availabilityStartTimeMs = parseIsoMillis(root.getAttribute("availabilityStartTime"))
+        val publishTimeMs = parseIsoMillis(root.getAttribute("publishTime"))
         val periods = children(root, "Period")
-        val period = if (dynamic) {
-            periods.lastOrNull { children(it, "AdaptationSet").isNotEmpty() } ?: periods.lastOrNull()
-        } else {
-            periods.firstOrNull()
-        } ?: return null
-        val periodStartMs = parseDurationMs(period.getAttribute("start")) ?: 0L
+        val selected = selectPeriod(periods, dynamic, availabilityStartTimeMs, publishTimeMs) ?: return null
+        val period = selected.first
+        val periodStartMs = selected.second
         val periodDurationMs = parseDurationMs(period.getAttribute("duration"))
         val periodBaseUrl = DashPlanner.resolveUrl(baseUrl, firstText(period, "BaseURL")) ?: baseUrl
+        val periodTemplate = children(period, "SegmentTemplate").firstOrNull()
+        val periodTimeline = children(period, "SegmentTimeline").firstOrNull()
+            ?: periodTemplate?.let { children(it, "SegmentTimeline").firstOrNull() }
 
         val representations = ArrayList<DashRepresentation>()
         val drmSchemes = ArrayList<String>()
@@ -153,9 +155,11 @@ object DashManifestParser {
                 }
                 val template = children(representation, "SegmentTemplate").firstOrNull()
                     ?: children(adaptation, "SegmentTemplate").firstOrNull()
+                    ?: periodTemplate
                 val timelineElement = children(representation, "SegmentTimeline").firstOrNull()
                     ?: template?.let { children(it, "SegmentTimeline").firstOrNull() }
                     ?: children(adaptation, "SegmentTimeline").firstOrNull()
+                    ?: periodTimeline
                 val segmentList = children(representation, "SegmentList").firstOrNull()
                     ?: children(adaptation, "SegmentList").firstOrNull()
 
@@ -166,6 +170,19 @@ object DashManifestParser {
                     adaptation.getAttribute("codecs")
                 }
                 val contentType = classify(mimeType, codecs, adaptation.getAttribute("contentType"))
+
+                val parsedTemplate = template?.let { parseTemplate(it) } ?: segmentList?.let { list ->
+                    val initSource = children(list, "Initialization").firstOrNull()
+                        ?.getAttribute("sourceURL")?.ifBlank { null }
+                    DashSegmentTemplate(
+                        media = null,
+                        initialization = initSource,
+                        timescale = list.getAttribute("timescale").toLongOrNull() ?: 1L,
+                        duration = list.getAttribute("duration").toLongOrNull(),
+                        startNumber = list.getAttribute("startNumber").toLongOrNull() ?: 1L,
+                        presentationTimeOffset = list.getAttribute("presentationTimeOffset").toLongOrNull() ?: 0L,
+                    )
+                }
 
                 representations.add(
                     DashRepresentation(
@@ -181,7 +198,7 @@ object DashManifestParser {
                             adaptation.getAttribute("lang").ifBlank { null }
                         },
                         contentType = contentType,
-                        template = template?.let { parseTemplate(it) },
+                        template = parsedTemplate,
                         timeline = timelineElement?.let { parseTimeline(it) } ?: emptyList(),
                         segmentUrls = segmentList?.let { list ->
                             children(list, "SegmentURL").map { it.getAttribute("media") }
@@ -198,14 +215,45 @@ object DashManifestParser {
             baseUrl = baseUrl,
             location = location,
             dynamic = dynamic,
-            availabilityStartTimeMs = parseIsoMillis(root.getAttribute("availabilityStartTime")),
-            publishTimeMs = parseIsoMillis(root.getAttribute("publishTime")),
+            availabilityStartTimeMs = availabilityStartTimeMs,
+            publishTimeMs = publishTimeMs,
             minimumUpdatePeriodMs = parseDurationMs(root.getAttribute("minimumUpdatePeriod")) ?: 4_000L,
             periodStartMs = periodStartMs,
             periodDurationMs = periodDurationMs,
             representations = representations,
             drm = DashDrm(drmSchemes.distinct(), hasProtectionBox, mp4Scheme),
         )
+    }
+
+    private fun selectPeriod(
+        periods: List<Element>,
+        dynamic: Boolean,
+        availabilityStartTimeMs: Long?,
+        publishTimeMs: Long?,
+    ): Pair<Element, Long>? {
+        val withStarts = ArrayList<Pair<Element, Long>>(periods.size)
+        var cursorStartMs = 0L
+        periods.forEach { period ->
+            val explicitStart = parseDurationMs(period.getAttribute("start"))
+            val startMs = explicitStart ?: cursorStartMs
+            val durationMs = parseDurationMs(period.getAttribute("duration"))
+            withStarts.add(period to startMs)
+            cursorStartMs = if (durationMs != null) startMs + durationMs else startMs
+        }
+        val nonEmpty = withStarts.filter { (p, _) -> children(p, "AdaptationSet").isNotEmpty() }
+            .ifEmpty { withStarts }
+        if (!dynamic) return nonEmpty.firstOrNull()
+        val anchor = availabilityStartTimeMs ?: publishTimeMs
+        if (anchor != null) {
+            val nowOffsetMs = System.currentTimeMillis() - anchor
+            val active = nonEmpty.lastOrNull { (period, startMs) ->
+                val durationMs = parseDurationMs(period.getAttribute("duration"))
+                startMs <= nowOffsetMs + 5_000L &&
+                    (durationMs == null || nowOffsetMs <= startMs + durationMs + 5_000L)
+            }
+            if (active != null) return active
+        }
+        return nonEmpty.lastOrNull()
     }
 
     private fun parseTemplate(element: Element) = DashSegmentTemplate(
@@ -352,12 +400,51 @@ object DashPlanner {
                 pool.maxByOrNull { it.bandwidth }
             }
 
+    /**
+     * Ordered video ABR ladder for Cast (`<= 1080p`). The first entry is chosen for broad hardware
+     * compatibility (H.264 up to Level 4.1 when present), followed by other distinct tiers so the
+     * receiver can adapt up or down.
+     */
+    fun selectCastVideos(manifest: DashManifest): List<DashRepresentation> {
+        val candidates = manifest.videoRepresentations
+            .filter { it.template != null || it.segmentUrls.isNotEmpty() }
+        if (candidates.isEmpty()) return emptyList()
+        val capped = candidates.filter { (it.height ?: 0) <= 1080 }.ifEmpty { candidates }
+        val sorted = capped.sortedByDescending { it.bandwidth }
+        val primary = sorted.firstOrNull { isBroadCastVideo(it) } ?: sorted.first()
+        val ladder = ArrayList<DashRepresentation>(5)
+        ladder.add(primary)
+        sorted.forEach { rep ->
+            if (rep.id != primary.id && ladder.size < 5) {
+                ladder.add(rep)
+            }
+        }
+        return ladder
+    }
+
+    private fun isBroadCastVideo(rep: DashRepresentation): Boolean {
+        val codec = rep.codecs?.trim()?.lowercase() ?: return true
+        if (!codec.startsWith("avc1.") && !codec.startsWith("avc3.")) return false
+        val profileLevel = codec.substringAfter('.')
+        if (profileLevel.length < 6) return true
+        val level = profileLevel.substring(4, 6).toIntOrNull(16) ?: return true
+        return level <= 0x29 // Level 4.1 (41 decimal)
+    }
+
+    private val secondaryAudioRoles = setOf("alternate", "description", "commentary", "dub", "supplementary")
+
     fun selectAudio(manifest: DashManifest): DashRepresentation? =
         manifest.audioRepresentations
             .filter { it.template != null || it.segmentUrls.isNotEmpty() }
             .let { candidates ->
-                val main = candidates.filter { !it.role.equals("alternate", ignoreCase = true) }
-                main.ifEmpty { candidates }.maxByOrNull { it.bandwidth }
+                val explicitMain = candidates.filter { it.role.equals("main", ignoreCase = true) }
+                val primary = explicitMain.ifEmpty {
+                    candidates.filter { it.role?.lowercase() !in secondaryAudioRoles }
+                }.ifEmpty { candidates }
+                val aac = primary.filter {
+                    it.codecs?.contains("mp4a", ignoreCase = true) == true
+                }
+                aac.ifEmpty { primary }.maxByOrNull { it.bandwidth }
             }
 
     /** Resolves an initialization template (expanding `$RepresentationID$` / `$Bandwidth$`). */
@@ -446,12 +533,12 @@ object DashPlanner {
         timescale: Long,
     ): List<PlannedSegment> {
         val result = ArrayList<PlannedSegment>()
-        var cursor: Long? = null
+        var cursor = 0L
         var index = 0L
         representation.timeline.forEach { entry ->
             val durationMs = entry.duration * 1000 / timescale
             val start = entry.startTime ?: cursor
-            if (start == null || entry.duration <= 0L) return@forEach
+            if (entry.duration <= 0L) return@forEach
             val repeat = when {
                 entry.repeat >= 0 -> entry.repeat
                 else -> repeatUntilPeriodEnd(manifest, start, entry.duration)

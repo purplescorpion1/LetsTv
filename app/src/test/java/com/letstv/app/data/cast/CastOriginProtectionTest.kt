@@ -50,13 +50,29 @@ class CastOriginProtectionTest {
 
     private fun handle(exchange: HttpExchange) {
         val path = exchange.requestURI.path
+        if (path.endsWith("/clearkey-license")) {
+            val kidB64 = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(kid)
+            val keyB64 = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(key)
+            val json = """{"keys":[{"kty":"oct","kid":"$kidB64","k":"$keyB64"}]}""".toByteArray()
+            exchange.responseHeaders.add("Content-Type", "application/json")
+            exchange.sendResponseHeaders(200, json.size.toLong())
+            exchange.responseBody.use { it.write(json) }
+            return
+        }
         val body: ByteArray = when {
             path.endsWith(".mpd") -> manifest().toByteArray()
+            path.endsWith("protected.m3u8") -> protectedHls().toByteArray()
+            path.endsWith("widevine.m3u8") -> widevineHls().toByteArray()
             path.endsWith("segment.init") -> protectedInit()
             path.endsWith(".m4s") -> encryptedSegment()
             else -> ByteArray(0)
         }
-        exchange.responseHeaders.add("Content-Type", "video/mp4")
+        val ct = when {
+            path.endsWith(".m3u8") -> "application/vnd.apple.mpegurl"
+            path.endsWith(".mpd") -> "application/dash+xml"
+            else -> "video/mp4"
+        }
+        exchange.responseHeaders.add("Content-Type", ct)
         exchange.sendResponseHeaders(200, body.size.toLong())
         exchange.responseBody.use { it.write(body) }
     }
@@ -105,6 +121,88 @@ class CastOriginProtectionTest {
         assertFalse(String(media, Charsets.ISO_8859_1).contains("senc"))
         assertArrayEquals(sample, mediaData(media))
     }
+
+    @Test
+    fun protectedHlsFmp4IsDecryptedAndSampleAesKeyStripped() {
+        val source = CastOriginServer.Source(
+            "http://127.0.0.1:${upstream.address.port}/protected.m3u8",
+            emptyMap(),
+            emptyMap(),
+            listOf(ClearKey(kid, key)),
+        )
+        val id = origin.registerHls(source)
+        val base = "http://127.0.0.1:${origin.port}"
+
+        val (status, playlist) = get("$base/hls/$id")
+        assertEquals(200, status)
+        assertFalse(playlist.contains("SAMPLE-AES"))
+        assertTrue(playlist.contains("#EXT-X-MAP:URI=\"/blob/"))
+        val initId = playlist.lineSequence()
+            .first { it.startsWith("#EXT-X-MAP") }
+            .substringAfter("URI=\"/blob/")
+            .substringBefore("\"")
+        val mediaPath = playlist.lineSequence()
+            .map { it.trim() }
+            .first { it.startsWith("/blob/") }
+
+        val init = getBytes("$base/blob/$initId").second
+        assertFalse(String(init, Charsets.ISO_8859_1).contains("sinf"))
+        assertTrue(String(init, Charsets.ISO_8859_1).contains("avc1"))
+
+        val media = getBytes("$base$mediaPath").second
+        assertFalse(String(media, Charsets.ISO_8859_1).contains("senc"))
+        assertArrayEquals(sample, mediaData(media))
+    }
+
+    @Test
+    fun clearKeyHttpLicenseEndpointResolvesAndWidevineHlsIsFlagged() {
+        val castOrigin = CastOrigin(client, { }, "127.0.0.1")
+        val resolved = kotlinx.coroutines.runBlocking {
+            castOrigin.resolveClearKeys(
+                kind = CastOriginKind.DASH,
+                url = "http://127.0.0.1:${upstream.address.port}/protected.mpd",
+                manifestHeaders = emptyMap(),
+                segmentHeaders = emptyMap(),
+                clearKeyLicenseUrl = "http://127.0.0.1:${upstream.address.port}/clearkey-license",
+                licenseHeaders = emptyMap(),
+            )
+        }
+        assertEquals(1, resolved.size)
+        assertArrayEquals(kid, resolved[0].kid)
+        assertArrayEquals(key, resolved[0].key)
+
+        val hlsInspection = kotlinx.coroutines.runBlocking {
+            castOrigin.inspect(
+                kind = CastOriginKind.HLS,
+                url = "http://127.0.0.1:${upstream.address.port}/widevine.m3u8",
+                manifestHeaders = emptyMap(),
+                segmentHeaders = emptyMap(),
+                clearKeys = emptyList(),
+            )
+        }
+        assertTrue(hlsInspection.drmProtected)
+        assertEquals("Widevine", hlsInspection.drmLabel)
+    }
+
+    private fun protectedHls(): String = """
+        #EXTM3U
+        #EXT-X-VERSION:7
+        #EXT-X-TARGETDURATION:4
+        #EXT-X-KEY:METHOD=SAMPLE-AES-CTR,URI="data:text/plain;base64,AAAA",KEYFORMAT="urn:uuid:e2719d58-a985-b3c9-781a-b030af78d30e"
+        #EXT-X-MAP:URI="v=protected/segment.init"
+        #EXTINF:4.000,
+        v=protected/1.m4s
+    """.trimIndent()
+
+    private fun widevineHls(): String = """
+        #EXTM3U
+        #EXT-X-VERSION:7
+        #EXT-X-TARGETDURATION:4
+        #EXT-X-KEY:METHOD=SAMPLE-AES-CTR,URI="data:text/plain;base64,AAAA",KEYFORMAT="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"
+        #EXT-X-MAP:URI="v=protected/segment.init"
+        #EXTINF:4.000,
+        v=protected/1.m4s
+    """.trimIndent()
 
     // ------------------------------------------------------------------ fixtures
 
@@ -164,7 +262,7 @@ class CastOriginProtectionTest {
             "senc",
             version = 0,
             flags = 0x2,
-            payload = intBytes(1) + iv + shortBytes(1) + shortBytes(0) + shortBytes(sample.size),
+            payload = intBytes(1) + iv + shortBytes(1) + shortBytes(0) + intBytes(sample.size),
         )
         val tfhd = fullBox("tfhd", version = 0, flags = 0, payload = intBytes(1))
         val tfdt = fullBox("tfdt", version = 1, flags = 0, payload = longBytes(1_000_000L))

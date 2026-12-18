@@ -370,6 +370,17 @@ class CastOriginServerTest {
         val (initStatus, initBytes) = getBytes("$base$mapPath")
         assertEquals(200, initStatus)
         assertEquals(25L, Mp4MediaTime.mediaTimescale(initBytes))
+
+        val segPath = playlist.lineSequence().map { it.trim() }.first { it.startsWith("/blob/") }
+        val fullSeg = getBytes("$base$segPath").second
+        val rangeResp = client.newCall(
+            Request.Builder().url("$base$segPath").header("Range", "bytes=0-15").get().build(),
+        ).execute()
+        rangeResp.use {
+            assertEquals(206, it.code)
+            assertEquals("bytes 0-15/${fullSeg.size}", it.header("Content-Range"))
+            assertTrue(it.body!!.bytes().contentEquals(fullSeg.copyOfRange(0, 16)))
+        }
     }
 
     private fun redirectedMasterPlaylist(): String = """
