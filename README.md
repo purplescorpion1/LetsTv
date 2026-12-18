@@ -24,6 +24,7 @@ Install APK on android mobile device (enable install from unknown sources in you
 - Atomic JSON-backed playlists/channels/EPG storage
 - Dark phone UI (Jetpack Compose Material 3)
 - Backup and Restore app settings to/from exported file
+- Cast support for non drm streams and limited support for clearkey streams
 
 ## Toolchain (pinned)
 - Gradle 9.9.4
