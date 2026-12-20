@@ -41,6 +41,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -149,7 +150,7 @@ fun HomeScreen(
             if (playlists.isEmpty()) {
                 EmptyState(
                     title = "No playlists yet",
-                    message = "Add an M3U link, a local playlist file, or an Xtream Codes account to start watching.",
+                    message = "Add an M3U link, a local playlist file, an Xtream Codes account or a Stalker portal to start watching.",
                     actionLabel = "Add playlist",
                     onAction = onAddPlaylist,
                     modifier = Modifier.fillMaxSize(),
@@ -223,6 +224,15 @@ fun HomeScreen(
     urlTarget?.let { target ->
         if (target.isXtream) {
             XtreamAccountDialog(
+                playlist = target,
+                onDismiss = { urlTarget = null },
+                onSaved = {
+                    urlTarget = null
+                    reload()
+                },
+            )
+        } else if (target.isStalker) {
+            StalkerAccountDialog(
                 playlist = target,
                 onDismiss = { urlTarget = null },
                 onSaved = {
@@ -368,6 +378,7 @@ private fun PlaylistCard(
                     append("${playlist.channelCount} channels")
                     if (epgCount > 0) append(" · $epgCount EPG")
                     if (playlist.isXtream) append(" · Xtream")
+                    if (playlist.isStalker) append(" · Stalker")
                     if (playlist.isLocal) append(" · local file")
                 },
                 style = MaterialTheme.typography.bodyMedium,
@@ -405,7 +416,15 @@ private fun PlaylistCard(
                     onClick = { menuOpen = false; onRename() },
                 )
                 DropdownMenuItem(
-                    text = { Text(if (playlist.isXtream) "Xtream account" else "Change URL") },
+                    text = {
+                        Text(
+                            when {
+                                playlist.isXtream -> "Xtream account"
+                                playlist.isStalker -> "Portal account"
+                                else -> "Change URL"
+                            },
+                        )
+                    },
                     leadingIcon = { Icon(Icons.Default.Link, contentDescription = null) },
                     onClick = { menuOpen = false; onChangeUrl() },
                 )
@@ -486,6 +505,142 @@ private fun XtreamAccountDialog(
             ) { Text("Save") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}
+
+/**
+ * Edits the portal identity. Changing the MAC or device ids re-reads the portal guide, so the save
+ * runs in a coroutine and the dialog stays up with the failure message when the portal refuses it.
+ */
+@Composable
+private fun StalkerAccountDialog(
+    playlist: Playlist,
+    onDismiss: () -> Unit,
+    onSaved: () -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    var portal by remember(playlist.id) { mutableStateOf(playlist.stalkerServer ?: playlist.url) }
+    var mac by remember(playlist.id) { mutableStateOf(playlist.stalkerMac.orEmpty()) }
+    var username by remember(playlist.id) { mutableStateOf(playlist.stalkerUsername.orEmpty()) }
+    var password by remember(playlist.id) { mutableStateOf(playlist.stalkerPassword.orEmpty()) }
+    var deviceId by remember(playlist.id) { mutableStateOf(playlist.stalkerDeviceId.orEmpty()) }
+    var deviceId2 by remember(playlist.id) { mutableStateOf(playlist.stalkerDeviceId2.orEmpty()) }
+    var serial by remember(playlist.id) { mutableStateOf(playlist.stalkerSerial.orEmpty()) }
+    var portalEpg by remember(playlist.id) { mutableStateOf(playlist.stalkerEpg) }
+    var busy by remember(playlist.id) { mutableStateOf(false) }
+    var error by remember(playlist.id) { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = { if (!busy) onDismiss() },
+        title = { Text("Portal account") },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedTextField(
+                    value = portal,
+                    onValueChange = { portal = it },
+                    label = { Text("Portal address") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                )
+                OutlinedTextField(
+                    value = mac,
+                    onValueChange = { mac = it },
+                    label = { Text("MAC address") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
+                )
+                OutlinedTextField(
+                    value = username,
+                    onValueChange = { username = it },
+                    label = { Text("Username (optional)") },
+                    singleLine = true,
+                )
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = { password = it },
+                    label = { Text("Password (optional)") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                )
+                OutlinedTextField(
+                    value = deviceId,
+                    onValueChange = { deviceId = it },
+                    label = { Text("Device ID (optional)") },
+                    singleLine = true,
+                )
+                OutlinedTextField(
+                    value = deviceId2,
+                    onValueChange = { deviceId2 = it },
+                    label = { Text("Device ID 2 (optional)") },
+                    singleLine = true,
+                )
+                OutlinedTextField(
+                    value = serial,
+                    onValueChange = { serial = it },
+                    label = { Text("Serial number (optional)") },
+                    singleLine = true,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Portal EPG", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            text = "Use the guide the portal publishes over its own API.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = portalEpg,
+                        onCheckedChange = { portalEpg = it },
+                        enabled = !busy,
+                    )
+                }
+                error?.let {
+                    Text(
+                        text = it,
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = !busy && portal.isNotBlank() && mac.isNotBlank(),
+                onClick = {
+                    busy = true
+                    error = null
+                    scope.launch {
+                        runCatching {
+                            AppModule.playlists.changeStalker(
+                                playlist = playlist,
+                                portal = portal,
+                                mac = mac,
+                                username = username,
+                                password = password,
+                                deviceId = deviceId,
+                                deviceId2 = deviceId2,
+                                serial = serial,
+                                includeEpg = portalEpg,
+                            )
+                        }.onSuccess { onSaved() }
+                            .onFailure {
+                                busy = false
+                                error = it.message ?: "Couldn't save the portal account"
+                            }
+                    }
+                },
+            ) { Text(if (busy) "Saving…" else "Save") }
+        },
+        dismissButton = {
+            TextButton(enabled = !busy, onClick = onDismiss) { Text("Cancel") }
+        },
     )
 }
 

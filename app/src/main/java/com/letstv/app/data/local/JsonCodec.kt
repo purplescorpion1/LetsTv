@@ -1,6 +1,7 @@
 package com.letstv.app.data.local
 
 import com.letstv.app.data.model.Channel
+import com.letstv.app.data.model.EpgKind
 import com.letstv.app.data.model.EpgSource
 import com.letstv.app.data.model.Playlist
 import com.letstv.app.data.model.PlaylistKind
@@ -34,6 +35,14 @@ internal object JsonCodec {
         put("xtreamServer", p.xtreamServer ?: JSONObject.NULL)
         put("xtreamUsername", p.xtreamUsername ?: JSONObject.NULL)
         put("xtreamPassword", p.xtreamPassword ?: JSONObject.NULL)
+        put("stalkerServer", p.stalkerServer ?: JSONObject.NULL)
+        put("stalkerMac", p.stalkerMac ?: JSONObject.NULL)
+        put("stalkerUsername", p.stalkerUsername ?: JSONObject.NULL)
+        put("stalkerPassword", p.stalkerPassword ?: JSONObject.NULL)
+        put("stalkerDeviceId", p.stalkerDeviceId ?: JSONObject.NULL)
+        put("stalkerDeviceId2", p.stalkerDeviceId2 ?: JSONObject.NULL)
+        put("stalkerSerial", p.stalkerSerial ?: JSONObject.NULL)
+        put("stalkerEpg", p.stalkerEpg)
     }
 
     fun playlistFromJson(o: JSONObject): Playlist = Playlist(
@@ -57,6 +66,14 @@ internal object JsonCodec {
         xtreamServer = o.optNullableString("xtreamServer"),
         xtreamUsername = o.optNullableString("xtreamUsername"),
         xtreamPassword = o.optNullableString("xtreamPassword"),
+        stalkerServer = o.optNullableString("stalkerServer"),
+        stalkerMac = o.optNullableString("stalkerMac"),
+        stalkerUsername = o.optNullableString("stalkerUsername"),
+        stalkerPassword = o.optNullableString("stalkerPassword"),
+        stalkerDeviceId = o.optNullableString("stalkerDeviceId"),
+        stalkerDeviceId2 = o.optNullableString("stalkerDeviceId2"),
+        stalkerSerial = o.optNullableString("stalkerSerial"),
+        stalkerEpg = o.optBoolean("stalkerEpg", true),
     )
 
     /** Unknown or missing names fall back to the playlist defaults; old files stay readable. */
@@ -117,6 +134,7 @@ internal object JsonCodec {
         put("lastRefresh", e.lastRefresh)
         put("programCount", e.programCount)
         put("lastError", e.lastError ?: JSONObject.NULL)
+        put("kind", e.kind.name)
     }
 
     fun epgFromJson(o: JSONObject): EpgSource = EpgSource(
@@ -128,6 +146,7 @@ internal object JsonCodec {
         lastRefresh = o.optLong("lastRefresh", 0L),
         programCount = o.optInt("programCount", 0),
         lastError = o.optNullableString("lastError"),
+        kind = EpgKind.entries.firstOrNull { it.name == o.optString("kind") } ?: EpgKind.XMLTV,
     )
 
     fun programToJson(p: Program): JSONObject = JSONObject().apply {

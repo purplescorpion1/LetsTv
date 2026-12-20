@@ -6,10 +6,14 @@ enum class PlaylistOrder {
     AS_PLAYLIST,
 }
 
-/** Where the channel list comes from: a static M3U/M3U8 source, or an Xtream Codes account. */
+/**
+ * Where the channel list comes from: a static M3U/M3U8 source, an Xtream Codes account, or a
+ * Stalker / Ministra portal authenticated by MAC address.
+ */
 enum class PlaylistKind {
     M3U,
     XTREAM,
+    STALKER,
 }
 
 /**
@@ -20,6 +24,13 @@ enum class PlaylistKind {
  * credentials) and [xtreamServer] / [xtreamUsername] / [xtreamPassword] hold the line login the
  * `player_api.php` calls need. Xtream passwords must be replayable to sign each request, so—unlike
  * the playlist access lock—they cannot be stored as a one-way hash.
+ *
+ * For [PlaylistKind.STALKER], [url] is the portal root and [stalkerServer] / [stalkerMac] carry the
+ * identity the portal authorises. [stalkerUsername] / [stalkerPassword] are only used by portals
+ * that also take an account login; [stalkerDeviceId] / [stalkerDeviceId2] / [stalkerSerial] are
+ * optional overrides — when blank they are derived from the MAC address, which is what a MAG box
+ * reports. [stalkerEpg] switches the portal's own guide on: Stalker portals publish programmes
+ * through `get_epg_info`, not an XMLTV file.
  *
  * [epgUrl] is a convenience default; named EPG sources live in [EpgSource].
  *
@@ -45,7 +56,16 @@ data class Playlist(
     val xtreamServer: String? = null,
     val xtreamUsername: String? = null,
     val xtreamPassword: String? = null,
+    val stalkerServer: String? = null,
+    val stalkerMac: String? = null,
+    val stalkerUsername: String? = null,
+    val stalkerPassword: String? = null,
+    val stalkerDeviceId: String? = null,
+    val stalkerDeviceId2: String? = null,
+    val stalkerSerial: String? = null,
+    val stalkerEpg: Boolean = true,
 ) {
     val isPasswordProtected: Boolean get() = !passwordHash.isNullOrBlank()
     val isXtream: Boolean get() = kind == PlaylistKind.XTREAM
+    val isStalker: Boolean get() = kind == PlaylistKind.STALKER
 }

@@ -2,6 +2,7 @@ package com.letstv.app.data.repository
 
 import com.letstv.app.data.local.AppStorage
 import com.letstv.app.data.model.Channel
+import com.letstv.app.data.model.EpgKind
 import com.letstv.app.data.model.EpgSource
 import com.letstv.app.data.model.Playlist
 import com.letstv.app.data.model.PlaylistKind
@@ -9,6 +10,9 @@ import com.letstv.app.data.model.PlaylistOrder
 import com.letstv.app.data.model.Program
 import com.letstv.app.data.remote.M3uParser
 import com.letstv.app.data.remote.PlaylistLoader
+import com.letstv.app.data.remote.StalkerClient
+import com.letstv.app.data.remote.StalkerException
+import com.letstv.app.data.remote.StalkerPortal
 import com.letstv.app.data.remote.XmltvParser
 import com.letstv.app.data.remote.XtreamClient
 import com.letstv.app.data.remote.XtreamCodes
@@ -40,6 +44,7 @@ class PlaylistRepository(
     private val loader: PlaylistLoader,
     private val m3uParser: M3uParser,
     private val xtreamClient: XtreamClient? = null,
+    private val stalkerClient: StalkerClient? = null,
     private val epgRepository: EpgRepository? = null,
 ) {
 
@@ -161,6 +166,113 @@ class PlaylistRepository(
             }
     }
 
+    /**
+     * Adds a Stalker / Ministra portal as a playlist. Only the portal address and the MAC address
+     * are required; the serial and device ids are what a MAG box was provisioned with, so blank
+     * fields fall back to the values derived from the MAC. When [includeEpg] is set the portal's own
+     * guide is created and refreshed, because Stalker publishes programmes over `get_epg_info`
+     * instead of an XMLTV file.
+     */
+    suspend fun addStalker(
+        name: String,
+        portal: String,
+        mac: String,
+        username: String = "",
+        password: String = "",
+        deviceId: String = "",
+        deviceId2: String = "",
+        serial: String = "",
+        includeEpg: Boolean = true,
+    ): Playlist {
+        val root = StalkerPortal.normalizePortal(portal)
+        val normalizedMac = StalkerPortal.normalizeMac(mac)
+        val client = stalkerClient ?: error("Stalker support is not configured")
+        val playlist = Playlist(
+            id = UUID.randomUUID().toString(),
+            name = name.trim().ifBlank { StalkerPortal.derivedName(root) },
+            url = root,
+            kind = PlaylistKind.STALKER,
+            stalkerServer = root,
+            stalkerMac = normalizedMac,
+            stalkerUsername = username.trim().takeIf { it.isNotEmpty() },
+            stalkerPassword = password.trim().takeIf { it.isNotEmpty() },
+            stalkerDeviceId = deviceId.trim().takeIf { it.isNotEmpty() },
+            stalkerDeviceId2 = deviceId2.trim().takeIf { it.isNotEmpty() },
+            stalkerSerial = serial.trim().takeIf { it.isNotEmpty() },
+            stalkerEpg = includeEpg,
+        )
+        val channels = client.loadChannels(playlist)
+        AppStorage.saveChannels(playlist.id, channels)
+        val saved = playlist.copy(channelCount = channels.size, updatedAt = System.currentTimeMillis())
+        AppStorage.upsertPlaylist(saved)
+        if (includeEpg) attachStalkerEpg(saved)
+        return saved
+    }
+
+    /**
+     * Updates the portal identity. A portal guide is read through that identity, so when the guide
+     * is switched on the old source is replaced and rebuilt; when it is switched off the source and
+     * its programmes are removed. Channels are reloaded by the normal refresh action.
+     */
+    suspend fun changeStalker(
+        playlist: Playlist,
+        portal: String,
+        mac: String,
+        username: String = "",
+        password: String = "",
+        deviceId: String = "",
+        deviceId2: String = "",
+        serial: String = "",
+        includeEpg: Boolean = true,
+    ): Playlist {
+        require(playlist.isStalker) { "Not a Stalker playlist" }
+        val root = StalkerPortal.normalizePortal(portal)
+        val normalizedMac = StalkerPortal.normalizeMac(mac)
+        val updated = playlist.copy(
+            url = root,
+            stalkerServer = root,
+            stalkerMac = normalizedMac,
+            stalkerUsername = username.trim().takeIf { it.isNotEmpty() },
+            stalkerPassword = password.trim().takeIf { it.isNotEmpty() },
+            stalkerDeviceId = deviceId.trim().takeIf { it.isNotEmpty() },
+            stalkerDeviceId2 = deviceId2.trim().takeIf { it.isNotEmpty() },
+            stalkerSerial = serial.trim().takeIf { it.isNotEmpty() },
+            stalkerEpg = includeEpg,
+        )
+        AppStorage.upsertPlaylist(updated)
+        val repository = epgRepository ?: return updated
+        val existing = repository.sources(playlist.id).filter { it.isStalker }
+        if (!includeEpg) {
+            existing.forEach { repository.delete(it) }
+            return updated
+        }
+        val identityChanged = updated.stalkerServer != playlist.stalkerServer ||
+            updated.stalkerMac != playlist.stalkerMac ||
+            updated.stalkerUsername != playlist.stalkerUsername ||
+            updated.stalkerPassword != playlist.stalkerPassword ||
+            updated.stalkerDeviceId != playlist.stalkerDeviceId ||
+            updated.stalkerDeviceId2 != playlist.stalkerDeviceId2 ||
+            updated.stalkerSerial != playlist.stalkerSerial
+        // Only a changed identity makes the stored guide wrong; re-saving the same portal keeps
+        // the programmes already downloaded.
+        if (!identityChanged && existing.isNotEmpty()) return updated
+        existing.forEach { repository.delete(it) }
+        attachStalkerEpg(updated)
+        return updated
+    }
+
+    /**
+     * Turns a stored channel into something the player can open. Portal channels carry a middleware
+     * command instead of a URL, so they are resolved through `create_link` with a fresh session
+     * token; every other playlist kind already stores a playable URL.
+     */
+    suspend fun prepareChannel(playlistId: String, channel: Channel): Channel {
+        val playlist = playlist(playlistId) ?: return channel
+        if (!playlist.isStalker) return channel
+        return (stalkerClient ?: error("Stalker support is not configured"))
+            .prepareChannel(playlist, channel)
+    }
+
     suspend fun refresh(playlistId: String): Int {
         val playlist = playlist(playlistId) ?: error("Playlist $playlistId not found")
         val channels = loadChannelsFor(playlist)
@@ -174,10 +286,14 @@ class PlaylistRepository(
     }
 
     private suspend fun loadChannelsFor(playlist: Playlist): List<Channel> =
-        if (playlist.isXtream) {
-            (xtreamClient ?: error("Xtream support is not configured")).loadChannels(playlist)
-        } else {
-            loader.loadChannels(playlist, m3uParser)
+        when (playlist.kind) {
+            PlaylistKind.XTREAM ->
+                (xtreamClient ?: error("Xtream support is not configured")).loadChannels(playlist)
+
+            PlaylistKind.STALKER ->
+                (stalkerClient ?: error("Stalker support is not configured")).loadChannels(playlist)
+
+            PlaylistKind.M3U -> loader.loadChannels(playlist, m3uParser)
         }
 
     private suspend fun attachXtreamEpg(playlist: Playlist) {
@@ -203,12 +319,30 @@ class PlaylistRepository(
         }
     }
 
+    private suspend fun attachStalkerEpg(playlist: Playlist) {
+        val repository = epgRepository ?: return
+        val root = playlist.stalkerServer ?: return
+        try {
+            repository.addStalker(
+                playlistId = playlist.id,
+                name = "${playlist.name} EPG",
+                portalLabel = root,
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // addStalker stores the source before the first refresh, so a portal that serves no
+            // guide keeps a visible source with lastError set instead of failing the playlist.
+        }
+    }
+
     fun rename(playlist: Playlist, newName: String) {
         AppStorage.upsertPlaylist(playlist.copy(name = newName.trim().ifBlank { playlist.name }))
     }
 
     fun changeUrl(playlist: Playlist, newUrl: String) {
         require(!playlist.isXtream) { "Xtream playlists use the Xtream account editor" }
+        require(!playlist.isStalker) { "Stalker playlists use the portal account editor" }
         val trimmed = newUrl.trim()
         require(trimmed.isNotEmpty()) { "Playlist URL cannot be empty" }
         AppStorage.upsertPlaylist(
@@ -385,6 +519,7 @@ internal object EpgRefreshPolicy {
 class EpgRepository(
     private val loader: PlaylistLoader,
     private val xmltvParser: XmltvParser,
+    private val stalkerClient: StalkerClient? = null,
     private val clock: () -> Long = System::currentTimeMillis,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -401,9 +536,10 @@ class EpgRepository(
 
     fun allSources(): List<EpgSource> = AppStorage.loadEpgSources().sortedBy { it.name.lowercase() }
 
-    /** Sources in the library that this playlist is not showing yet. */
+    /** Sources in the library that this playlist is not showing yet. A portal guide belongs to the
+     *  one playlist whose portal identity it reads through, so it is never offered for reuse. */
     fun attachableSources(playlistId: String): List<EpgSource> =
-        allSources().filterNot { it.isLinkedTo(playlistId) }
+        allSources().filterNot { it.isLinkedTo(playlistId) || it.isStalker }
 
     suspend fun add(playlistId: String, name: String, url: String, isLocal: Boolean): EpgSource {
         val source = EpgSource(
@@ -412,6 +548,24 @@ class EpgRepository(
             url = url.trim(),
             playlistIds = listOf(playlistId),
             isLocal = isLocal,
+        )
+        AppStorage.upsertEpgSource(source)
+        _guideRevision.update { it + 1 }
+        return refresh(source)
+    }
+
+    /**
+     * Creates the guide a Stalker portal publishes over its own API. There is no XMLTV file to
+     * fetch: [EpgSource.url] only names the portal for display, and every refresh reads programmes
+     * through the portal session of [playlistId], so the source is bound to that one playlist.
+     */
+    suspend fun addStalker(playlistId: String, name: String, portalLabel: String): EpgSource {
+        val source = EpgSource(
+            id = UUID.randomUUID().toString(),
+            name = name.ifBlank { "Portal guide" },
+            url = portalLabel.trim(),
+            playlistIds = listOf(playlistId),
+            kind = EpgKind.STALKER,
         )
         AppStorage.upsertEpgSource(source)
         _guideRevision.update { it + 1 }
@@ -434,13 +588,26 @@ class EpgRepository(
         return try {
             var first = true
             var count = 0
-            loader.loadPrograms(source, xmltvParser) { batch ->
+            val onBatch: (List<Program>) -> Unit = { batch ->
                 if (first) {
                     AppStorage.deletePrograms(source.id)
                     first = false
                 }
                 AppStorage.appendProgramsBatch(source.id, batch)
                 count += batch.size
+            }
+            if (source.isStalker) {
+                // The portal guide is read through the playlist's own portal session: same MAC,
+                // same token, same headers as the channel list. No file, no XMLTV parser.
+                val playlist = stalkerPlaylistFor(source)
+                    ?: throw StalkerException(
+                        "The playlist this portal guide belongs to was deleted.",
+                    )
+                val client = stalkerClient
+                    ?: throw StalkerException("Stalker support is not configured")
+                client.loadPrograms(playlist, source.id, StalkerClient.DEFAULT_EPG_HOURS, onBatch)
+            } else {
+                loader.loadPrograms(source, xmltvParser, onBatch)
             }
             // A provider that returned an empty guide must not leave yesterday's programmes behind.
             if (first) AppStorage.deletePrograms(source.id)
@@ -503,6 +670,8 @@ class EpgRepository(
 
     /** Shows an existing guide in another playlist; nothing is downloaded again. */
     fun attach(sourceId: String, playlistId: String) {
+        val source = allSources().firstOrNull { it.id == sourceId } ?: return
+        if (source.isStalker) return
         AppStorage.attachEpgSource(sourceId, playlistId)
         _guideRevision.update { it + 1 }
     }
@@ -527,6 +696,9 @@ class EpgRepository(
      * its next refresh, so a shared guide never keeps a different source URL per playlist.
      */
     fun changeUrl(source: EpgSource, newUrl: String) {
+        require(!source.isStalker) {
+            "A portal guide follows the portal address of its playlist; edit the playlist instead"
+        }
         val trimmed = newUrl.trim()
         require(trimmed.isNotEmpty()) { "EPG source URL cannot be empty" }
         AppStorage.upsertEpgSource(
@@ -557,6 +729,9 @@ class EpgRepository(
 
     fun guide(playlistId: String, from: Long, to: Long): Map<String, List<Program>> =
         AppStorage.loadGuideWindow(playlistId, from, to)
+
+    private fun stalkerPlaylistFor(source: EpgSource): Playlist? =
+        AppStorage.loadPlaylists().firstOrNull { it.id in source.playlistIds }
 
     private fun derivedGuideName(url: String): String {
         val segment = url.trim().substringBefore('?').trimEnd('/').substringAfterLast('/')

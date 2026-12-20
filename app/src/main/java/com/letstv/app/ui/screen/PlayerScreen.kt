@@ -129,6 +129,9 @@ fun PlayerScreen(
     val castState by castController.state.collectAsState()
 
     var channel by remember { mutableStateOf<Channel?>(null) }
+    // Portal channels resolve to a real URL only at play time (the middleware command needs a live
+    // token). The resolved copy keeps the cast handoff on the same URL the local player opened.
+    var playableChannel by remember { mutableStateOf<Channel?>(null) }
     var playback by remember { mutableStateOf<ChannelPlayback?>(null) }
     var buffering by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -227,7 +230,7 @@ fun PlayerScreen(
     val castScope = rememberCoroutineScope()
 
     fun castToDevice(deviceId: String) {
-        val current = channel ?: return
+        val current = playableChannel ?: channel ?: return
         castScope.launch {
             val request = castRequestFor(current, playback, liveNow)
             castController.castTo(deviceId, request)
@@ -313,6 +316,7 @@ fun PlayerScreen(
 
     LaunchedEffect(channel?.id, retryToken) {
         playback = null
+        playableChannel = null
         buffering = true
         error = null
         availableTracks = PlaybackTracks()
@@ -323,11 +327,18 @@ fun PlayerScreen(
         streamInfo = PlaybackStreamInfo(streamUrl = current.url)
         var session: ChannelPlayback? = null
         try {
+            // A portal channel stores the middleware command, not a URL. Resolving it here — not
+            // when the channel list was cached — keeps the session token fresh for every play.
+            val playable = withContext(Dispatchers.IO) {
+                AppModule.playlists.prepareChannel(playlistId, current)
+            }
+            playableChannel = playable
+            streamInfo = PlaybackStreamInfo(streamUrl = playable.url)
             val subtitlesAtCreate = playerPreferences.subtitlesEnabled
             subtitlesEnabled = subtitlesAtCreate
             val created = PlayerFactory.create(
                 context = context,
-                channel = current,
+                channel = playable,
                 httpClient = AppModule.httpClient(),
                 subtitlesEnabled = subtitlesAtCreate,
                 preferredSubtitleLanguage = playerPreferences.preferredSubtitleLanguage,
@@ -395,7 +406,7 @@ fun PlayerScreen(
                 // was connecting: send the new channel to the TV and let the receiver confirm
                 // playback before the local player yields.
                 castController.loadCurrentChannelIfCasting(
-                    castRequestFor(current, created, liveNow),
+                    castRequestFor(playable, created, liveNow),
                 )
                 if (castNow.playing) {
                     castHoldsPlayback = true

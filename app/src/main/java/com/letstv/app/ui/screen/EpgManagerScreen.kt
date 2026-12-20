@@ -406,6 +406,7 @@ private fun EpgSourceCard(
                 text = buildString {
                     append("${source.programCount} programmes")
                     append(if (linkedHere) " · linked here" else " · not linked here")
+                    if (source.isStalker) append(" · portal guide")
                     if (source.playlistIds.size > 1) {
                         append(" · shared by ${source.playlistIds.size} playlists")
                     }
@@ -464,12 +465,14 @@ private fun EpgSourceCard(
                     leadingIcon = { Icon(Icons.Filled.Edit, contentDescription = null) },
                     onClick = { menuOpen = false; onRename() },
                 )
-                DropdownMenuItem(
-                    text = { Text("Change URL") },
-                    leadingIcon = { Icon(Icons.Filled.Link, contentDescription = null) },
-                    onClick = { menuOpen = false; onChangeUrl() },
-                )
-                if (!linkedHere) {
+                if (!source.isStalker) {
+                    DropdownMenuItem(
+                        text = { Text("Change URL") },
+                        leadingIcon = { Icon(Icons.Filled.Link, contentDescription = null) },
+                        onClick = { menuOpen = false; onChangeUrl() },
+                    )
+                }
+                if (!linkedHere && !source.isStalker) {
                     DropdownMenuItem(
                         text = { Text("Link to this playlist") },
                         leadingIcon = { Icon(Icons.Filled.Link, contentDescription = null) },

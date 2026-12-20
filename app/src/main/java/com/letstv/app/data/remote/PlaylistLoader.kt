@@ -56,16 +56,21 @@ class PlaylistLoader(
     }
 
     /**
-     * Fetches a JSON/API response (Xtream `player_api.php`) with the same timeout, redirect and
-     * gzip handling as other sources, capped before it can exhaust the heap.
+     * Fetches a JSON/API response (Xtream `player_api.php`, Stalker `load.php`) with the same
+     * timeout, redirect and gzip handling as other sources, capped before it can exhaust the heap.
+     * Portal calls need their MAG identity headers on every request, so [headers] travels with the
+     * fetch instead of being applied by the caller after the body is already read.
      */
-    suspend fun fetchText(url: String, maxBytes: Long = MAX_API_BYTES): String =
-        withContext(Dispatchers.IO) {
-            openStream(url).use { stream ->
-                val limited = SizeLimitedInputStream(stream, maxBytes, "API response")
-                limited.readBytes().toString(Charsets.UTF_8)
-            }
+    suspend fun fetchText(
+        url: String,
+        headers: Map<String, String> = emptyMap(),
+        maxBytes: Long = MAX_API_BYTES,
+    ): String = withContext(Dispatchers.IO) {
+        openStream(url, headers).use { stream ->
+            val limited = SizeLimitedInputStream(stream, maxBytes, "API response")
+            limited.readBytes().toString(Charsets.UTF_8)
         }
+    }
 
     /** Full refresh: stream the playlist body and parse it into channels. */
     suspend fun loadChannels(

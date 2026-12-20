@@ -1,11 +1,14 @@
 package com.letstv.app.data.local
 
+import com.letstv.app.data.model.EpgKind
+import com.letstv.app.data.model.EpgSource
 import com.letstv.app.data.model.Playlist
 import com.letstv.app.data.model.PlaylistKind
 import com.letstv.app.data.model.PlaylistOrder
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -50,6 +53,9 @@ class PlaylistJsonTest {
         assertNull(decoded.xtreamServer)
         assertNull(decoded.xtreamUsername)
         assertNull(decoded.xtreamPassword)
+        assertNull(decoded.stalkerServer)
+        assertNull(decoded.stalkerMac)
+        assertTrue(decoded.stalkerEpg)
         assertEquals(12, decoded.channelCount)
     }
 
@@ -73,6 +79,55 @@ class PlaylistJsonTest {
         assertEquals("alice", decoded.xtreamUsername)
         assertEquals("s3cret", decoded.xtreamPassword)
         assertEquals("http://panel.example.com:8080", decoded.url)
+    }
+
+    @Test
+    fun roundTripKeepsStalkerIdentityAndPortalGuideFlag() {
+        val original = Playlist(
+            id = "s1",
+            name = "Portal",
+            url = "http://portal.example.com:8080",
+            kind = PlaylistKind.STALKER,
+            stalkerServer = "http://portal.example.com:8080",
+            stalkerMac = "00:1A:79:12:34:56",
+            stalkerUsername = "alice",
+            stalkerPassword = "s3cret",
+            stalkerDeviceId = "DEV1",
+            stalkerDeviceId2 = "DEV2",
+            stalkerSerial = "SER1234567890",
+            stalkerEpg = false,
+        )
+
+        val decoded = JsonCodec.playlistFromJson(JsonCodec.playlistToJson(original))
+
+        assertEquals(PlaylistKind.STALKER, decoded.kind)
+        assertTrue(decoded.isStalker)
+        assertEquals("http://portal.example.com:8080", decoded.stalkerServer)
+        assertEquals("00:1A:79:12:34:56", decoded.stalkerMac)
+        assertEquals("alice", decoded.stalkerUsername)
+        assertEquals("s3cret", decoded.stalkerPassword)
+        assertEquals("DEV1", decoded.stalkerDeviceId)
+        assertEquals("DEV2", decoded.stalkerDeviceId2)
+        assertEquals("SER1234567890", decoded.stalkerSerial)
+        assertFalse(decoded.stalkerEpg)
+        assertEquals("http://portal.example.com:8080", decoded.url)
+    }
+
+    @Test
+    fun roundTripKeepsThePortalGuideKind() {
+        val source = EpgSource(
+            id = "e1",
+            name = "Portal EPG",
+            url = "http://portal.example.com:8080",
+            playlistIds = listOf("s1"),
+            kind = EpgKind.STALKER,
+        )
+
+        val decoded = JsonCodec.epgFromJson(JsonCodec.epgToJson(source))
+
+        assertEquals(EpgKind.STALKER, decoded.kind)
+        assertTrue(decoded.isStalker)
+        assertEquals(listOf("s1"), decoded.playlistIds)
     }
 
     @Test

@@ -32,6 +32,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
@@ -57,7 +58,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-private enum class AddMode { M3U, XTREAM }
+private enum class AddMode { M3U, XTREAM, STALKER }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -76,6 +77,14 @@ fun AddPlaylistScreen(
     var server by remember { mutableStateOf("") }
     var username by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
+    var portal by remember { mutableStateOf("") }
+    var mac by remember { mutableStateOf("") }
+    var stalkerUser by remember { mutableStateOf("") }
+    var stalkerPass by remember { mutableStateOf("") }
+    var deviceId by remember { mutableStateOf("") }
+    var deviceId2 by remember { mutableStateOf("") }
+    var serial by remember { mutableStateOf("") }
+    var portalEpg by remember { mutableStateOf(true) }
     var existingSources by remember { mutableStateOf<List<EpgSource>>(emptyList()) }
     var selectedSourceId by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
@@ -141,7 +150,13 @@ fun AddPlaylistScreen(
                             count = AddMode.entries.size,
                         ),
                         label = {
-                            Text(if (item == AddMode.M3U) "M3U / URL" else "Xtream Codes")
+                            Text(
+                                when (item) {
+                                    AddMode.M3U -> "M3U"
+                                    AddMode.XTREAM -> "Xtream"
+                                    AddMode.STALKER -> "Stalker"
+                                },
+                            )
                         },
                     )
                 }
@@ -283,6 +298,113 @@ fun AddPlaylistScreen(
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
+
+                AddMode.STALKER -> {
+                    Text(
+                        text = "Sign in to a Stalker / Ministra portal with the MAC address it authorises. " +
+                            "Serial and device ids are optional — when blank they are derived from the MAC, " +
+                            "which is what a MAG box reports.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+
+                    OutlinedTextField(
+                        value = name,
+                        onValueChange = { name = it },
+                        label = { Text("Name (optional)") },
+                        placeholder = { Text("My portal") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
+                    OutlinedTextField(
+                        value = portal,
+                        onValueChange = { portal = it },
+                        label = { Text("Portal address") },
+                        placeholder = { Text("http://example.com:8080/c/") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
+                    OutlinedTextField(
+                        value = mac,
+                        onValueChange = { mac = it },
+                        label = { Text("MAC address") },
+                        placeholder = { Text("00:1A:79:12:34:56") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
+                    OutlinedTextField(
+                        value = stalkerUser,
+                        onValueChange = { stalkerUser = it },
+                        label = { Text("Username (optional)") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
+                    OutlinedTextField(
+                        value = stalkerPass,
+                        onValueChange = { stalkerPass = it },
+                        label = { Text("Password (optional)") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Password,
+                            imeAction = ImeAction.Next,
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
+                    OutlinedTextField(
+                        value = deviceId,
+                        onValueChange = { deviceId = it },
+                        label = { Text("Device ID (optional)") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
+                    OutlinedTextField(
+                        value = deviceId2,
+                        onValueChange = { deviceId2 = it },
+                        label = { Text("Device ID 2 (optional)") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
+                    OutlinedTextField(
+                        value = serial,
+                        onValueChange = { serial = it },
+                        label = { Text("Serial number (optional)") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                text = "Portal EPG",
+                                style = MaterialTheme.typography.titleSmall,
+                            )
+                            Text(
+                                text = "Use the guide the portal publishes over its own API instead of an XMLTV file.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Switch(checked = portalEpg, onCheckedChange = { portalEpg = it })
+                    }
+                }
             }
 
             error?.let {
@@ -359,6 +481,36 @@ fun AddPlaylistScreen(
                                 }
                             }
                         }
+
+                        AddMode.STALKER -> {
+                            if (portal.isBlank() || mac.isBlank()) {
+                                error = "Add the portal address and MAC address first"
+                                return@Button
+                            }
+                            busy = true
+                            error = null
+                            scope.launch {
+                                runCatching {
+                                    AppModule.playlists.addStalker(
+                                        name = name,
+                                        portal = portal,
+                                        mac = mac,
+                                        username = stalkerUser,
+                                        password = stalkerPass,
+                                        deviceId = deviceId,
+                                        deviceId2 = deviceId2,
+                                        serial = serial,
+                                        includeEpg = portalEpg,
+                                    ).id
+                                }.onSuccess { id ->
+                                    busy = false
+                                    onCreated(id)
+                                }.onFailure {
+                                    busy = false
+                                    error = it.message ?: "Couldn't load the portal"
+                                }
+                            }
+                        }
                     }
                 },
                 enabled = !busy,
@@ -371,7 +523,13 @@ fun AddPlaylistScreen(
                         color = MaterialTheme.colorScheme.onPrimary,
                     )
                     Spacer(Modifier.size(10.dp))
-                    Text(if (mode == AddMode.XTREAM) "Loading Xtream account…" else "Loading channels…")
+                    Text(
+                        when (mode) {
+                            AddMode.XTREAM -> "Loading Xtream account…"
+                            AddMode.STALKER -> "Loading portal…"
+                            AddMode.M3U -> "Loading channels…"
+                        },
+                    )
                 } else {
                     Text("Add playlist")
                 }
