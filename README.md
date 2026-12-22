@@ -29,18 +29,32 @@ Install APK on android mobile device (enable install from unknown sources in you
 
 ## Toolchain (pinned)
 - Gradle 9.9.4
+- Gradle daemon JVM toolchain 25
 - Android Gradle Plugin 9.5.3
-- Kotlin 2.2.10
-- compileSdk / targetSdk: API 37
+- Kotlin 2.5.0
+- compileSdk: API 37.1 (minor API level 1)
+- targetSdk: API 37
 - minSdk: API 31 (Android 12)
-- Media3 / ExoPlayer 1.11.1
-- Jetpack Compose BOM 2025.05.00
-- OkHttp 5.5.1
+- Java / Kotlin bytecode target: 17
+
+## Libraries
+- Jetpack Compose BOM 2026.12.00
+- Activity Compose 1.13.1
+- Lifecycle Runtime / ViewModel Compose 2.11.1
+- Navigation Compose 2.10.2
+- Core KTX 1.20.0
+- Media3 / ExoPlayer 1.11.2
 - NextLib Media3 Extensions 1.11.1-0.19.0
+- OkHttp 5.5.1
+- kotlinx-coroutines-android 1.11.0
+- MediaRouter 1.9.1
+- Play Services Cast Framework 23.0.0
+
+Test libraries: JUnit 4.13.2, org.json 20261213, MockWebServer 5.5.1, AndroidX Test JUnit 1.3.0, Espresso 3.7.0, and Compose UI Test from the Compose BOM.
 
 ## Build
 Open the folder in Android Studio, then:
-1. Tools > SDK Manager → install Android SDK Platform 37 and Build-Tools 37.x.x
+1. Tools > SDK Manager → install Android SDK Platform 37.1
 2. Sync project with Gradle files
 3. Run on an Android 12+ device/emulator
 
