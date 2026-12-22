@@ -72,8 +72,14 @@ class CastController(
     private val mainHandler = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
-    /** The phone's own media origin: the receiver pulls DASH through it as HLS. */
-    private val origin = CastOrigin(httpClient, log = { message -> Log.i(TAG, message) })
+    /** The phone's own media origin: the receiver pulls DASH, HLS, or segmented TS through it. */
+    private val origin = CastOrigin(
+        httpClient,
+        log = { message -> Log.i(TAG, message) },
+        onReleaseLocalStream = {
+            _state.update { it.copy(releaseLocalStreamToken = it.releaseLocalStreamToken + 1) }
+        },
+    )
 
     private val existingSession = sessionManager?.currentCastSession
     private var pendingRequest: CastMediaRequest? = null
@@ -488,6 +494,7 @@ class CastController(
                 manifestHeaders = effectiveRequest.manifestHeaders,
                 segmentHeaders = effectiveRequest.segmentHeaders,
                 clearKeys = effectiveRequest.clearKeys,
+                relayedUrl = plan.url,
             )
             if (inspection.drmProtected) {
                 Log.w(TAG, "origin: ${effectiveRequest.url} is ${inspection.drmLabel ?: "DRM"}-protected")
@@ -499,8 +506,38 @@ class CastController(
                     ),
                 )
             }
-            Log.i(TAG, "origin: ${effectiveRequest.url} -> ${plan.url}")
-            return PlannedRequest(relayedRequest(effectiveRequest, plan.url, plan.kind), plan)
+            val finalKind = inspection.resolvedKind ?: plan.kind
+            val finalUrl = if (finalKind != plan.kind) {
+                origin.publish(
+                    finalKind,
+                    effectiveRequest.url,
+                    effectiveRequest.manifestHeaders,
+                    effectiveRequest.segmentHeaders,
+                    effectiveRequest.clearKeys,
+                ) ?: plan.url
+            } else {
+                plan.url
+            }
+            if (finalKind == CastOriginKind.MPEGTS && finalKind != plan.kind && finalUrl != plan.url) {
+                origin.inspect(
+                    kind = CastOriginKind.MPEGTS,
+                    url = effectiveRequest.url,
+                    manifestHeaders = effectiveRequest.manifestHeaders,
+                    segmentHeaders = effectiveRequest.segmentHeaders,
+                    clearKeys = effectiveRequest.clearKeys,
+                    relayedUrl = finalUrl,
+                )
+            }
+            val liveRequest = if (finalKind == CastOriginKind.MPEGTS) {
+                effectiveRequest.copy(live = true)
+            } else {
+                effectiveRequest
+            }
+            Log.i(TAG, "origin: ${effectiveRequest.url} -> $finalUrl")
+            return PlannedRequest(
+                relayedRequest(liveRequest, finalUrl, finalKind),
+                CastSourcePlan.Relayed(finalUrl, finalKind),
+            )
         }
         return PlannedRequest(effectiveRequest, plan)
     }
@@ -761,10 +798,10 @@ class CastController(
         }
         if (plan is CastSourcePlan.Direct) {
             val detected = castContentTypeOrNull(request.mimeType, request.url)
-            val kind = if (detected == null || detected == DEFAULT_CAST_CONTENT_TYPE) {
-                CastOriginKind.HLS
-            } else {
-                CastOriginKind.BYTES
+            val kind = when {
+                detected == "video/mp2t" -> CastOriginKind.MPEGTS
+                detected == null || detected == DEFAULT_CAST_CONTENT_TYPE -> CastOriginKind.HLS
+                else -> CastOriginKind.BYTES
             }
             val relayed = origin.publish(
                 kind,

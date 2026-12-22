@@ -1,6 +1,7 @@
 package com.letstv.app.data.player
 
 import androidx.media3.common.MimeTypes
+import com.letstv.app.data.cast.detectProgressiveCastContentType
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -21,10 +22,15 @@ import okhttp3.Response
  * Content-Type, and falls back to the first bytes when the server uses a generic content type. It
  * does not decode, cache, or transform the media.
  */
+internal data class DetectedStreamType(
+    val media3MimeType: String?,
+    val castMimeType: String?,
+)
+
 internal object StreamTypeDetector {
 
     private const val PROBE_TIMEOUT_SECONDS = 12L
-    private const val PROBE_BYTES = 512
+    private const val PROBE_BYTES = 1024
 
     /**
      * Returns Media3's canonical MIME type for an adaptive manifest, or null when the response is
@@ -34,9 +40,19 @@ internal object StreamTypeDetector {
         client: OkHttpClient,
         url: String,
         headers: Map<String, String>,
-    ): String? {
+    ): String? = detectDetailed(client, url, headers).media3MimeType
+
+    /**
+     * Single-probe classification returning both Media3's adaptive MIME type and any progressive
+     * Cast MIME type (e.g. `video/mp2t`, `video/mp4`) so casting does not open a second request.
+     */
+    suspend fun detectDetailed(
+        client: OkHttpClient,
+        url: String,
+        headers: Map<String, String>,
+    ): DetectedStreamType {
         if (!url.startsWith("http://", ignoreCase = true) && !url.startsWith("https://", ignoreCase = true)) {
-            return null
+            return DetectedStreamType(null, null)
         }
 
         val request = Request.Builder()
@@ -59,11 +75,11 @@ internal object StreamTypeDetector {
             continuation.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: java.io.IOException) {
-                    if (continuation.isActive) continuation.resume(null)
+                    if (continuation.isActive) continuation.resume(DetectedStreamType(null, null))
                 }
 
                 override fun onResponse(call: Call, response: Response) {
-                    val mimeType = try {
+                    val detected = try {
                         response.use { completed ->
                             val contentType = completed.header("Content-Type")
                             val source = completed.body?.source()
@@ -79,12 +95,14 @@ internal object StreamTypeDetector {
                                 }
                                 bytes.copyOf(count)
                             }
-                            classify(contentType, prefix)
+                            val adaptive = classify(contentType, prefix)
+                            val cast = adaptive ?: detectProgressiveCastContentType(contentType, prefix)
+                            DetectedStreamType(adaptive, cast)
                         }
                     } catch (_: Exception) {
-                        null
+                        DetectedStreamType(null, null)
                     }
-                    if (continuation.isActive) continuation.resume(mimeType)
+                    if (continuation.isActive) continuation.resume(detected)
                 }
             })
         }

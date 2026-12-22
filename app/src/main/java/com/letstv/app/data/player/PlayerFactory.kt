@@ -50,6 +50,7 @@ class ChannelPlayback internal constructor(
     val sourceUrl: String,
     val playbackUrl: String,
     val mimeType: String?,
+    val castMimeType: String? = mimeType,
 ) {
     fun release() {
         player.release()
@@ -102,8 +103,13 @@ object PlayerFactory {
         // One client backs both the type probe, manifest resolver, and playback, so redirects and
         // session cookies are handled identically. Request headers are applied explicitly by each
         // transport.
-        val detectedMimeType = mimeTypeFor(channel)
-            ?: StreamTypeDetector.detect(httpClient, channel.url, headers)
+        val declaredMime = mimeTypeFor(channel)
+        val probed = if (declaredMime == null) {
+            StreamTypeDetector.detectDetailed(httpClient, channel.url, headers)
+        } else {
+            DetectedStreamType(declaredMime, declaredMime)
+        }
+        val detectedMimeType = probed.media3MimeType
         val resolvedManifest = AdaptiveManifestResolver.resolve(
             client = httpClient,
             originalUrl = channel.url,
@@ -114,6 +120,7 @@ object PlayerFactory {
         )
         val playbackUrl = resolvedManifest.url
         val mimeType = resolvedManifest.mimeType
+        val castMimeType = mimeType ?: probed.castMimeType
 
         return withContext(Dispatchers.Main.immediate) {
             val httpFactory = OkHttpDataSource.Factory(httpClient)
@@ -195,6 +202,7 @@ object PlayerFactory {
                 sourceUrl = channel.url,
                 playbackUrl = playbackUrl,
                 mimeType = mimeType,
+                castMimeType = castMimeType,
             )
         }
     }

@@ -113,5 +113,43 @@ class CastSourcePlannerTest {
                 "https://feed.example/movie.mp4",
             ),
         )
+        assertEquals(
+            "application/x-mpegURL",
+            CastSourcePlanner.relayedMimeType(
+                CastOriginKind.MPEGTS,
+                "video/mp2t",
+                "https://feed.example/live/123",
+            ),
+        )
+    }
+
+    @Test
+    fun mpegTsStreamsAlwaysSegmentToHlsThroughTheOrigin() {
+        val origin = CastOrigin(okhttp3.OkHttpClient(), { }, "127.0.0.1")
+        assertTrue(origin.start())
+        try {
+            val withHeaders = CastSourcePlanner.plan(
+                mimeType = "video/mp2t",
+                url = "https://portal.example/123?play_token=abc",
+                manifestHeaders = headers,
+                segmentHeaders = headers,
+                origin = origin,
+            )
+            assertTrue(withHeaders is CastSourcePlan.Relayed)
+            assertEquals(CastOriginKind.MPEGTS, (withHeaders as CastSourcePlan.Relayed).kind)
+            assertTrue(withHeaders.url.contains("/ts/"))
+
+            val withoutHeaders = CastSourcePlanner.plan(
+                mimeType = null,
+                url = "https://feed.example/live/channel.ts",
+                manifestHeaders = emptyMap(),
+                segmentHeaders = emptyMap(),
+                origin = origin,
+            )
+            assertTrue(withoutHeaders is CastSourcePlan.Relayed)
+            assertEquals(CastOriginKind.MPEGTS, (withoutHeaders as CastSourcePlan.Relayed).kind)
+        } finally {
+            origin.stop()
+        }
     }
 }

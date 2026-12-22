@@ -58,6 +58,8 @@ data class CastUiState(
     val connectingDeviceName: String? = null,
     val playing: Boolean = false,
     val error: String? = null,
+    /** Incremented when an upstream single-connection stream asks the phone player to yield early. */
+    val releaseLocalStreamToken: Int = 0,
 ) {
     val castActive: Boolean get() = connectedDeviceName != null
     val busy: Boolean get() = connectingDeviceName != null
@@ -123,6 +125,7 @@ fun castContentTypeOrNull(mimeType: String?, url: String): String? {
         path.endsWith(".mp4") || path.endsWith(".m4v") -> "video/mp4"
         path.endsWith(".webm") -> "video/webm"
         path.endsWith(".mkv") -> "video/x-matroska"
+        path.endsWith(".ts") || path.endsWith(".m2ts") -> "video/mp2t"
         path.endsWith(".mp3") -> "audio/mpeg"
         path.endsWith(".aac") -> "audio/aac"
         path.endsWith(".sdp") -> "application/sdp"
@@ -142,9 +145,19 @@ fun castContentType(mimeType: String?, url: String): String =
  * did not recognise an adaptive manifest (e.g. extensionless MPEG-TS or MP4 IPTV endpoints).
  */
 fun detectProgressiveCastContentType(contentType: String?, prefix: ByteArray): String? {
+    val text = prefix.toString(Charsets.UTF_8)
+        .trimStart('\uFEFF', '\u0000', ' ', '\t', '\r', '\n')
+    if (text.startsWith("#EXTM3U", ignoreCase = true) ||
+        text.contains("<MPD", ignoreCase = true) ||
+        text.contains("<SmoothStreamingMedia", ignoreCase = true)
+    ) {
+        return null
+    }
     val mime = contentType?.substringBefore(';')?.trim()?.lowercase().orEmpty()
     if (mime.isNotEmpty() && mime != "application/octet-stream" && mime != "binary/octet-stream") {
-        castContentTypeOrNull(mime, "")?.let { return it }
+        castContentTypeOrNull(mime, "")
+            ?.takeIf { it.startsWith("video/") || it.startsWith("audio/") }
+            ?.let { return it }
     }
     if (prefix.size >= 8 &&
         prefix[4] == 'f'.code.toByte() &&
@@ -162,11 +175,15 @@ fun detectProgressiveCastContentType(contentType: String?, prefix: ByteArray): S
     ) {
         return "video/webm"
     }
-    // MPEG-TS packets are 188 bytes starting with sync byte 0x47.
+    // MPEG-TS packets are 188 bytes starting with sync byte 0x47. Check both aligned byte 0 and
+    // a 3-packet sync scan in case the response joined mid-packet or had leading padding.
     if (prefix.isNotEmpty() && prefix[0] == 0x47.toByte()) {
         if (prefix.size < 189 || prefix[188] == 0x47.toByte()) {
             return "video/mp2t"
         }
+    }
+    if (MpegTsSegmenter.findSyncOffset(prefix) >= 0) {
+        return "video/mp2t"
     }
     return null
 }
@@ -184,7 +201,8 @@ fun isLiveCastStream(liveNow: Boolean, mimeType: String?, url: String): Boolean 
         mime == "audio/mpegurl" ||
         mime == "application/mpegurl" ||
         mime == "application/dash+xml" ||
-        mime == "application/vnd.ms-sstr+xml"
+        mime == "application/vnd.ms-sstr+xml" ||
+        mime == "video/mp2t"
     ) {
         return true
     }
@@ -193,7 +211,9 @@ fun isLiveCastStream(liveNow: Boolean, mimeType: String?, url: String): Boolean 
         path.endsWith(".m3u") ||
         path.endsWith(".mpd") ||
         path.endsWith(".ism") ||
-        path.endsWith(".isml")
+        path.endsWith(".isml") ||
+        path.endsWith(".ts") ||
+        path.endsWith(".m2ts")
 }
 
 /** Builds the Cast `MediaInfo` JSON payload handed to the receiver's load request. */

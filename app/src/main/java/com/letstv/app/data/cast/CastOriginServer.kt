@@ -69,6 +69,7 @@ class CastOriginServer(
 
     private val dashSources = IdRegistry<Source>(64)
     private val hlsSources = IdRegistry<Source>(256)
+    private val tsSessions = ConcurrentHashMap<String, TsStreamSession>()
     private val blobs = IdRegistry<BlobTarget>(32_768)
     private val blobCache = ByteCache<CastOriginCachedResponse>(maxBytes = 96L * 1024 * 1024)
     private val manifestCache = TimedCache<String, FetchedManifest>(ttlMs = 1_500L)
@@ -125,6 +126,8 @@ class CastOriginServer(
         protectionCache.clear()
         dashOrigins.clear()
         dashSequences.clear()
+        tsSessions.values.forEach { it.close() }
+        tsSessions.clear()
     }
 
     /** Registers a DASH manifest and returns the id the receiver addresses it by. */
@@ -132,6 +135,24 @@ class CastOriginServer(
 
     /** Registers an HLS playlist and returns the id the receiver addresses it by. */
     fun registerHls(source: Source): String = newId().also { hlsSources[it] = source }
+
+    /**
+     * Registers a continuous MPEG-TS source and returns the id the receiver addresses it by.
+     * Any older active TS reader is closed immediately so single-connection portals never collide.
+     */
+    fun registerTs(source: Source): String {
+        closeAllTsSessions()
+        val id = newId()
+        tsSessions[id] = TsStreamSession(id, source, client, log)
+        return id
+    }
+
+    internal fun tsSession(id: String): TsStreamSession? = tsSessions[id]
+
+    fun closeAllTsSessions() {
+        tsSessions.values.forEach { it.close() }
+        tsSessions.clear()
+    }
 
     /**
      * Registers a byte resource. [decodeTime] is the base media decode time the segment has to
@@ -205,6 +226,7 @@ class CastOriginServer(
             segments.size >= 2 && segments[0] == "blob" -> serveBlob(socket, segments[1], headers, headOnly)
             segments.size >= 2 && segments[0] == "dash" -> serveDash(socket, segments, headers, headOnly)
             segments.size >= 2 && segments[0] == "hls" -> serveHls(socket, segments[1], headers, headOnly)
+            segments.size >= 2 && segments[0] == "ts" -> serveTs(socket, segments, headers, headOnly)
             else -> {
                 log("origin: $method $path -> 404")
                 respond(socket, 404, "text/plain", "unknown resource".toByteArray(), headers, headOnly = headOnly)
@@ -261,6 +283,17 @@ class CastOriginServer(
                 val contentType = response.header("Content-Type") ?: "application/octet-stream"
                 val contentRange = response.header("Content-Range")
                 val upstreamLength = response.body?.contentLength() ?: -1L
+                if (headOnly && !transformsBytes) {
+                    respondStreamHeaders(
+                        socket = socket,
+                        status = response.code,
+                        contentType = contentType,
+                        contentLength = upstreamLength.takeIf { it >= 0L },
+                        contentRange = contentRange,
+                        requestHeaders = headers,
+                    )
+                    return
+                }
                 val canStreamRaw = !transformsBytes && !headOnly &&
                     response.isSuccessful &&
                     (upstreamLength < 0L || upstreamLength > MAX_CACHED_BLOB)
@@ -345,6 +378,33 @@ class CastOriginServer(
                 if (read <= 0) break
                 out.write(buffer, 0, read)
             }
+            out.flush()
+        }
+    }
+
+    private fun respondStreamHeaders(
+        socket: Socket,
+        status: Int,
+        contentType: String,
+        contentLength: Long?,
+        contentRange: String?,
+        requestHeaders: Map<String, String>,
+    ) {
+        val allowHeaders = requestHeaders["access-control-request-headers"]
+            ?.takeIf { it.isNotBlank() }
+            ?: DEFAULT_CORS_ALLOW_HEADERS
+        val head = buildString {
+            append("HTTP/1.1 ").append(status).append(' ').append(reason(status)).append("\r\n")
+            append("Content-Type: ").append(contentType).append("\r\n")
+            if (contentLength != null) append("Content-Length: ").append(contentLength).append("\r\n")
+            append("Accept-Ranges: bytes\r\n")
+            if (contentRange != null) append("Content-Range: ").append(contentRange).append("\r\n")
+            appendCorsHeaders(this, allowHeaders)
+            append("Cache-Control: no-store\r\n")
+            append("Connection: close\r\n\r\n")
+        }
+        BufferedOutputStream(socket.getOutputStream()).use { out ->
+            out.write(head.toByteArray(Charsets.ISO_8859_1))
             out.flush()
         }
     }
@@ -719,6 +779,75 @@ class CastOriginServer(
         respond(socket, 200, "application/vnd.apple.mpegurl", rewritten.toByteArray(), requestHeaders, headOnly = headOnly)
     }
 
+    private fun serveTs(
+        socket: Socket,
+        segments: List<String>,
+        requestHeaders: Map<String, String>,
+        headOnly: Boolean,
+    ) {
+        val id = segments[1]
+        val session = tsSessions[id] ?: run {
+            log("origin: ts $id -> 404 (unknown session)")
+            return respond(
+                socket,
+                404,
+                "text/plain",
+                "unknown resource".toByteArray(),
+                requestHeaders,
+                headOnly = headOnly,
+            )
+        }
+        if (segments.size == 2) {
+            val playlist = session.playlist() ?: run {
+                log("origin: ts $id -> 502 (no playable TS segments)")
+                return respond(
+                    socket,
+                    502,
+                    "text/plain",
+                    "stream unavailable".toByteArray(),
+                    requestHeaders,
+                    headOnly = headOnly,
+                )
+            }
+            log("origin: ts $id -> 200")
+            respond(
+                socket,
+                200,
+                "application/vnd.apple.mpegurl",
+                playlist.toByteArray(),
+                requestHeaders,
+                headOnly = headOnly,
+            )
+            return
+        }
+        if (segments.size == 4 && segments[2] == "seg") {
+            val seq = segments[3].substringBefore('.').toLongOrNull()
+            val seg = seq?.let { session.segment(it) }
+            if (seg == null) {
+                return respond(
+                    socket,
+                    404,
+                    "text/plain",
+                    "segment expired".toByteArray(),
+                    requestHeaders,
+                    headOnly = headOnly,
+                )
+            }
+            respondPossiblyRanged(
+                socket = socket,
+                status = 200,
+                contentType = "video/mp2t",
+                body = seg.bytes,
+                requestHeaders = requestHeaders,
+                upstreamContentRange = null,
+                requestedRange = requestHeaders["range"],
+                headOnly = headOnly,
+            )
+            return
+        }
+        respond(socket, 404, "text/plain", "unknown resource".toByteArray(), requestHeaders, headOnly = headOnly)
+    }
+
     private fun isPlaylistUri(uri: String): Boolean {
         val path = uri.substringBefore('?').substringBefore('#').lowercase()
         return path.endsWith(".m3u8") || path.endsWith(".m3u")
@@ -737,7 +866,10 @@ class CastOriginServer(
                     log("origin: manifest ${response.code} for ${source.url}")
                     return null
                 }
-                val bytes = response.body?.bytes() ?: return null
+                val bytes = readBoundedManifest(response) ?: run {
+                    log("origin: manifest rejected binary or oversized body for ${source.url}")
+                    return null
+                }
                 val fetched = FetchedManifest(
                     finalUrl = response.request.url.toString(),
                     body = String(bytes, Charsets.UTF_8),
@@ -749,6 +881,34 @@ class CastOriginServer(
             log("origin: fetch failed for ${source.url} (${failure.message})")
             null
         }
+    }
+
+    private fun readBoundedManifest(response: okhttp3.Response): ByteArray? {
+        val contentType = response.header("Content-Type")?.substringBefore(';')?.trim()?.lowercase()
+        val source = response.body?.source() ?: return null
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(16_384)
+        var checkedMagic = false
+        while (true) {
+            val read = source.read(buf)
+            if (read < 0) break
+            if (read == 0) continue
+            out.write(buf, 0, read)
+            if (!checkedMagic && out.size() >= 512) {
+                checkedMagic = true
+                if (detectProgressiveCastContentType(contentType, out.toByteArray()) != null) {
+                    return null
+                }
+            }
+            if (out.size() > MAX_MANIFEST_BYTES) {
+                return null
+            }
+        }
+        val bytes = out.toByteArray()
+        if (!checkedMagic && detectProgressiveCastContentType(contentType, bytes) != null) {
+            return null
+        }
+        return bytes
     }
 
     private fun fetchBytes(url: String, headers: Map<String, String>): ByteArray? {
@@ -860,6 +1020,7 @@ class CastOriginServer(
 
     private companion object {
         const val MAX_CACHED_BLOB = 32 * 1024 * 1024
+        const val MAX_MANIFEST_BYTES = 8 * 1024 * 1024
         const val DEFAULT_CORS_ALLOW_HEADERS =
             "Range, Origin, Accept, Content-Type, Access-Control-Request-Private-Network"
     }

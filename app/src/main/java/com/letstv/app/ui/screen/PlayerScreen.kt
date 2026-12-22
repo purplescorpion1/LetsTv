@@ -230,9 +230,15 @@ fun PlayerScreen(
     val castScope = rememberCoroutineScope()
 
     fun castToDevice(deviceId: String) {
-        val current = playableChannel ?: channel ?: return
+        val baseChannel = channel ?: playableChannel ?: return
         castScope.launch {
-            val request = castRequestFor(current, playback, liveNow)
+            // Re-prepare portal channels right before casting so short-lived or single-use
+            // Stalker create_link / Bearer tokens are fresh even after watching on the phone.
+            val freshChannel = withContext(Dispatchers.IO) {
+                runCatching { AppModule.playlists.prepareChannel(playlistId, baseChannel) }.getOrNull()
+            } ?: playableChannel ?: baseChannel
+            val matchingPlayback = playback?.takeIf { it.sourceUrl == freshChannel.url }
+            val request = castRequestFor(freshChannel, matchingPlayback, liveNow)
             castController.castTo(deviceId, request)
         }
     }
@@ -250,6 +256,21 @@ fun PlayerScreen(
     LaunchedEffect(castState.playing, playback) {
         val currentPlayer = playback?.player ?: return@LaunchedEffect
         if (castState.playing) {
+            castHoldsPlayback = true
+            currentPlayer.playWhenReady = false
+            currentPlayer.stop()
+            buffering = false
+        }
+    }
+
+    // Release the phone player early if a single-connection portal rejects the concurrent cast pull.
+    var lastHandledReleaseToken by remember {
+        mutableStateOf(castController.state.value.releaseLocalStreamToken)
+    }
+    LaunchedEffect(castState.releaseLocalStreamToken) {
+        if (castState.releaseLocalStreamToken > lastHandledReleaseToken) {
+            lastHandledReleaseToken = castState.releaseLocalStreamToken
+            val currentPlayer = playback?.player ?: return@LaunchedEffect
             castHoldsPlayback = true
             currentPlayer.playWhenReady = false
             currentPlayer.stop()
@@ -834,7 +855,8 @@ private suspend fun castRequestFor(
     liveNow: Boolean,
 ): CastMediaRequest {
     val url = playback?.playbackUrl?.takeIf { it.isNotBlank() } ?: channel.url
-    val mime = playback?.mimeType
+    val mime = playback?.castMimeType
+        ?: playback?.mimeType
         ?: manifestContentType(channel.manifestType)
         ?: probeCastMime(url, channel)
     return CastMediaRequest(
@@ -931,7 +953,7 @@ private fun probeProgressiveCastMime(
             val prefix = if (source == null) {
                 ByteArray(0)
             } else {
-                val buf = ByteArray(512)
+                val buf = ByteArray(1024)
                 var count = 0
                 while (count < buf.size) {
                     val read = source.read(buf, count, buf.size - count)

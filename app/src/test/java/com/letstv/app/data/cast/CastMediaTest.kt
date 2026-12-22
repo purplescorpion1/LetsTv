@@ -40,6 +40,8 @@ class CastMediaTest {
         assertEquals("video/webm", castContentType(null, "https://example.test/movie.webm"))
         assertEquals("audio/mpeg", castContentType(null, "https://example.test/radio.mp3"))
         assertEquals("audio/aac", castContentType(null, "https://example.test/radio.aac"))
+        assertEquals("video/mp2t", castContentType(null, "https://example.test/live/101.ts?token=1"))
+        assertEquals("video/mp2t", castContentType(null, "https://example.test/live/101.m2ts"))
     }
 
     @Test

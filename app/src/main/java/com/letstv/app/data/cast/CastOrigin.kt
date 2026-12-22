@@ -23,6 +23,9 @@ enum class CastOriginKind {
     /** An HLS playlist, relayed with the channel's own request headers. */
     HLS,
 
+    /** A continuous MPEG-TS stream, segmented and republished as live HLS. */
+    MPEGTS,
+
     /** A single media file, relayed byte for byte. */
     BYTES,
 }
@@ -32,6 +35,11 @@ data class CastOriginInspection(
     val drmProtected: Boolean,
     val drmLabel: String?,
     val reachable: Boolean,
+    /**
+     * When inspecting an unknown/HLS source reveals a raw progressive container (such as a Stalker
+     * `video/mp2t` stream), this carries the updated origin kind to switch to.
+     */
+    val resolvedKind: CastOriginKind? = null,
 )
 
 /**
@@ -45,6 +53,7 @@ class CastOrigin(
     private val client: OkHttpClient,
     private val log: (String) -> Unit,
     private val bindAddress: String? = null,
+    private val onReleaseLocalStream: (suspend () -> Unit)? = null,
 ) {
 
     private var server: CastOriginServer? = null
@@ -96,6 +105,7 @@ class CastOrigin(
         return when (kind) {
             CastOriginKind.DASH -> "$base/dash/${instance.registerDash(source)}"
             CastOriginKind.HLS -> "$base/hls/${instance.registerHls(source)}"
+            CastOriginKind.MPEGTS -> "$base/ts/${instance.registerTs(source)}"
             CastOriginKind.BYTES -> "$base/blob/${instance.registerBlob(url, segmentHeaders)}"
         }
     }
@@ -163,7 +173,11 @@ class CastOrigin(
         manifestHeaders: Map<String, String>,
         segmentHeaders: Map<String, String>,
         clearKeys: List<ClearKey> = emptyList(),
+        relayedUrl: String? = null,
     ): CastOriginInspection = withContext(Dispatchers.IO) {
+        if (kind == CastOriginKind.MPEGTS) {
+            return@withContext inspectTs(relayedUrl)
+        }
         if (kind == CastOriginKind.HLS) {
             return@withContext inspectHls(url, manifestHeaders, clearKeys)
         }
@@ -199,12 +213,47 @@ class CastOrigin(
         CastOriginInspection(encrypted, label, true)
     }
 
-    private fun inspectHls(
+    private suspend fun inspectTs(relayedUrl: String?): CastOriginInspection {
+        val id = relayedUrl?.substringAfter("/ts/")?.substringBefore('/')?.takeIf { it.isNotBlank() }
+            ?: return CastOriginInspection(false, null, true)
+        val session = server?.tsSession(id) ?: return CastOriginInspection(false, null, true)
+        var status = session.awaitInitialStatus()
+        if (status == TsStreamSession.InitialStatus.CONFLICT && onReleaseLocalStream != null) {
+            log("origin: upstream rejected concurrent stream; releasing local player and retrying")
+            onReleaseLocalStream.invoke()
+            kotlinx.coroutines.delay(250L)
+            session.restart()
+            status = session.awaitInitialStatus()
+        }
+        return CastOriginInspection(
+            drmProtected = false,
+            drmLabel = null,
+            reachable = status == TsStreamSession.InitialStatus.READY,
+        )
+    }
+
+    private suspend fun inspectHls(
         url: String,
         manifestHeaders: Map<String, String>,
         clearKeys: List<ClearKey>,
     ): CastOriginInspection {
-        val body = fetchManifest(url, manifestHeaders) ?: return CastOriginInspection(false, null, false)
+        var sniff = sniffManifestOrMedia(url, manifestHeaders)
+        if (sniff.conflict && onReleaseLocalStream != null) {
+            log("origin: HLS probe hit upstream conflict; releasing local player and retrying")
+            onReleaseLocalStream.invoke()
+            kotlinx.coroutines.delay(250L)
+            sniff = sniffManifestOrMedia(url, manifestHeaders)
+        }
+        val progressiveMime = sniff.progressiveMime
+        if (progressiveMime != null) {
+            val resolvedKind = if (progressiveMime == "video/mp2t") {
+                CastOriginKind.MPEGTS
+            } else {
+                CastOriginKind.BYTES
+            }
+            return CastOriginInspection(false, null, true, resolvedKind = resolvedKind)
+        }
+        val body = sniff.body ?: return CastOriginInspection(false, null, false)
         val firstChild = firstHlsVariant(body, url)
         val playlists = listOfNotNull(body, firstChild?.let { fetchManifest(it, manifestHeaders) })
         var hasMap = false
@@ -293,6 +342,55 @@ class CastOrigin(
         return text.contains("tenc") || text.contains("encv") || text.contains("enca")
     }
 
+    private data class SniffResult(
+        val body: String? = null,
+        val progressiveMime: String? = null,
+        val conflict: Boolean = false,
+    )
+
+    private fun sniffManifestOrMedia(url: String, headers: Map<String, String>): SniffResult {
+        val request = Request.Builder().url(url).apply {
+            headers.forEach { (name, value) ->
+                if (name.isNotBlank() && value.isNotBlank()) runCatching { header(name, value) }
+            }
+        }.get().build()
+        return try {
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    val conflict = response.code in setOf(401, 403, 429, 458, 503)
+                    return SniffResult(conflict = conflict)
+                }
+                val contentType = response.header("Content-Type")
+                val body = response.body ?: return SniffResult(conflict = true)
+                val source = body.source()
+                val probeBuf = ByteArray(1024)
+                var probeLen = 0
+                while (probeLen < probeBuf.size) {
+                    val read = source.read(probeBuf, probeLen, probeBuf.size - probeLen)
+                    if (read <= 0) break
+                    probeLen += read
+                }
+                if (probeLen == 0) return SniffResult(conflict = true)
+                val prefix = probeBuf.copyOf(probeLen)
+                val progressive = detectProgressiveCastContentType(contentType, prefix)
+                if (progressive != null) {
+                    return SniffResult(progressiveMime = progressive)
+                }
+                val out = java.io.ByteArrayOutputStream()
+                out.write(prefix)
+                val buf = ByteArray(16_384)
+                while (out.size() < MAX_MANIFEST_BYTES) {
+                    val read = source.read(buf)
+                    if (read <= 0) break
+                    out.write(buf, 0, read)
+                }
+                SniffResult(body = String(out.toByteArray(), Charsets.UTF_8))
+            }
+        } catch (_: Exception) {
+            SniffResult()
+        }
+    }
+
     private fun fetchManifest(url: String, headers: Map<String, String>): String? {
         val request = Request.Builder().url(url).apply {
             headers.forEach { (name, value) ->
@@ -301,7 +399,26 @@ class CastOrigin(
         }.get().build()
         return try {
             client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) null else response.body?.string()
+                if (!response.isSuccessful) return null
+                val contentType = response.header("Content-Type")?.substringBefore(';')?.trim()?.lowercase()
+                val source = response.body?.source() ?: return null
+                val out = java.io.ByteArrayOutputStream()
+                val buf = ByteArray(16_384)
+                var checkedMagic = false
+                while (out.size() < MAX_MANIFEST_BYTES) {
+                    val read = source.read(buf)
+                    if (read <= 0) break
+                    out.write(buf, 0, read)
+                    if (!checkedMagic && out.size() >= 512) {
+                        checkedMagic = true
+                        if (detectProgressiveCastContentType(contentType, out.toByteArray()) != null) {
+                            return null
+                        }
+                    }
+                }
+                val bytes = out.toByteArray()
+                if (!checkedMagic && detectProgressiveCastContentType(contentType, bytes) != null) return null
+                String(bytes, Charsets.UTF_8)
             }
         } catch (_: Exception) {
             null
@@ -324,6 +441,7 @@ class CastOrigin(
     }
 
     private companion object {
+        const val MAX_MANIFEST_BYTES = 8 * 1024 * 1024
 
         /**
          * The address the receiver can reach. A private address is what a phone on the same
@@ -418,8 +536,23 @@ object CastSourcePlanner {
             path.endsWith(".isml")
         if (isSmooth) return CastSourcePlan.Direct(url)
 
+        val detected = castContentTypeOrNull(mimeType, url)
+        if (detected == "video/mp2t") {
+            val relayed = origin?.publish(
+                CastOriginKind.MPEGTS,
+                url,
+                manifestHeaders,
+                segmentHeaders,
+                clearKeys,
+            )
+            return if (relayed != null) {
+                CastSourcePlan.Relayed(relayed, CastOriginKind.MPEGTS)
+            } else {
+                CastSourcePlan.Direct(url)
+            }
+        }
+
         if (manifestHeaders.isNotEmpty() || segmentHeaders.isNotEmpty() || clearKeys.isNotEmpty()) {
-            val detected = castContentTypeOrNull(mimeType, url)
             val kind = if (detected == null || detected == "application/x-mpegURL" || path.endsWith(".m3u8") || path.endsWith(".m3u")) {
                 CastOriginKind.HLS
             } else {
@@ -432,15 +565,16 @@ object CastSourcePlanner {
     }
 
     /**
-     * Canonical Cast content type for a relayed stream: DASH and HLS are both served as HLS
-     * (`application/x-mpegURL`), whereas byte-relayed media keeps its original content type.
+     * Canonical Cast content type for a relayed stream: DASH, HLS, and segmented MPEG-TS are all
+     * served as HLS (`application/x-mpegURL`), whereas byte-relayed media keeps its original
+     * content type.
      */
     fun relayedMimeType(
         kind: CastOriginKind,
         originalMimeType: String?,
         originalUrl: String,
     ): String? = when (kind) {
-        CastOriginKind.DASH, CastOriginKind.HLS -> DEFAULT_CAST_CONTENT_TYPE
+        CastOriginKind.DASH, CastOriginKind.HLS, CastOriginKind.MPEGTS -> DEFAULT_CAST_CONTENT_TYPE
         CastOriginKind.BYTES -> castContentTypeOrNull(originalMimeType, originalUrl) ?: originalMimeType
     }
 }
