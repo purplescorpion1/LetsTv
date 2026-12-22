@@ -50,8 +50,6 @@ Install APK on android mobile device (enable install from unknown sources in you
 - MediaRouter 1.9.1
 - Play Services Cast Framework 23.0.0
 
-Test libraries: JUnit 4.13.2, org.json 20261213, MockWebServer 5.5.1, AndroidX Test JUnit 1.3.0, Espresso 3.7.0, and Compose UI Test from the Compose BOM.
-
 ## Build
 Open the folder in Android Studio, then:
 1. Tools > SDK Manager → install Android SDK Platform 37.1
