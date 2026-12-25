@@ -23,6 +23,11 @@ internal data class ResolvedAdaptiveManifest(
     val url: String,
     val mimeType: String?,
     val fallbackReason: String? = null,
+    /**
+     * True when the manifest keeps its URL but its SAMPLE-AES segments are decrypted on the way
+     * to Media3 by a [SampleAesSession] (the caller needs to build one).
+     */
+    val sampleAes: Boolean = false,
 )
 
 /**
@@ -32,11 +37,17 @@ internal data class ResolvedAdaptiveManifest(
 internal class UnsupportedAdaptiveEncryptionException(
     protection: String,
     attemptedCandidates: Int,
+    detail: String? = null,
 ) : IOException(
-    "This HLS source uses $protection encryption, which Android Media3 cannot decrypt. " +
-        "LetsTv checked $attemptedCandidates companion manifest locations but found no " +
-        "compatible clear DASH/HLS source. Use the broadcaster's clear DASH, Widevine, or " +
-        "ClearKey URL instead of this protected HLS URL.",
+    buildString {
+        append("This HLS source uses $protection encryption, which Android Media3 cannot decrypt. ")
+        if (!detail.isNullOrBlank()) append(detail).append(' ')
+        append(
+            "LetsTv checked $attemptedCandidates companion manifest locations but found no " +
+                "compatible clear DASH/HLS source. Use the broadcaster's clear DASH, Widevine, or " +
+                "ClearKey URL instead of this protected HLS URL.",
+        )
+    },
 )
 
 /**
@@ -71,6 +82,7 @@ internal object AdaptiveManifestResolver {
         manifestHeaders: Map<String, String>,
         mimeType: String?,
         hasDrmConfiguration: Boolean,
+        sampleAesKeys: SampleAesKeyMaterial? = null,
     ): ResolvedAdaptiveManifest {
         if (mimeType != MimeTypes.APPLICATION_M3U8) {
             return ResolvedAdaptiveManifest(originalUrl, mimeType)
@@ -78,7 +90,14 @@ internal object AdaptiveManifestResolver {
 
         return try {
             withTimeoutOrNull(RESOLVE_TIMEOUT_MILLIS) {
-                resolveWithin(client, originalUrl, headers, manifestHeaders, hasDrmConfiguration)
+                resolveWithin(
+                    client = client,
+                    originalUrl = originalUrl,
+                    headers = headers,
+                    manifestHeaders = manifestHeaders,
+                    hasDrmConfiguration = hasDrmConfiguration,
+                    sampleAesKeys = sampleAesKeys,
+                )
             } ?: ResolvedAdaptiveManifest(originalUrl, mimeType)
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -97,6 +116,7 @@ internal object AdaptiveManifestResolver {
         headers: Map<String, String>,
         manifestHeaders: Map<String, String>,
         hasDrmConfiguration: Boolean,
+        sampleAesKeys: SampleAesKeyMaterial?,
     ): ResolvedAdaptiveManifest = withContext(Dispatchers.IO) {
         val probeClient = client.newBuilder()
             .callTimeout(FETCH_TIMEOUT_SECONDS, TimeUnit.SECONDS)
@@ -120,6 +140,15 @@ internal object AdaptiveManifestResolver {
         )
         val protection = sourceInspection.unsupportedProtection
             ?: return@withContext ResolvedAdaptiveManifest(originalUrl, MimeTypes.APPLICATION_M3U8)
+        val sampleAesTag = sourceInspection.sampleAes
+        if (sampleAesTag != null && SampleAesKeys.canDecrypt(sampleAesTag, sampleAesKeys)) {
+            // Keep the broadcaster manifest URL; the player decrypts what Media3 cannot.
+            return@withContext ResolvedAdaptiveManifest(
+                url = originalUrl,
+                mimeType = MimeTypes.APPLICATION_M3U8,
+                sampleAes = true,
+            )
+        }
 
         val candidates = companionCandidates(originalUrl, initial)
         var attempted = 0
@@ -163,7 +192,34 @@ internal object AdaptiveManifestResolver {
             }
         }
 
-        throw UnsupportedAdaptiveEncryptionException(protection, attempted)
+        throw UnsupportedAdaptiveEncryptionException(
+            protection = protection,
+            attemptedCandidates = attempted,
+            detail = sampleAesDetail(sampleAesTag, sampleAesKeys),
+        )
+    }
+
+    /** Explains why a SAMPLE-AES tag was judged undecryptable, when the reason is key material. */
+    private fun sampleAesDetail(
+        tag: SampleAesTag?,
+        keys: SampleAesKeyMaterial?,
+    ): String? {
+        if (tag == null) return null
+        if (!tag.method.trim().equals("SAMPLE-AES", ignoreCase = true)) return null
+        if (!SampleAesKeys.isFairPlayKeyFormat(tag.keyFormat, tag.uri)) return null
+        if (keys == null) {
+            return "FairPlay key delivery needs Apple's CDM, which Android does not have; supply " +
+                "a static SAMPLE-AES key in license_key."
+        }
+        if (keys.resolveKey(tag.uri) == null) {
+            return "No key in license_key matches the stream's FairPlay key id."
+        }
+        if (!tag.hasMap && keys.kiv == null && SampleAesKeys.parseIv(tag.iv) == null) {
+            return "A FairPlay licence response also carries the stream IV (KIV); the playlist " +
+                "does not include it. Supply the presentation key (key||iv) or kid:key:iv in " +
+                "license_key to decrypt SAMPLE-AES in software."
+        }
+        return null
     }
 
     /**
@@ -179,7 +235,7 @@ internal object AdaptiveManifestResolver {
         budget: RequestBudget,
     ): HlsInspection {
         manifest.unsupportedProtection?.let { protection ->
-            return HlsInspection(unsupportedProtection = protection)
+            return HlsInspection(unsupportedProtection = protection, sampleAes = manifest.sampleAes)
         }
         if (!manifest.hasRenditions) {
             return HlsInspection(verifiedClear = true)
@@ -192,7 +248,7 @@ internal object AdaptiveManifestResolver {
             if (classify(response.contentType, response.body) != ManifestKind.HLS) continue
             val child = HlsManifestParser.parse(response.body, response.finalUrl)
             child.unsupportedProtection?.let { protection ->
-                return HlsInspection(unsupportedProtection = protection)
+                return HlsInspection(unsupportedProtection = protection, sampleAes = child.sampleAes)
             }
             if (!child.hasRenditions) {
                 return HlsInspection(verifiedClear = true)
@@ -478,6 +534,7 @@ internal object AdaptiveManifestResolver {
     private data class HlsInspection(
         val unsupportedProtection: String? = null,
         val verifiedClear: Boolean = false,
+        val sampleAes: SampleAesTag? = null,
     )
 
     private class RequestBudget(private var remaining: Int) {
@@ -504,6 +561,8 @@ internal object HlsManifestParser {
         val audioUris: List<String>,
         val subtitleUris: List<String>,
         val unsupportedProtection: String?,
+        /** The first SAMPLE-AES / FairPlay key tag, with its IV and whether an EXT-X-MAP exists. */
+        val sampleAes: SampleAesTag? = null,
     ) {
         val representativeUris: List<String>
             get() = (variantUris.take(1) + audioUris.take(1)).distinct()
@@ -518,6 +577,8 @@ internal object HlsManifestParser {
         val audio = LinkedHashSet<String>()
         val subtitles = LinkedHashSet<String>()
         var protection: String? = null
+        var sampleAes: SampleAesTag? = null
+        var hasMap = false
         var pendingVariant = false
 
         body.lineSequence().forEach { rawLine ->
@@ -546,9 +607,14 @@ internal object HlsManifestParser {
                         }
                     }
 
+                    line.startsWith("#EXT-X-MAP:", ignoreCase = true) -> {
+                        hasMap = true
+                    }
+
                     line.startsWith("#EXT-X-KEY:", ignoreCase = true) ||
                         line.startsWith("#EXT-X-SESSION-KEY:", ignoreCase = true) -> {
                         protection = protection ?: keyProtection(line)
+                        if (sampleAes == null) sampleAes = sampleAesTag(line)
                     }
                 }
                 return@forEach
@@ -565,6 +631,23 @@ internal object HlsManifestParser {
             audioUris = audio.toList(),
             subtitleUris = subtitles.toList(),
             unsupportedProtection = protection,
+            sampleAes = sampleAes?.copy(hasMap = hasMap),
+        )
+    }
+
+    private fun sampleAesTag(tag: String): SampleAesTag? {
+        val method = bareAttribute(tag, "METHOD")?.uppercase().orEmpty()
+        val keyFormat = quotedAttribute(tag, "KEYFORMAT")
+        val uri = quotedAttribute(tag, "URI")
+        val sampleAes = method.startsWith("SAMPLE-AES")
+        val fairPlay = SampleAesKeys.isFairPlayKeyFormat(keyFormat, uri)
+        if (!sampleAes && !fairPlay) return null
+        val iv = quotedAttribute(tag, "IV") ?: bareAttribute(tag, "IV")
+        return SampleAesTag(
+            method = method,
+            keyFormat = keyFormat,
+            uri = uri,
+            iv = iv,
         )
     }
 

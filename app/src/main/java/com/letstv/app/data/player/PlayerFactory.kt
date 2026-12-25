@@ -110,6 +110,7 @@ object PlayerFactory {
             DetectedStreamType(declaredMime, declaredMime)
         }
         val detectedMimeType = probed.media3MimeType
+        val sampleAesMaterial = SampleAesKeys.materialFor(channel.licenseType, channel.licenseKey)
         val resolvedManifest = AdaptiveManifestResolver.resolve(
             client = httpClient,
             originalUrl = channel.url,
@@ -117,10 +118,29 @@ object PlayerFactory {
             manifestHeaders = manifestHeaders,
             mimeType = detectedMimeType,
             hasDrmConfiguration = hasDrmConfiguration(channel),
+            sampleAesKeys = sampleAesMaterial,
         )
         val playbackUrl = resolvedManifest.url
         val mimeType = resolvedManifest.mimeType
         val castMimeType = mimeType ?: probed.castMimeType
+        // A statically keyed HLS SAMPLE-AES stream keeps its URL but is rewrapped and decrypted on
+        // the way to Media3; Media3's HLS parser has no SAMPLE-AES support of its own.
+        val sampleAesSession = if (resolvedManifest.sampleAes && sampleAesMaterial != null) {
+            val sessionHeaders = LinkedHashMap<String, String>()
+            headers.forEach { (name, value) -> if (value.isNotBlank()) sessionHeaders[name] = value }
+            if (sessionHeaders.keys.none { it.equals("User-Agent", ignoreCase = true) }) {
+                sessionHeaders["User-Agent"] = userAgent
+            }
+            SampleAesSession(
+                client = httpClient,
+                rootUrl = playbackUrl,
+                baseHeaders = sessionHeaders,
+                extraManifestHeaders = manifestHeaders,
+                material = sampleAesMaterial,
+            )
+        } else {
+            null
+        }
 
         return withContext(Dispatchers.Main.immediate) {
             val httpFactory = OkHttpDataSource.Factory(httpClient)
@@ -142,15 +162,28 @@ object PlayerFactory {
                 }
             }
 
-            val drm = buildDrm(channel, baseFactory, headers, userAgent)
-            val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
+            // The SAMPLE-AES path decrypts in its own data source, so no DRM session manager is
+            // installed: Media3 must see clear media, not a scheme it has no CDM for.
+            val drm = if (sampleAesSession != null) {
+                null
+            } else {
+                buildDrm(channel, baseFactory, headers, userAgent)
+            }
+            val effectiveDataSourceFactory: DataSource.Factory =
+                if (sampleAesSession != null) {
+                    SampleAesDataSource.Factory(sampleAesSession)
+                } else {
+                    dataSourceFactory
+                }
+            val mediaSourceFactory = DefaultMediaSourceFactory(effectiveDataSourceFactory)
             if (drm != null) {
                 val manager = drm.manager
                 mediaSourceFactory.setDrmSessionManagerProvider(DrmSessionManagerProvider { manager })
             }
 
+            val itemUri = sampleAesSession?.rootUri() ?: playbackUrl
             val item = MediaItem.Builder()
-                .setUri(playbackUrl)
+                .setUri(itemUri)
                 .setMediaId(channel.id)
                 .apply { mimeType?.let { setMimeType(it) } }
                 .build()

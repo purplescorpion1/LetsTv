@@ -18,6 +18,7 @@ Install APK on android mobile device (enable install from unknown sources in you
 - EPG via XMLTV (.xml or .gz gzip-compressed)
 - ExoPlayer playback: HLS, DASH, SmoothStreaming, RTSP, and progressive media
 - DRM: Widevine and ClearKey (license URL from playlist)
+- Software SAMPLE-AES decryption for HLS (`license_type=clearkey`/`fairplay` with a static `license_key=kid:key`, `kid:key:iv`, or 32-byte `key||iv` presentation key): MPEG-TS H.264/AAC, packed ADTS audio, and fMP4 cbcs — including FairPlay `skd://` key ids mapped onto the supplied static key (TS FairPlay also needs its licence IV, supplied as KIV or an `IV=` attribute)
 - Adaptive-manifest MIME detection for extension-less streams
 - Protected-HLS companion discovery for incompatible SAMPLE-AES/FairPlay manifests
 - FFmpeg software-decoder fallback for audio, video, and bitmap subtitles
