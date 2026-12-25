@@ -102,6 +102,7 @@ import com.letstv.app.data.player.PlaybackTrackController
 import com.letstv.app.data.player.PlaybackTrackReader
 import com.letstv.app.data.player.PlaybackTracks
 import com.letstv.app.data.player.PlayerFactory
+import com.letstv.app.data.player.SampleAesKeys
 import com.letstv.app.data.player.StreamTypeDetector
 import com.letstv.app.data.player.SubtitleOption
 import com.letstv.app.data.player.VideoQualityOption
@@ -868,6 +869,7 @@ private suspend fun castRequestFor(
         manifestHeaders = castManifestHeaders(channel),
         segmentHeaders = castSegmentHeaders(channel),
         clearKeys = castClearKeys(channel),
+        sampleAesKiv = castSampleAesKiv(channel),
         clearKeyLicenseUrl = castClearKeyLicenseUrl(channel),
         licenseHeaders = channel.licenseHeaders,
     )
@@ -881,9 +883,14 @@ private fun castClearKeys(channel: Channel): List<ClearKey> {
     val declared = channel.licenseType?.lowercase().orEmpty()
     val raw = channel.licenseKey?.trim().orEmpty()
     if (raw.isEmpty()) return emptyList()
-    if (declared.isNotEmpty() && !declared.contains("clearkey") && !raw.contains(':')) return emptyList()
-    return ClearKeys.parse(raw).orEmpty()
+    ClearKeys.parse(raw)?.takeIf {
+        declared.isEmpty() || declared.contains("clearkey") || raw.contains(':')
+    }?.let { return it }
+    return SampleAesKeys.materialFor(channel.licenseType, channel.licenseKey)?.keys.orEmpty()
 }
+
+private fun castSampleAesKiv(channel: Channel): ByteArray? =
+    SampleAesKeys.materialFor(channel.licenseType, channel.licenseKey)?.kiv
 
 /** ClearKey HTTP licence endpoint when `license_type=clearkey` points to a server URL. */
 private fun castClearKeyLicenseUrl(channel: Channel): String? {

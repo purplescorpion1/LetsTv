@@ -1,6 +1,10 @@
 package com.letstv.app.data.cast
 
 import com.letstv.app.data.player.ClearKey
+import com.letstv.app.data.player.HlsAttributes
+import com.letstv.app.data.player.SampleAesKeyMaterial
+import com.letstv.app.data.player.SampleAesKeys
+import com.letstv.app.data.player.SampleAesSession
 import java.io.BufferedOutputStream
 import java.net.InetAddress
 import java.net.ServerSocket
@@ -47,7 +51,32 @@ class CastOriginServer(
         val segmentHeaders: Map<String, String>,
         /** The ClearKey pairs the channel declares. The receiver cannot use them; the phone can. */
         val clearKeys: List<ClearKey> = emptyList(),
-    )
+        /** Fixed key IV for MPEG-TS/ADTS HLS `SAMPLE-AES` streams (`kid:key:iv` or `key||iv`). */
+        val sampleAesKiv: ByteArray? = null,
+    ) {
+        override fun equals(other: Any?): Boolean =
+            other is Source && url == other.url &&
+                manifestHeaders == other.manifestHeaders &&
+                segmentHeaders == other.segmentHeaders &&
+                clearKeys == other.clearKeys &&
+                (sampleAesKiv?.contentEquals(other.sampleAesKiv) ?: (other.sampleAesKiv == null))
+
+        override fun hashCode(): Int {
+            var result = url.hashCode()
+            result = 31 * result + manifestHeaders.hashCode()
+            result = 31 * result + segmentHeaders.hashCode()
+            result = 31 * result + clearKeys.hashCode()
+            result = 31 * result + (sampleAesKiv?.contentHashCode() ?: 0)
+            return result
+        }
+    }
+
+    data class SampleAesSegment(val key: ByteArray, val iv: ByteArray) {
+        override fun equals(other: Any?): Boolean =
+            other is SampleAesSegment && key.contentEquals(other.key) && iv.contentEquals(other.iv)
+
+        override fun hashCode(): Int = 31 * key.contentHashCode() + iv.contentHashCode()
+    }
 
     /** What a registered byte resource holds. */
     enum class BlobKind {
@@ -65,6 +94,8 @@ class CastOriginServer(
         val kind: BlobKind,
         /** The protection the samples carry, when they carry any. */
         val protection: CencDecryptor.Protection?,
+        /** Per-segment key/IV when decrypting HLS `SAMPLE-AES` TS or ADTS media. */
+        val sampleAes: SampleAesSegment? = null,
     )
 
     private val dashSources = IdRegistry<Source>(64)
@@ -75,6 +106,7 @@ class CastOriginServer(
     private val manifestCache = TimedCache<String, FetchedManifest>(ttlMs = 1_500L)
     private val timescaleCache = ConcurrentHashMap<String, Long>()
     private val protectionCache = ConcurrentHashMap<String, CencDecryptor.Protection>()
+    private val sampleAesKeyCache = ByteCache<ByteArray>(maxBytes = 512L * 1024L)
     private val dashOrigins = ConcurrentHashMap<String, Long>()
     private val dashSequences = ConcurrentHashMap<String, SequenceTracker>()
     private val running = AtomicBoolean(false)
@@ -124,6 +156,7 @@ class CastOriginServer(
         manifestCache.clear()
         timescaleCache.clear()
         protectionCache.clear()
+        sampleAesKeyCache.clear()
         dashOrigins.clear()
         dashSequences.clear()
         tsSessions.values.forEach { it.close() }
@@ -166,8 +199,15 @@ class CastOriginServer(
         kind: BlobKind = BlobKind.MEDIA,
         protection: CencDecryptor.Protection? = null,
         clearKeys: List<ClearKey> = emptyList(),
+        sampleAes: SampleAesSegment? = null,
     ): String = newId().also {
-        blobs[it] = BlobTarget(Source(url, emptyMap(), headers, clearKeys), decodeTime, kind, protection)
+        blobs[it] = BlobTarget(
+            Source(url, emptyMap(), headers, clearKeys),
+            decodeTime,
+            kind,
+            protection,
+            sampleAes,
+        )
     }
 
     private fun newId(): String = java.util.UUID.randomUUID().toString().replace("-", "")
@@ -254,6 +294,7 @@ class CastOriginServer(
         val range = headers["range"]
         val transformsBytes = (target.kind == BlobKind.INIT && target.source.clearKeys.isNotEmpty()) ||
             target.protection != null ||
+            target.sampleAes != null ||
             target.decodeTime != null
         val upstreamRange = if (transformsBytes) null else range
         val cacheKey = target.source.url + "|" + (upstreamRange ?: "")
@@ -475,6 +516,8 @@ class CastOriginServer(
                 CencDecryptor.decryptInit(body) ?: body
             target.kind == BlobKind.MEDIA && target.protection != null ->
                 CencDecryptor.decryptSegment(body, target.protection) ?: body
+            target.kind == BlobKind.MEDIA && target.sampleAes != null ->
+                SampleAesSession.decryptSegment(body, target.sampleAes.key, target.sampleAes.iv)
             else -> body
         }
         val decodeTime = target.decodeTime
@@ -751,11 +794,20 @@ class CastOriginServer(
         } else {
             null
         }
+        val sampleAesMaterial = if (source.clearKeys.isNotEmpty() || source.sampleAesKiv != null) {
+            SampleAesKeyMaterial(source.clearKeys, source.sampleAesKiv)
+        } else {
+            null
+        }
         val rewritten = HlsPlaylistRewriter.rewrite(
             playlist = fetched.body,
             baseUrl = fetched.finalUrl,
             stripSampleAesKeys = protection != null,
-        ) { uri, isInit, isPlaylist ->
+            stripSessionSampleAes = sampleAesMaterial != null,
+            resolveSampleAesKey = { attrs, baseUrl ->
+                resolveHlsSampleAesKey(attrs, baseUrl, source.manifestHeaders, sampleAesMaterial)
+            },
+        ) { uri, isInit, isPlaylist, sampleAes ->
             if (isPlaylist || isPlaylistUri(uri)) {
                 "/hls/" + registerHls(
                     CastOriginServer.Source(
@@ -763,6 +815,7 @@ class CastOriginServer(
                         source.manifestHeaders,
                         source.segmentHeaders,
                         source.clearKeys,
+                        source.sampleAesKiv,
                     ),
                 )
             } else {
@@ -772,11 +825,49 @@ class CastOriginServer(
                     kind = if (isInit) BlobKind.INIT else BlobKind.MEDIA,
                     protection = if (isInit) null else protection,
                     clearKeys = source.clearKeys,
+                    sampleAes = if (isInit || protection != null) null else sampleAes,
                 )
             }
         }
         log("origin: hls $id -> 200")
         respond(socket, 200, "application/vnd.apple.mpegurl", rewritten.toByteArray(), requestHeaders, headOnly = headOnly)
+    }
+
+    private fun resolveHlsSampleAesKey(
+        attrs: Map<String, String>,
+        baseUrl: String,
+        manifestHeaders: Map<String, String>,
+        material: SampleAesKeyMaterial?,
+    ): CastOriginServer.SampleAesSegment? {
+        val method = attrs["METHOD"]?.trim()?.uppercase().orEmpty()
+        if (!method.equals("SAMPLE-AES", ignoreCase = true)) return null
+        val keyFormat = attrs["KEYFORMAT"]
+        val uri = attrs["URI"]?.trim().orEmpty()
+        val ivText = attrs["IV"]?.trim()?.takeIf { it.isNotBlank() }
+        val explicitIv = if (ivText != null) {
+            SampleAesKeys.parseIv(ivText) ?: return null
+        } else {
+            null
+        }
+        val fairPlay = SampleAesKeys.isFairPlayKeyFormat(keyFormat, uri)
+        val key: ByteArray = if (!fairPlay && uri.isNotEmpty() && !uri.startsWith("skd:", ignoreCase = true)) {
+            if (uri.startsWith("data:", ignoreCase = true)) {
+                SampleAesKeys.decodeDataUri(uri)?.let(SampleAesSession::normalizeKeyBytes) ?: return null
+            } else {
+                val resolved = DashPlanner.resolveUrl(baseUrl, uri) ?: return null
+                sampleAesKeyCache.get(resolved) ?: run {
+                    val raw = fetchBytes(resolved, manifestHeaders) ?: return null
+                    val normalized = SampleAesSession.normalizeKeyBytes(raw) ?: return null
+                    sampleAesKeyCache.put(resolved, normalized)
+                    normalized
+                }
+            }
+        } else {
+            material?.resolveKey(uri)?.key ?: return null
+        }
+        if (key.size != 16) return null
+        val iv = explicitIv ?: material?.kiv ?: ByteArray(0)
+        return SampleAesSegment(key, iv)
     }
 
     private fun serveTs(
@@ -1054,24 +1145,63 @@ object HlsPlaylistRewriter {
         baseUrl: String,
         stripSampleAesKeys: Boolean = false,
         resolve: (uri: String, isInit: Boolean, isPlaylist: Boolean) -> String,
+    ): String = rewrite(
+        playlist = playlist,
+        baseUrl = baseUrl,
+        stripSampleAesKeys = stripSampleAesKeys,
+        stripSessionSampleAes = false,
+        resolveSampleAesKey = { _, _ -> null },
+    ) { uri, isInit, isPlaylist, _ -> resolve(uri, isInit, isPlaylist) }
+
+    internal fun rewrite(
+        playlist: String,
+        baseUrl: String,
+        stripSampleAesKeys: Boolean = false,
+        stripSessionSampleAes: Boolean = false,
+        resolveSampleAesKey: (attrs: Map<String, String>, baseUrl: String) -> CastOriginServer.SampleAesSegment? = { _, _ -> null },
+        resolve: (uri: String, isInit: Boolean, isPlaylist: Boolean, sampleAes: CastOriginServer.SampleAesSegment?) -> String,
     ): String {
         val output = StringBuilder()
+        val lines = playlist.lineSequence().map { it.trimEnd('\r') }.toList()
+        var mediaSequence = 0L
+        lines.forEach { line ->
+            val trimmed = line.trim()
+            if (trimmed.startsWith("#EXT-X-MEDIA-SEQUENCE:", ignoreCase = true)) {
+                trimmed.substringAfter(':').substringBefore(',').trim().toLongOrNull()?.let { mediaSequence = it }
+            }
+        }
         var nextLineIsPlaylist = false
-        playlist.lineSequence().forEach { rawLine ->
-            val line = rawLine.trimEnd('\r')
+        var activeSampleAes: CastOriginServer.SampleAesSegment? = null
+        var segmentIndex = 0L
+        lines.forEach { line ->
             val trimmed = line.trim()
             if (trimmed.isEmpty()) {
                 output.append('\n')
                 return@forEach
             }
             if (trimmed.startsWith("#")) {
-                if (stripSampleAesKeys &&
-                    (trimmed.startsWith("#EXT-X-KEY", ignoreCase = true) ||
-                        trimmed.startsWith("#EXT-X-SESSION-KEY", ignoreCase = true))
-                ) {
+                if (trimmed.startsWith("#EXT-X-SESSION-KEY", ignoreCase = true)) {
                     val method = methodAttribute.find(trimmed)?.groupValues?.getOrNull(1)?.uppercase()
-                    if (method != null && method != "NONE" && method != "AES-128") {
+                    if ((stripSampleAesKeys || (stripSessionSampleAes && SampleAesKeys.isSampleAesMethod(method))) &&
+                        method != null && method != "NONE" && method != "AES-128"
+                    ) {
                         return@forEach
+                    }
+                }
+                if (trimmed.startsWith("#EXT-X-KEY", ignoreCase = true)) {
+                    val method = methodAttribute.find(trimmed)?.groupValues?.getOrNull(1)?.uppercase()
+                    if (stripSampleAesKeys && method != null && method != "NONE" && method != "AES-128") {
+                        return@forEach
+                    }
+                    if (!stripSampleAesKeys) {
+                        when {
+                            method == "NONE" || method == "AES-128" -> activeSampleAes = null
+                            method == "SAMPLE-AES" -> {
+                                val resolved = resolveSampleAesKey(HlsAttributes.of(trimmed), baseUrl)
+                                activeSampleAes = resolved
+                                if (resolved != null) return@forEach
+                            }
+                        }
                     }
                 }
                 if (trimmed.startsWith("#EXT-X-STREAM-INF", ignoreCase = true)) {
@@ -1088,8 +1218,18 @@ object HlsPlaylistRewriter {
             val absolute = DashPlanner.resolveUrl(baseUrl, trimmed)
             if (absolute == null) {
                 output.append(line).append('\n')
+            } else if (isPlaylist) {
+                output.append(resolve(absolute, false, true, null)).append('\n')
             } else {
-                output.append(resolve(absolute, false, isPlaylist)).append('\n')
+                val active = activeSampleAes
+                val perSegment = if (active != null) {
+                    val iv = if (active.iv.size == 16) active.iv else SampleAesKeys.sequenceIv(mediaSequence + segmentIndex)
+                    CastOriginServer.SampleAesSegment(active.key, iv)
+                } else {
+                    null
+                }
+                output.append(resolve(absolute, false, false, perSegment)).append('\n')
+                segmentIndex++
             }
         }
         return output.toString()
@@ -1098,7 +1238,7 @@ object HlsPlaylistRewriter {
     private fun rewriteTags(
         line: String,
         baseUrl: String,
-        resolve: (String, Boolean, Boolean) -> String,
+        resolve: (String, Boolean, Boolean, CastOriginServer.SampleAesSegment?) -> String,
         isInit: Boolean,
         isPlaylist: Boolean,
     ): String =
@@ -1111,7 +1251,7 @@ object HlsPlaylistRewriter {
                 if (absolute == null) {
                     match.value
                 } else {
-                    "URI=\"${resolve(absolute, isInit, isPlaylist)}\""
+                    "URI=\"${resolve(absolute, isInit, isPlaylist, null)}\""
                 }
             }
         }

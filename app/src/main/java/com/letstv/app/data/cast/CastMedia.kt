@@ -30,11 +30,36 @@ data class CastMediaRequest(
      * stream with them and republishes it in the clear.
      */
     val clearKeys: List<ClearKey> = emptyList(),
+    /** Optional FairPlay/SAMPLE-AES presentation key IV (`kid:key:iv` or 32-byte `key||iv`). */
+    val sampleAesKiv: ByteArray? = null,
     /** Optional ClearKey licence server URL when `license_type=clearkey` points at an endpoint. */
     val clearKeyLicenseUrl: String? = null,
     /** Headers sent when querying [clearKeyLicenseUrl]. */
     val licenseHeaders: Map<String, String> = emptyMap(),
-)
+) {
+    override fun equals(other: Any?): Boolean =
+        other is CastMediaRequest && url == other.url && mimeType == other.mimeType &&
+            title == other.title && subtitle == other.subtitle && live == other.live &&
+            manifestHeaders == other.manifestHeaders && segmentHeaders == other.segmentHeaders &&
+            clearKeys == other.clearKeys &&
+            (sampleAesKiv?.contentEquals(other.sampleAesKiv) ?: (other.sampleAesKiv == null)) &&
+            clearKeyLicenseUrl == other.clearKeyLicenseUrl && licenseHeaders == other.licenseHeaders
+
+    override fun hashCode(): Int {
+        var result = url.hashCode()
+        result = 31 * result + (mimeType?.hashCode() ?: 0)
+        result = 31 * result + title.hashCode()
+        result = 31 * result + (subtitle?.hashCode() ?: 0)
+        result = 31 * result + live.hashCode()
+        result = 31 * result + manifestHeaders.hashCode()
+        result = 31 * result + segmentHeaders.hashCode()
+        result = 31 * result + clearKeys.hashCode()
+        result = 31 * result + (sampleAesKiv?.contentHashCode() ?: 0)
+        result = 31 * result + (clearKeyLicenseUrl?.hashCode() ?: 0)
+        result = 31 * result + licenseHeaders.hashCode()
+        return result
+    }
+}
 
 /** A compatible Cast route as shown in the device chooser. */
 data class CastDeviceOption(

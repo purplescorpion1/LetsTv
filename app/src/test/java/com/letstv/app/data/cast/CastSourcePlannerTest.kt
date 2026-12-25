@@ -152,4 +152,25 @@ class CastSourcePlannerTest {
             origin.stop()
         }
     }
+
+    @Test
+    fun sampleAesKeyMaterialRelaysHlsWithoutExternalHeaders() {
+        val origin = CastOrigin(okhttp3.OkHttpClient(), { }, "127.0.0.1")
+        assertTrue(origin.start())
+        try {
+            val plan = CastSourcePlanner.plan(
+                mimeType = "application/x-mpegURL",
+                url = "https://feed.example/live/master.m3u8",
+                manifestHeaders = emptyMap(),
+                segmentHeaders = emptyMap(),
+                origin = origin,
+                clearKeys = listOf(com.letstv.app.data.player.ClearKey(ByteArray(16), ByteArray(16))),
+                sampleAesKiv = ByteArray(16) { 1 },
+            )
+            assertTrue(plan is CastSourcePlan.Relayed)
+            assertEquals(CastOriginKind.HLS, (plan as CastSourcePlan.Relayed).kind)
+        } finally {
+            origin.stop()
+        }
+    }
 }

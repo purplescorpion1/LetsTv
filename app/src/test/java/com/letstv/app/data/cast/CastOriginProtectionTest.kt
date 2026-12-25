@@ -1,6 +1,10 @@
 package com.letstv.app.data.cast
 
 import com.letstv.app.data.player.ClearKey
+import com.letstv.app.data.player.SampleAesKeys
+import com.letstv.app.data.player.SampleAesTestCrypto
+import com.letstv.app.data.player.SampleAesTestTs
+import com.letstv.app.data.player.SampleAesTsDecryptor
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
 import java.net.InetAddress
@@ -27,7 +31,11 @@ class CastOriginProtectionTest {
     private val key = ByteArray(16) { index -> (index * 7 + 1).toByte() }
     private val kid = ByteArray(16) { index -> (0xA0 + index).toByte() }
     private val iv = ByteArray(8) { index -> (index + 1).toByte() }
+    private val kiv = ByteArray(16) { index -> (0x60 + index).toByte() }
     private val sample = ByteArray(32) { index -> (index * 3 + 5).toByte() }
+    private var sampleAesTsBytes: ByteArray = ByteArray(0)
+    private var sampleAesAdtsBytes: ByteArray = ByteArray(0)
+    private var identitySampleAesAdtsBytes: ByteArray = ByteArray(0)
 
     private lateinit var upstream: HttpServer
     private lateinit var origin: CastOriginServer
@@ -63,6 +71,14 @@ class CastOriginProtectionTest {
             path.endsWith(".mpd") -> manifest().toByteArray()
             path.endsWith("protected.m3u8") -> protectedHls().toByteArray()
             path.endsWith("widevine.m3u8") -> widevineHls().toByteArray()
+            path.endsWith("sampleaes-master.m3u8") -> sampleAesMasterHls().toByteArray()
+            path.endsWith("sampleaes-video.m3u8") -> sampleAesVideoHls().toByteArray()
+            path.endsWith("sampleaes-audio.m3u8") -> sampleAesAudioHls().toByteArray()
+            path.endsWith("sampleaes-identity.m3u8") -> identitySampleAesHls().toByteArray()
+            path.endsWith("sampleaes.key") -> key
+            path.endsWith("sampleaes-v.ts") -> sampleAesTsBytes
+            path.endsWith("sampleaes-a.aac") -> sampleAesAdtsBytes
+            path.endsWith("identity-a-50.aac") -> identitySampleAesAdtsBytes
             path.endsWith("segment.init") -> protectedInit()
             path.endsWith(".m4s") -> encryptedSegment()
             else -> ByteArray(0)
@@ -70,6 +86,8 @@ class CastOriginProtectionTest {
         val ct = when {
             path.endsWith(".m3u8") -> "application/vnd.apple.mpegurl"
             path.endsWith(".mpd") -> "application/dash+xml"
+            path.endsWith(".ts") -> "video/MP2T"
+            path.endsWith(".aac") -> "audio/aac"
             else -> "video/mp4"
         }
         exchange.responseHeaders.add("Content-Type", ct)
@@ -183,6 +201,156 @@ class CastOriginProtectionTest {
         assertTrue(hlsInspection.drmProtected)
         assertEquals("Widevine", hlsInspection.drmLabel)
     }
+
+    @Test
+    fun fairPlaySampleAesTsAndAdtsHlsDecryptsForCastWhenKivIsSupplied() {
+        val clearFrame = byteArrayOf(0, 0, 0, 1, 9, 12, 1) +
+            byteArrayOf(0, 0, 0, 1, 5) + ByteArray(400) { (it * 5 + 3).toByte() }
+        val encryptedPes = SampleAesTestTs.pesBytes(
+            0xE0,
+            SampleAesTestCrypto.encryptAnnexB(clearFrame, key, kiv),
+            pts = 90_000L,
+            bounded = false,
+        )
+        val packetSink = java.io.ByteArrayOutputStream()
+        SampleAesTestTs.packetize(SampleAesTestTs.VIDEO_PID, encryptedPes).forEach(packetSink::write)
+        sampleAesTsBytes = SampleAesTestTs.patAndPmt(0xDB, "zavc") + packetSink.toByteArray()
+        val expectedTs = SampleAesTsDecryptor.decrypt(sampleAesTsBytes, key, kiv)
+
+        val clearAudio = SampleAesTestCrypto.id3Tag(24) +
+            SampleAesTestCrypto.adtsFrame(payloadSize = 200, seed = 7)
+        sampleAesAdtsBytes = SampleAesTestCrypto.encryptAdts(clearAudio, key, kiv)
+
+        val castOrigin = CastOrigin(client, { }, "127.0.0.1")
+        val masterUrl = "http://127.0.0.1:${upstream.address.port}/sampleaes-master.m3u8"
+        val missingKivInspection = kotlinx.coroutines.runBlocking {
+            castOrigin.inspect(
+                kind = CastOriginKind.HLS,
+                url = masterUrl,
+                manifestHeaders = emptyMap(),
+                segmentHeaders = emptyMap(),
+                clearKeys = listOf(ClearKey(kid, key)),
+                sampleAesKiv = null,
+            )
+        }
+        assertTrue(missingKivInspection.drmProtected)
+        assertEquals("FairPlay", missingKivInspection.drmLabel)
+
+        val validInspection = kotlinx.coroutines.runBlocking {
+            castOrigin.inspect(
+                kind = CastOriginKind.HLS,
+                url = masterUrl,
+                manifestHeaders = emptyMap(),
+                segmentHeaders = emptyMap(),
+                clearKeys = listOf(ClearKey(kid, key)),
+                sampleAesKiv = kiv,
+            )
+        }
+        assertFalse(validInspection.drmProtected)
+        assertTrue(validInspection.reachable)
+
+        val id = origin.registerHls(
+            CastOriginServer.Source(
+                masterUrl,
+                emptyMap(),
+                emptyMap(),
+                clearKeys = listOf(ClearKey(kid, key)),
+                sampleAesKiv = kiv,
+            ),
+        )
+        val base = "http://127.0.0.1:${origin.port}"
+        val (masterStatus, master) = get("$base/hls/$id")
+        assertEquals(200, masterStatus)
+        assertFalse(master.contains("EXT-X-SESSION-KEY"))
+
+        val videoPlaylistPath = master.lineSequence().map { it.trim() }.first { it.startsWith("/hls/") }
+        val (videoStatus, videoPl) = get("$base$videoPlaylistPath")
+        assertEquals(200, videoStatus)
+        assertFalse(videoPl.contains("SAMPLE-AES"))
+        val videoSegPath = videoPl.lineSequence().map { it.trim() }.first { it.startsWith("/blob/") }
+        val decryptedTs = getBytes("$base$videoSegPath").second
+        assertArrayEquals(expectedTs, decryptedTs)
+        assertEquals(0x1B, SampleAesTestTs.readStreamType(decryptedTs, SampleAesTestTs.PMT_PID))
+
+        val audioPlaylistPath = master.substringAfter("URI=\"").substringBefore("\"")
+        val (audioStatus, audioPl) = get("$base$audioPlaylistPath")
+        assertEquals(200, audioStatus)
+        assertFalse(audioPl.contains("SAMPLE-AES"))
+        val audioSegPath = audioPl.lineSequence().map { it.trim() }.first { it.startsWith("/blob/") }
+        val decryptedAudio = getBytes("$base$audioSegPath").second
+        assertArrayEquals(clearAudio, decryptedAudio)
+    }
+
+    @Test
+    fun identitySampleAesHlsFetchesKeyAndDecryptsWithMediaSequenceIv() {
+        val clearAudio = SampleAesTestCrypto.id3Tag(16) +
+            SampleAesTestCrypto.adtsFrame(payloadSize = 190, seed = 11)
+        identitySampleAesAdtsBytes = SampleAesTestCrypto.encryptAdts(
+            clearAudio,
+            key,
+            SampleAesKeys.sequenceIv(50L),
+        )
+
+        val castOrigin = CastOrigin(client, { }, "127.0.0.1")
+        val url = "http://127.0.0.1:${upstream.address.port}/sampleaes-identity.m3u8"
+        val inspection = kotlinx.coroutines.runBlocking {
+            castOrigin.inspect(
+                kind = CastOriginKind.HLS,
+                url = url,
+                manifestHeaders = emptyMap(),
+                segmentHeaders = emptyMap(),
+            )
+        }
+        assertFalse(inspection.drmProtected)
+        assertTrue(inspection.reachable)
+
+        val id = origin.registerHls(CastOriginServer.Source(url, emptyMap(), emptyMap()))
+        val base = "http://127.0.0.1:${origin.port}"
+        val (status, playlist) = get("$base/hls/$id")
+        assertEquals(200, status)
+        assertFalse(playlist.contains("SAMPLE-AES"))
+        val segPath = playlist.lineSequence().map { it.trim() }.first { it.startsWith("/blob/") }
+        assertArrayEquals(clearAudio, getBytes("$base$segPath").second)
+    }
+
+    private fun sampleAesMasterHls(): String = """
+        #EXTM3U
+        #EXT-X-VERSION:5
+        #EXT-X-SESSION-KEY:METHOD=SAMPLE-AES,URI="skd://a0a1a2a3a4a5a6a7a8a9aaabacadaeaf",KEYFORMAT="com.apple.streamingkeydelivery"
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a1",NAME="English",DEFAULT=YES,URI="sampleaes-audio.m3u8"
+        #EXT-X-STREAM-INF:BANDWIDTH=1200000,AUDIO="a1"
+        sampleaes-video.m3u8
+    """.trimIndent()
+
+    private fun sampleAesVideoHls(): String = """
+        #EXTM3U
+        #EXT-X-VERSION:5
+        #EXT-X-TARGETDURATION:4
+        #EXT-X-MEDIA-SEQUENCE:100
+        #EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://a0a1a2a3a4a5a6a7a8a9aaabacadaeaf",KEYFORMAT="com.apple.streamingkeydelivery"
+        #EXTINF:3.840,
+        sampleaes-v.ts
+    """.trimIndent()
+
+    private fun sampleAesAudioHls(): String = """
+        #EXTM3U
+        #EXT-X-VERSION:5
+        #EXT-X-TARGETDURATION:4
+        #EXT-X-MEDIA-SEQUENCE:100
+        #EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://a0a1a2a3a4a5a6a7a8a9aaabacadaeaf",KEYFORMAT="com.apple.streamingkeydelivery"
+        #EXTINF:3.840,
+        sampleaes-a.aac
+    """.trimIndent()
+
+    private fun identitySampleAesHls(): String = """
+        #EXTM3U
+        #EXT-X-VERSION:5
+        #EXT-X-TARGETDURATION:4
+        #EXT-X-MEDIA-SEQUENCE:50
+        #EXT-X-KEY:METHOD=SAMPLE-AES,URI="sampleaes.key"
+        #EXTINF:4.000,
+        identity-a-50.aac
+    """.trimIndent()
 
     private fun protectedHls(): String = """
         #EXTM3U

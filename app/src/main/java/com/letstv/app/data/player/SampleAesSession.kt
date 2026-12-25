@@ -262,18 +262,6 @@ internal class SampleAesSession(
         return normalizeKeyBytes(bytes)
     }
 
-    private fun normalizeKeyBytes(bytes: ByteArray): ByteArray? {
-        if (bytes.size == 16) return bytes
-        val text = String(bytes, Charsets.US_ASCII).trim()
-        if (text.length == 32 || text.length == 64) {
-            ClearKeys.hexToBytes(text)?.let { decoded ->
-                if (decoded.size == 16 || decoded.size == 32) return decoded.copyOfRange(0, 16)
-            }
-        }
-        if (bytes.size > 16) return bytes.copyOfRange(0, 16)
-        return null
-    }
-
     private fun protectionForInit(init: ByteArray, active: ActiveKey): CencDecryptor.Protection? {
         val scheme = CencDecryptor.initScheme(init) ?: CencDecryptor.Scheme.CBCS
         val kid = CencDecryptor.defaultKeyId(init) ?: active.kid ?: ByteArray(16)
@@ -313,26 +301,8 @@ internal class SampleAesSession(
         }
         val key = resource.key
         val iv = resource.iv
-        if (key == null || iv == null || key.size != 16 || iv.size != 16) return raw
-        return when (sniffMediaKind(raw)) {
-            MediaKind.TS -> SampleAesTsDecryptor.decrypt(raw, key, iv)
-            MediaKind.ADTS -> SampleAesAdtsDecryptor.decrypt(raw, key, iv)
-            null -> raw
-        }
-    }
-
-    private fun sniffMediaKind(data: ByteArray): MediaKind? {
-        if (data.size >= 188 && (data[0].toInt() and 0xFF) == 0x47 && data.size % 188 == 0) {
-            if (data.size == 188 || (data[188].toInt() and 0xFF) == 0x47) return MediaKind.TS
-        }
-        val offset = SampleAesAdtsDecryptor.skipId3(data, 0)
-        if (offset + 1 < data.size &&
-            (data[offset].toInt() and 0xFF) == 0xFF &&
-            (data[offset + 1].toInt() and 0xF6) == 0xF0
-        ) {
-            return MediaKind.ADTS
-        }
-        return null
+        if (key == null || iv == null) return raw
+        return decryptSegment(raw, key, iv)
     }
 
     // ------------------------------------------------------------------ resource registry
@@ -430,13 +400,48 @@ internal class SampleAesSession(
         return output.toByteArray()
     }
 
-    private companion object {
+    internal companion object {
         const val MAX_RESOURCES = 8192
         const val MAX_DEDUPE = 16_384
         const val MAX_MANIFEST_BYTES = 8 * 1024 * 1024
         const val MAX_MEDIA_BYTES = 64 * 1024 * 1024
         const val MAX_KEY_BYTES = 4 * 1024
         val uriAttribute = Regex("""(URI=")([^"]*)(")""", RegexOption.IGNORE_CASE)
+
+        fun normalizeKeyBytes(bytes: ByteArray): ByteArray? {
+            if (bytes.size == 16) return bytes
+            val text = String(bytes, Charsets.US_ASCII).trim()
+            if (text.length == 32 || text.length == 64) {
+                ClearKeys.hexToBytes(text)?.let { decoded ->
+                    if (decoded.size == 16 || decoded.size == 32) return decoded.copyOfRange(0, 16)
+                }
+            }
+            if (bytes.size > 16) return bytes.copyOfRange(0, 16)
+            return null
+        }
+
+        fun decryptSegment(raw: ByteArray, key: ByteArray, iv: ByteArray): ByteArray {
+            if (key.size != 16 || iv.size != 16 || raw.isEmpty()) return raw
+            return when (sniffMediaKind(raw)) {
+                MediaKind.TS -> SampleAesTsDecryptor.decrypt(raw, key, iv)
+                MediaKind.ADTS -> SampleAesAdtsDecryptor.decrypt(raw, key, iv)
+                null -> raw
+            }
+        }
+
+        private fun sniffMediaKind(data: ByteArray): MediaKind? {
+            if (data.size >= 188 && (data[0].toInt() and 0xFF) == 0x47 && data.size % 188 == 0) {
+                if (data.size == 188 || (data[188].toInt() and 0xFF) == 0x47) return MediaKind.TS
+            }
+            val offset = SampleAesAdtsDecryptor.skipId3(data, 0)
+            if (offset + 1 < data.size &&
+                (data[offset].toInt() and 0xFF) == 0xFF &&
+                (data[offset + 1].toInt() and 0xF6) == 0xF0
+            ) {
+                return MediaKind.ADTS
+            }
+            return null
+        }
     }
 }
 

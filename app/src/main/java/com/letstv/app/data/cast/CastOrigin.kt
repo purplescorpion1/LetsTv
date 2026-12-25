@@ -2,6 +2,10 @@ package com.letstv.app.data.cast
 
 import com.letstv.app.data.player.ClearKey
 import com.letstv.app.data.player.ClearKeys
+import com.letstv.app.data.player.HlsAttributes
+import com.letstv.app.data.player.SampleAesKeyMaterial
+import com.letstv.app.data.player.SampleAesKeys
+import com.letstv.app.data.player.SampleAesTag
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.NetworkInterface
@@ -98,10 +102,11 @@ class CastOrigin(
         manifestHeaders: Map<String, String>,
         segmentHeaders: Map<String, String>,
         clearKeys: List<ClearKey> = emptyList(),
+        sampleAesKiv: ByteArray? = null,
     ): String? {
         val instance = server ?: return null
         val base = baseUrl ?: return null
-        val source = CastOriginServer.Source(url, manifestHeaders, segmentHeaders, clearKeys)
+        val source = CastOriginServer.Source(url, manifestHeaders, segmentHeaders, clearKeys, sampleAesKiv)
         return when (kind) {
             CastOriginKind.DASH -> "$base/dash/${instance.registerDash(source)}"
             CastOriginKind.HLS -> "$base/hls/${instance.registerHls(source)}"
@@ -174,12 +179,13 @@ class CastOrigin(
         segmentHeaders: Map<String, String>,
         clearKeys: List<ClearKey> = emptyList(),
         relayedUrl: String? = null,
+        sampleAesKiv: ByteArray? = null,
     ): CastOriginInspection = withContext(Dispatchers.IO) {
         if (kind == CastOriginKind.MPEGTS) {
             return@withContext inspectTs(relayedUrl)
         }
         if (kind == CastOriginKind.HLS) {
-            return@withContext inspectHls(url, manifestHeaders, clearKeys)
+            return@withContext inspectHls(url, manifestHeaders, clearKeys, sampleAesKiv)
         }
         if (kind != CastOriginKind.DASH) return@withContext CastOriginInspection(false, null, true)
         val xml = fetchManifest(url, manifestHeaders) ?: return@withContext CastOriginInspection(
@@ -236,6 +242,7 @@ class CastOrigin(
         url: String,
         manifestHeaders: Map<String, String>,
         clearKeys: List<ClearKey>,
+        sampleAesKiv: ByteArray?,
     ): CastOriginInspection {
         var sniff = sniffManifestOrMedia(url, manifestHeaders)
         if (sniff.conflict && onReleaseLocalStream != null) {
@@ -255,29 +262,67 @@ class CastOrigin(
         }
         val body = sniff.body ?: return CastOriginInspection(false, null, false)
         val firstChild = firstHlsVariant(body, url)
-        val playlists = listOfNotNull(body, firstChild?.let { fetchManifest(it, manifestHeaders) })
-        var hasMap = false
+        val firstAudio = firstHlsAudio(body, url)
+        val childPlaylists = listOfNotNull(
+            firstChild?.let { fetchManifest(it, manifestHeaders) },
+            firstAudio?.takeIf { it != firstChild }?.let { fetchManifest(it, manifestHeaders) },
+        )
+        val playlistsToInspect = childPlaylists.ifEmpty { listOf(body) }
+        val material = if (clearKeys.isNotEmpty() || sampleAesKiv != null) {
+            SampleAesKeyMaterial(clearKeys, sampleAesKiv)
+        } else {
+            null
+        }
         var unsupportedDrm: String? = null
-        playlists.forEach { playlist ->
+        playlistsToInspect.forEach { playlist ->
+            val hasMap = playlist.lineSequence().any { it.trim().startsWith("#EXT-X-MAP", ignoreCase = true) }
             playlist.lineSequence().forEach { raw ->
                 val line = raw.trim()
-                if (line.startsWith("#EXT-X-MAP", ignoreCase = true)) {
-                    hasMap = true
-                } else if (line.startsWith("#EXT-X-KEY", ignoreCase = true) ||
+                if (line.startsWith("#EXT-X-KEY", ignoreCase = true) ||
                     line.startsWith("#EXT-X-SESSION-KEY", ignoreCase = true)
                 ) {
-                    val method = hlsAttr(line, "METHOD")?.uppercase()
-                    if (method != null && method != "NONE" && method != "AES-128") {
-                        unsupportedDrm = unsupportedDrm ?: hlsDrmLabel(line)
+                    val attrs = HlsAttributes.of(line)
+                    val method = attrs["METHOD"]?.uppercase()
+                    if (method == null || method == "NONE" || method == "AES-128") return@forEach
+                    val label = hlsDrmLabel(line)
+                    if (label == "Widevine" || label == "PlayReady") {
+                        unsupportedDrm = unsupportedDrm ?: label
+                        return@forEach
                     }
+                    if (hasMap && clearKeys.isNotEmpty()) {
+                        return@forEach
+                    }
+                    val keyFormat = attrs["KEYFORMAT"]
+                    val uri = attrs["URI"]
+                    val iv = attrs["IV"]
+                    if (SampleAesKeys.isSampleAesMethod(method) ||
+                        SampleAesKeys.isFairPlayKeyFormat(keyFormat, uri)
+                    ) {
+                        val tag = SampleAesTag(method, keyFormat, uri, iv, hasMap)
+                        if (SampleAesKeys.canDecrypt(tag, material)) {
+                            return@forEach
+                        }
+                    }
+                    unsupportedDrm = unsupportedDrm ?: label
                 }
             }
         }
         val drm = unsupportedDrm ?: return CastOriginInspection(false, null, true)
-        if (hasMap && clearKeys.isNotEmpty()) {
-            return CastOriginInspection(false, null, true)
-        }
         return CastOriginInspection(true, drm, true)
+    }
+
+    private fun firstHlsAudio(playlist: String, baseUrl: String): String? {
+        playlist.lineSequence().forEach { raw ->
+            val line = raw.trim()
+            if (line.startsWith("#EXT-X-MEDIA:", ignoreCase = true)) {
+                val attrs = HlsAttributes.of(line)
+                if (attrs["TYPE"]?.equals("AUDIO", ignoreCase = true) == true) {
+                    val uri = attrs["URI"]?.trim()?.takeIf { it.isNotEmpty() }
+                    if (uri != null) return DashPlanner.resolveUrl(baseUrl, uri)
+                }
+            }
+        }
+        return null
     }
 
     private fun firstHlsVariant(playlist: String, baseUrl: String): String? {
@@ -509,6 +554,7 @@ object CastSourcePlanner {
         segmentHeaders: Map<String, String>,
         origin: CastOrigin?,
         clearKeys: List<ClearKey> = emptyList(),
+        sampleAesKiv: ByteArray? = null,
     ): CastSourcePlan {
         val normalized = mimeType?.trim()?.lowercase()
         val path = url.substringBefore('?').substringBefore('#').lowercase()
@@ -525,6 +571,7 @@ object CastSourcePlanner {
                 manifestHeaders,
                 segmentHeaders,
                 clearKeys,
+                sampleAesKiv,
             )
             return if (relayed != null) {
                 CastSourcePlan.Relayed(relayed, CastOriginKind.DASH)
@@ -544,6 +591,7 @@ object CastSourcePlanner {
                 manifestHeaders,
                 segmentHeaders,
                 clearKeys,
+                sampleAesKiv,
             )
             return if (relayed != null) {
                 CastSourcePlan.Relayed(relayed, CastOriginKind.MPEGTS)
@@ -552,13 +600,15 @@ object CastSourcePlanner {
             }
         }
 
-        if (manifestHeaders.isNotEmpty() || segmentHeaders.isNotEmpty() || clearKeys.isNotEmpty()) {
+        if (manifestHeaders.isNotEmpty() || segmentHeaders.isNotEmpty() ||
+            clearKeys.isNotEmpty() || sampleAesKiv != null
+        ) {
             val kind = if (detected == null || detected == "application/x-mpegURL" || path.endsWith(".m3u8") || path.endsWith(".m3u")) {
                 CastOriginKind.HLS
             } else {
                 CastOriginKind.BYTES
             }
-            val relayed = origin?.publish(kind, url, manifestHeaders, segmentHeaders, clearKeys)
+            val relayed = origin?.publish(kind, url, manifestHeaders, segmentHeaders, clearKeys, sampleAesKiv)
             if (relayed != null) return CastSourcePlan.Relayed(relayed, kind)
         }
         return CastSourcePlan.Direct(url)

@@ -483,6 +483,7 @@ class CastController(
             segmentHeaders = effectiveRequest.segmentHeaders,
             origin = origin,
             clearKeys = effectiveRequest.clearKeys,
+            sampleAesKiv = effectiveRequest.sampleAesKiv,
         )
         if (plan is CastSourcePlan.Rejected) {
             return PlannedRequest(effectiveRequest, plan)
@@ -495,6 +496,7 @@ class CastController(
                 segmentHeaders = effectiveRequest.segmentHeaders,
                 clearKeys = effectiveRequest.clearKeys,
                 relayedUrl = plan.url,
+                sampleAesKiv = effectiveRequest.sampleAesKiv,
             )
             if (inspection.drmProtected) {
                 Log.w(TAG, "origin: ${effectiveRequest.url} is ${inspection.drmLabel ?: "DRM"}-protected")
@@ -514,6 +516,7 @@ class CastController(
                     effectiveRequest.manifestHeaders,
                     effectiveRequest.segmentHeaders,
                     effectiveRequest.clearKeys,
+                    effectiveRequest.sampleAesKiv,
                 ) ?: plan.url
             } else {
                 plan.url
@@ -526,6 +529,7 @@ class CastController(
                     segmentHeaders = effectiveRequest.segmentHeaders,
                     clearKeys = effectiveRequest.clearKeys,
                     relayedUrl = finalUrl,
+                    sampleAesKiv = effectiveRequest.sampleAesKiv,
                 )
             }
             val liveRequest = if (finalKind == CastOriginKind.MPEGTS) {
@@ -791,6 +795,7 @@ class CastController(
             segmentHeaders = request.segmentHeaders,
             origin = origin,
             clearKeys = request.clearKeys,
+            sampleAesKiv = request.sampleAesKiv,
         )
         if (plan is CastSourcePlan.Relayed) {
             Log.i(TAG, "origin: retrying ${request.url} through ${plan.url}")
@@ -809,6 +814,7 @@ class CastController(
                 request.manifestHeaders,
                 request.segmentHeaders,
                 request.clearKeys,
+                request.sampleAesKiv,
             )
             if (relayed != null) {
                 Log.i(TAG, "origin: relaying direct ${request.url} through $relayed")
