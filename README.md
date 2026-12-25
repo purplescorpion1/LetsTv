@@ -18,7 +18,7 @@ Install APK on android mobile device (enable install from unknown sources in you
 - EPG via XMLTV (.xml or .gz gzip-compressed)
 - ExoPlayer playback: HLS, DASH, SmoothStreaming, RTSP, and progressive media
 - DRM: Widevine and ClearKey (license URL from playlist)
-- Software SAMPLE-AES decryption for HLS (`license_type=clearkey`/`fairplay` with a static `license_key=kid:key`, `kid:key:iv`, or 32-byte `key||iv` presentation key): MPEG-TS H.264/AAC, packed ADTS audio, and fMP4 cbcs — including FairPlay `skd://` key ids mapped onto the supplied static key (TS FairPlay also needs its licence IV, supplied as KIV or an `IV=` attribute)
+- Software SAMPLE-AES decryption for Apple FairPlay-keyformat HLS: MPEG-TS H.264/ADTS, packed ADTS audio, and fMP4 cbcs, keyed from a static `license_key` — see [Protected HLS (Apple FairPlay / SAMPLE-AES)](#protected-hls-apple-fairplay--sample-aes)
 - Adaptive-manifest MIME detection for extension-less streams
 - Protected-HLS companion discovery for incompatible SAMPLE-AES/FairPlay manifests
 - FFmpeg software-decoder fallback for audio, video, and bitmap subtitles
@@ -27,6 +27,50 @@ Install APK on android mobile device (enable install from unknown sources in you
 - Dark phone UI (Jetpack Compose Material 3)
 - Backup and Restore app settings to/from exported file
 - Cast support for non drm streams and limited support for clearkey streams
+
+## Protected HLS (Apple FairPlay / SAMPLE-AES)
+
+Android has no Apple FairPlay CDM, so a FairPlay licence exchange cannot run in the app. What LetsTv can do is decrypt **Apple SAMPLE-AES** in software when the playlist supplies the raw key material — the shape used by IPTV lists that pair `METHOD=SAMPLE-AES` / `KEYFORMAT="com.apple.streamingkeydelivery"` (`skd://…`) with a Kodi `license_key`.
+
+### What is handled
+
+| HLS media shape | Support |
+| --- | --- |
+| `METHOD=SAMPLE-AES` MPEG-TS — H.264 NAL units (type 1/5), including Unified Streaming private `zavc` video streams | Decrypted and repacketised, PTS/DTS and continuity preserved; PMT types normalised for Media3 |
+| `METHOD=SAMPLE-AES` MPEG-TS with ADTS audio in the transport stream | Decrypted |
+| `METHOD=SAMPLE-AES` packed ADTS `.aac` audio renditions (ID3-timestamped) | Decrypted in place, ID3 prefix preserved |
+| `METHOD=SAMPLE-AES` fMP4 / CMAF HLS (`#EXT-X-MAP`, cbcs) | Decrypted via the existing cbcs sample decrypter |
+| `METHOD=AES-128` full-segment encryption | Handled natively by Media3, untouched |
+| Widevine / PlayReady / `SAMPLE-AES-CTR` | Not software-decrypted |
+
+Master playlists, audio/subtitle renditions, `#EXT-X-MAP` init segments, key URIs and live playlist reloads are all rewritten through an internal resource layer, so Media3 only ever sees clear playlists and clear segments. Live media playlists are re-fetched on each reload, keeping `#EXT-X-MEDIA-SEQUENCE` (and therefore the sequence-derived IV) in step with the segment window.
+
+### `license_key` formats
+
+Set `#KODIPROP:inputstream.adaptive.license_type=clearkey` (or `fairplay`) with one of:
+
+| Format | Meaning |
+| --- | --- |
+| `<kid>:<key>` | Content key for that KID. Works on its own for fMP4 cbcs, identity-key tags, and SAMPLE-AES with a playlist `IV=` attribute. |
+| `<kid>:<key>:<iv>` | Content key plus the KIV — needed for FairPlay `skd://` **MPEG-TS**, whose IV comes from the FairPlay licence response and not the playlist. |
+| `<kid>:<key><iv>` | 32-byte presentation key (first 16 bytes content key, last 16 bytes KIV) — the Unified Streaming FairPlay form. |
+
+- KIDs are matched against `skd://<uuid>` / `skd://…/<uuid>` URIs (hyphens accepted); a non-hex `skd://` asset id falls back to the single declared key.
+- If the key tag carries `IV=0x…` that value is used; otherwise the KIV, otherwise the media sequence number per RFC 8216.
+- `KEYFORMAT="identity"` tags fetch the key from their URI (relative, `http(s)://`, or `data:` base64/hex).
+- When the playlist is FairPlay TS with no IV anywhere, the app says so and tells you to supply the KIV instead of failing silently; with no usable static key it still tries the existing companion clear DASH/HLS discovery.
+
+### Example playlist entry
+
+```m3u
+#EXTINF:-1 tvg-name="Example Channel",Example Channel
+#KODIPROP:inputstream.adaptive.manifest_type=hls
+#KODIPROP:inputstream.adaptive.license_type=clearkey
+#KODIPROP:inputstream.adaptive.license_key=00112233445566778899aabbccddeeff:ffeeddccbbaa99887766554433221100:0f1e2d3c4b5a69788796a5b4c3d2e1f0
+https://stream.example/channel/master.m3u8
+```
+
+Software SAMPLE-AES decryption applies to local playback; casting still uses the existing non-DRM/ClearKey paths.
 
 ## Toolchain (pinned)
 - Gradle 9.9.4
