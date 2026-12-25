@@ -26,7 +26,7 @@ Install APK on android mobile device (enable install from unknown sources in you
 - Atomic JSON-backed playlists/channels/EPG storage
 - Dark phone UI (Jetpack Compose Material 3)
 - Backup and Restore app settings to/from exported file
-- Cast support for non drm streams and limited support for clearkey streams
+- Cast support for majority of stream types
 
 ## Protected HLS (Apple FairPlay / SAMPLE-AES)
 
@@ -69,8 +69,6 @@ Set `#KODIPROP:inputstream.adaptive.license_type=clearkey` (or `fairplay`) with 
 #KODIPROP:inputstream.adaptive.license_key=00112233445566778899aabbccddeeff:ffeeddccbbaa99887766554433221100:0f1e2d3c4b5a69788796a5b4c3d2e1f0
 https://stream.example/channel/master.m3u8
 ```
-
-Software SAMPLE-AES decryption applies to local playback; casting still uses the existing non-DRM/ClearKey paths.
 
 ## Toolchain (pinned)
 - Gradle 9.9.4
