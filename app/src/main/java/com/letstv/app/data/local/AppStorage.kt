@@ -5,6 +5,7 @@ import com.letstv.app.data.model.Channel
 import com.letstv.app.data.model.EpgSource
 import com.letstv.app.data.model.Playlist
 import com.letstv.app.data.model.Program
+import com.letstv.app.data.model.RecordingTask
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -412,6 +413,26 @@ object AppStorage {
             }
         }
         builder.write(programsIndexFile(sourceId), file.length())
+    }
+
+    // ---------------------------------------------------------------- recordings
+    // Scheduled and finished recordings live next to the library so a background alarm or boot
+    // receiver can pick them up without any screen having loaded first.
+
+    private val recordingsFile: File get() = File(rootDir, "recordings.json")
+
+    @Synchronized
+    fun loadRecordings(): List<RecordingTask> {
+        val file = recordingsFile
+        if (!file.exists()) return emptyList()
+        return runCatching {
+            JsonCodec.recordingsFromJson(JSONArray(file.readText()))
+        }.getOrElse { emptyList() }
+    }
+
+    @Synchronized
+    fun saveRecordings(list: List<RecordingTask>) {
+        write(recordingsFile, JsonCodec.recordingsToJson(list).toString())
     }
 
     data class LibrarySnapshot(

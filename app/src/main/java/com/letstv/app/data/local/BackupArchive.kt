@@ -205,10 +205,13 @@ object BackupArchive {
         put("channelCount", payload.totalChannelCount)
     }
 
-    private fun preferencesToJson(prefs: PlayerSettingsSnapshot): JSONObject = JSONObject().apply {
+    fun preferencesToJson(prefs: PlayerSettingsSnapshot): JSONObject = JSONObject().apply {
         put("subtitlesEnabled", prefs.subtitlesEnabled)
         put("preferredSubtitleLanguage", prefs.preferredSubtitleLanguage ?: JSONObject.NULL)
         put("preferredSubtitleLabel", prefs.preferredSubtitleLabel ?: JSONObject.NULL)
+        put("recordingPadBeforeMinutes", prefs.recordingPadBeforeMinutes)
+        put("recordingPadAfterMinutes", prefs.recordingPadAfterMinutes)
+        put("recordingLocationUri", prefs.recordingLocationUri ?: JSONObject.NULL)
     }
 
     private fun preferencesFromJson(json: JSONObject): PlayerSettingsSnapshot = PlayerSettingsSnapshot(
@@ -217,6 +220,12 @@ object BackupArchive {
             .takeIf { !json.isNull("preferredSubtitleLanguage") && it.isNotBlank() },
         preferredSubtitleLabel = json.optString("preferredSubtitleLabel", "")
             .takeIf { !json.isNull("preferredSubtitleLabel") && it.isNotBlank() },
+        recordingPadBeforeMinutes = json.optInt("recordingPadBeforeMinutes", RecordingPreferences.DEFAULT_PAD_MINUTES)
+            .coerceIn(RecordingPreferences.MIN_PAD_MINUTES, RecordingPreferences.MAX_PAD_MINUTES),
+        recordingPadAfterMinutes = json.optInt("recordingPadAfterMinutes", RecordingPreferences.DEFAULT_PAD_MINUTES)
+            .coerceIn(RecordingPreferences.MIN_PAD_MINUTES, RecordingPreferences.MAX_PAD_MINUTES),
+        recordingLocationUri = json.optString("recordingLocationUri", "")
+            .takeIf { !json.isNull("recordingLocationUri") && it.isNotBlank() },
     )
 }
 
@@ -224,6 +233,7 @@ class BackupManager(
     private val context: Context,
     private val epg: EpgRepository,
     private val playerPreferences: PlayerPreferences,
+    private val recordingPreferences: RecordingPreferences,
 ) {
 
     suspend fun exportBackup(uri: Uri): BackupPayload = withContext(Dispatchers.IO) {
@@ -232,7 +242,11 @@ class BackupManager(
             createdAt = System.currentTimeMillis(),
             appVersionName = BuildConfig.VERSION_NAME,
             appVersionCode = BuildConfig.VERSION_CODE,
-            preferences = playerPreferences.snapshot(),
+            preferences = playerPreferences.snapshot().copy(
+                recordingPadBeforeMinutes = recordingPreferences.padBeforeMinutes,
+                recordingPadAfterMinutes = recordingPreferences.padAfterMinutes,
+                recordingLocationUri = recordingPreferences.locationUri,
+            ),
             playlists = library.playlists,
             channelsByPlaylist = library.channelsByPlaylist,
             epgSources = library.epgSources,
@@ -263,6 +277,9 @@ class BackupManager(
             ),
         )
         playerPreferences.restore(payload.preferences)
+        recordingPreferences.padBeforeMinutes = payload.preferences.recordingPadBeforeMinutes
+        recordingPreferences.padAfterMinutes = payload.preferences.recordingPadAfterMinutes
+        recordingPreferences.locationUri = payload.preferences.recordingLocationUri
         epg.notifyLibraryChanged()
     }
 }

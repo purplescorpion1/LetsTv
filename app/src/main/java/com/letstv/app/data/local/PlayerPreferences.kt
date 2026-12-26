@@ -2,11 +2,14 @@ package com.letstv.app.data.local
 
 import android.content.Context
 
-/** Snapshot of all persisted player preferences for backup and restore. */
+/** Snapshot of all persisted player and recording preferences for backup and restore. */
 data class PlayerSettingsSnapshot(
     val subtitlesEnabled: Boolean = false,
     val preferredSubtitleLanguage: String? = null,
     val preferredSubtitleLabel: String? = null,
+    val recordingPadBeforeMinutes: Int = 2,
+    val recordingPadAfterMinutes: Int = 2,
+    val recordingLocationUri: String? = null,
 )
 
 /**

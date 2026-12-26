@@ -7,6 +7,8 @@ import com.letstv.app.data.model.Playlist
 import com.letstv.app.data.model.PlaylistKind
 import com.letstv.app.data.model.PlaylistOrder
 import com.letstv.app.data.model.Program
+import com.letstv.app.data.model.RecordingStatus
+import com.letstv.app.data.model.RecordingTask
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -194,6 +196,54 @@ internal object JsonCodec {
 
     fun programsFromJson(a: JSONArray): List<Program> =
         (0 until a.length()).mapNotNull { i -> a.optJSONObject(i)?.let(::programFromJson) }
+
+    fun recordingToJson(r: RecordingTask): JSONObject = JSONObject().apply {
+        put("id", r.id)
+        put("playlistId", r.playlistId)
+        put("channel", channelToJson(r.channel))
+        put("title", r.title)
+        put("programTitle", r.programTitle ?: JSONObject.NULL)
+        put("programStartAt", r.programStartAt ?: JSONObject.NULL)
+        put("startAt", r.startAt)
+        put("stopAt", r.stopAt)
+        put("createdAt", r.createdAt)
+        put("status", r.status.name)
+        put("fileName", r.fileName ?: JSONObject.NULL)
+        put("fileUri", r.fileUri ?: JSONObject.NULL)
+        put("bytesWritten", r.bytesWritten)
+        put("error", r.error ?: JSONObject.NULL)
+        put("completedAt", r.completedAt)
+    }
+
+    fun recordingFromJson(o: JSONObject): RecordingTask? {
+        val channel = o.optJSONObject("channel")?.let { channelJson ->
+            runCatching { channelFromJson(channelJson) }.getOrNull()
+        } ?: return null
+        return RecordingTask(
+            id = o.optString("id"),
+            playlistId = o.optString("playlistId"),
+            channel = channel,
+            title = o.optString("title"),
+            programTitle = o.optNullableString("programTitle"),
+            programStartAt = if (o.has("programStartAt") && !o.isNull("programStartAt")) o.optLong("programStartAt") else null,
+            startAt = o.optLong("startAt", 0L),
+            stopAt = o.optLong("stopAt", 0L),
+            createdAt = o.optLong("createdAt", 0L),
+            status = RecordingStatus.entries.firstOrNull { it.name == o.optString("status") }
+                ?: RecordingStatus.SCHEDULED,
+            fileName = o.optNullableString("fileName"),
+            fileUri = o.optNullableString("fileUri"),
+            bytesWritten = o.optLong("bytesWritten", 0L),
+            error = o.optNullableString("error"),
+            completedAt = o.optLong("completedAt", 0L),
+        )
+    }
+
+    fun recordingsToJson(list: List<RecordingTask>): JSONArray =
+        JSONArray().apply { list.forEach { put(recordingToJson(it)) } }
+
+    fun recordingsFromJson(a: JSONArray): List<RecordingTask> =
+        (0 until a.length()).mapNotNull { i -> a.optJSONObject(i)?.let(::recordingFromJson) }
 
     private fun JSONObject.optNullableString(key: String): String? {
         if (!has(key) || isNull(key)) return null

@@ -1,8 +1,10 @@
 package com.letstv.app.ui.screen
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -60,6 +62,8 @@ import com.letstv.app.data.model.Program
 import com.letstv.app.di.AppModule
 import com.letstv.app.ui.components.ChannelLogo
 import com.letstv.app.ui.components.EmptyState
+import com.letstv.app.ui.components.ManualRecordDialog
+import com.letstv.app.ui.components.RecordProgramDialog
 import com.letstv.app.ui.components.rememberRemoteBitmap
 import com.letstv.app.ui.theme.TvBackground
 import com.letstv.app.ui.theme.TvBlue
@@ -98,6 +102,8 @@ fun GuideScreen(
     var loading by remember { mutableStateOf(true) }
     var guideLoading by remember { mutableStateOf(true) }
     var userPicked by remember { mutableStateOf(false) }
+    var recordProgram by remember { mutableStateOf<Pair<Channel, Program>?>(null) }
+    var manualRecordChannel by remember { mutableStateOf<Channel?>(null) }
 
     val epgRevision by AppModule.epg.guideRevision.collectAsState()
     val refreshingEpgIds by AppModule.epg.refreshingSourceIds.collectAsState()
@@ -215,6 +221,11 @@ fun GuideScreen(
                     AppModule.playlists.setFavorite(playlistId, target.id, next)
                     channels = channels.map { if (it.id == target.id) it.copy(favorite = next) else it }
                 },
+                onLongPressProgram = {
+                    val channel = selectedChannel
+                    val program = heroProgram
+                    if (channel != null && program != null) recordProgram = channel to program
+                },
             )
 
             // Ruler: date/clock pinned to the channel column, half-hour marks scroll with the grid.
@@ -263,10 +274,32 @@ fun GuideScreen(
                             selectedChannelId = channel.id
                         },
                         onPlay = { onPlay(channel.id) },
+                        onLongPressProgram = { program -> recordProgram = channel to program },
                     )
                 }
             }
         }
+    }
+
+    recordProgram?.let { (channel, program) ->
+        RecordProgramDialog(
+            playlistId = playlistId,
+            channel = channel,
+            program = program,
+            onDismiss = { recordProgram = null },
+            onManualRecord = {
+                recordProgram = null
+                manualRecordChannel = channel
+            },
+        )
+    }
+
+    manualRecordChannel?.let { channel ->
+        ManualRecordDialog(
+            playlistId = playlistId,
+            channel = channel,
+            onDismiss = { manualRecordChannel = null },
+        )
     }
 }
 
@@ -296,6 +329,7 @@ private fun nowMarker(now: Long, windowStart: Long, showDot: Boolean) {
     )
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun HeroPanel(
     channel: Channel?,
@@ -303,6 +337,7 @@ private fun HeroPanel(
     now: Long,
     onPlay: () -> Unit,
     onToggleFavorite: () -> Unit,
+    onLongPressProgram: () -> Unit,
 ) {
     val artUrl = program?.icon ?: channel?.logoUrl
     val bitmap = rememberRemoteBitmap(artUrl)
@@ -310,7 +345,7 @@ private fun HeroPanel(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onPlay)
+            .combinedClickable(onClick = onPlay, onLongClick = onLongPressProgram)
             .padding(horizontal = 12.dp, vertical = 6.dp),
         verticalAlignment = Alignment.Top,
     ) {
@@ -440,6 +475,7 @@ private fun HeroPanel(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun GuideRow(
     channel: Channel,
@@ -450,6 +486,7 @@ private fun GuideRow(
     scrollState: androidx.compose.foundation.ScrollState,
     onSelect: () -> Unit,
     onPlay: () -> Unit,
+    onLongPressProgram: (Program) -> Unit,
 ) {
     Row(Modifier.fillMaxWidth().height(ROW_HEIGHT)) {
         Row(
@@ -528,7 +565,10 @@ private fun GuideRow(
                                 else -> TvSurface
                             },
                         )
-                        .clickable(onClick = onPlay)
+                        .combinedClickable(
+                            onClick = onPlay,
+                            onLongClick = { onLongPressProgram(program) },
+                        )
                         .padding(horizontal = 8.dp, vertical = 8.dp),
                     contentAlignment = Alignment.CenterStart,
                 ) {

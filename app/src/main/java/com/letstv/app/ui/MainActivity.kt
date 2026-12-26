@@ -19,6 +19,8 @@ import com.letstv.app.ui.screen.GuideScreen
 import com.letstv.app.ui.screen.HomeScreen
 import com.letstv.app.ui.screen.PlayerScreen
 import com.letstv.app.ui.screen.PlaylistDetailScreen
+import com.letstv.app.ui.screen.RecordingSettingsScreen
+import com.letstv.app.ui.screen.RecordingsScreen
 import com.letstv.app.ui.screen.SettingsScreen
 import com.letstv.app.ui.theme.LetsTvTheme
 
@@ -58,6 +60,8 @@ private object Routes {
     const val HOME = "home"
     const val ADD = "add"
     const val SETTINGS = "settings"
+    const val RECORDING_SETTINGS = "recording-settings"
+    const val RECORDINGS = "recordings"
     const val PLAYLIST = "playlist/{playlistId}"
     const val EPG = "epg/{playlistId}"
     const val GUIDE = "guide/{playlistId}"
@@ -144,7 +148,21 @@ fun LetsTvNavGraph() {
         }
 
         composable(Routes.SETTINGS) {
-            SettingsScreen(onBack = { nav.popBackStack() })
+            SettingsScreen(
+                onBack = { nav.popBackStack() },
+                onRecordingOptions = { nav.navigate(Routes.RECORDING_SETTINGS) },
+            )
+        }
+
+        composable(Routes.RECORDING_SETTINGS) {
+            RecordingSettingsScreen(
+                onBack = { nav.popBackStack() },
+                onShowRecordings = { nav.navigate(Routes.RECORDINGS) },
+            )
+        }
+
+        composable(Routes.RECORDINGS) {
+            RecordingsScreen(onBack = { nav.popBackStack() })
         }
     }
 }

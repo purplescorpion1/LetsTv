@@ -1,11 +1,13 @@
 package com.letstv.app.ui.screen
 
+import android.widget.Toast
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -56,6 +58,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -63,12 +66,17 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.letstv.app.data.model.Channel
 import com.letstv.app.data.model.Program
+import com.letstv.app.data.model.RecordingStatus
 import com.letstv.app.di.AppModule
 import com.letstv.app.ui.components.ChannelLogo
 import com.letstv.app.ui.components.EmptyState
 import com.letstv.app.ui.components.GroupChips
 import com.letstv.app.ui.components.LiveBadge
+import com.letstv.app.ui.components.ManualRecordDialog
+import com.letstv.app.ui.components.RecordProgramDialog
+import com.letstv.app.ui.components.findActiveManualTask
 import com.letstv.app.ui.theme.TvBackground
+import com.letstv.app.ui.theme.TvBlue
 import com.letstv.app.ui.theme.TvGreen
 import com.letstv.app.ui.theme.TvLive
 import com.letstv.app.ui.theme.TvSurface
@@ -109,6 +117,8 @@ fun PlaylistDetailScreen(
     var reloadToken by remember { mutableStateOf(0) }
     var now by remember { mutableStateOf(System.currentTimeMillis()) }
     var dayChannel by remember { mutableStateOf<Channel?>(null) }
+    var recordProgram by remember { mutableStateOf<Pair<Channel, Program>?>(null) }
+    var manualRecordChannel by remember { mutableStateOf<Channel?>(null) }
     var autoRefreshRequested by rememberSaveable(playlistId) { mutableStateOf(false) }
 
     val epgRevision by AppModule.epg.guideRevision.collectAsState()
@@ -359,8 +369,33 @@ fun PlaylistDetailScreen(
             onDismissRequest = { dayChannel = null },
             containerColor = TvSurface,
         ) {
-            DayGuideSheet(playlistId = playlistId, channel = target)
+            DayGuideSheet(
+                playlistId = playlistId,
+                channel = target,
+                onLongPressProgram = { program ->
+                    recordProgram = target to program
+                    dayChannel = null
+                },
+                onManualRecord = { manualRecordChannel = target },
+            )
         }
+    }
+
+    recordProgram?.let { (channel, program) ->
+        RecordProgramDialog(
+            playlistId = playlistId,
+            channel = channel,
+            program = program,
+            onDismiss = { recordProgram = null },
+        )
+    }
+
+    manualRecordChannel?.let { channel ->
+        ManualRecordDialog(
+            playlistId = playlistId,
+            channel = channel,
+            onDismiss = { manualRecordChannel = null },
+        )
     }
 
     error?.let {
@@ -375,10 +410,20 @@ fun PlaylistDetailScreen(
 
 /** Full-day guide for one channel, loaded only when the sheet opens. */
 @Composable
-private fun DayGuideSheet(playlistId: String, channel: Channel) {
+private fun DayGuideSheet(
+    playlistId: String,
+    channel: Channel,
+    onLongPressProgram: (Program) -> Unit,
+    onManualRecord: () -> Unit,
+) {
+    val context = LocalContext.current
     val dayStart = remember { startOfDay(System.currentTimeMillis()) }
     val dayEnd = dayStart + 24 * 60 * 60_000L
     val epgRevision by AppModule.epg.guideRevision.collectAsState()
+    val recordings by AppModule.recordings.recordings.collectAsState()
+    val activeManual = remember(recordings, playlistId, channel.id) {
+        findActiveManualTask(recordings, playlistId, channel)
+    }
     var programs by remember(channel.id) { mutableStateOf<List<Program>?>(null) }
 
     LaunchedEffect(channel.id, epgRevision) {
@@ -393,17 +438,44 @@ private fun DayGuideSheet(playlistId: String, channel: Channel) {
             .padding(horizontal = 20.dp)
             .padding(bottom = 24.dp),
     ) {
-        Text(
-            text = channel.name,
-            style = MaterialTheme.typography.titleLarge,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        Text(
-            text = formatDay(dayStart),
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    text = channel.name,
+                    style = MaterialTheme.typography.titleLarge,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = formatDay(dayStart),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            TextButton(
+                onClick = {
+                    if (activeManual != null) {
+                        val wasRecording = activeManual.status == RecordingStatus.RECORDING
+                        AppModule.recordings.stop(activeManual.id)
+                        Toast.makeText(
+                            context,
+                            if (wasRecording) "Recording stopped — the file is kept." else "Scheduled recording cancelled.",
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    } else {
+                        onManualRecord()
+                    }
+                },
+            ) {
+                Text(
+                    text = if (activeManual != null) "Stop recording" else "Manual record",
+                    color = if (activeManual != null) MaterialTheme.colorScheme.error else TvBlue,
+                )
+            }
+        }
         Spacer(Modifier.height(12.dp))
 
         val loaded = programs
@@ -426,7 +498,11 @@ private fun DayGuideSheet(playlistId: String, channel: Channel) {
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
                     items(loaded) { program ->
-                        DayProgramRow(program = program, live = program.isLiveAt(now))
+                        DayProgramRow(
+                            program = program,
+                            live = program.isLiveAt(now),
+                            onLongPress = { onLongPressProgram(program) },
+                        )
                     }
                 }
             }
@@ -434,12 +510,14 @@ private fun DayGuideSheet(playlistId: String, channel: Channel) {
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun DayProgramRow(program: Program, live: Boolean) {
+private fun DayProgramRow(program: Program, live: Boolean, onLongPress: () -> Unit) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(8.dp))
+            .combinedClickable(onClick = {}, onLongClick = onLongPress)
             .background(if (live) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f) else Color.Transparent)
             .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -514,11 +592,19 @@ private fun ChannelRow(
                     style = MaterialTheme.typography.titleMedium,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false),
+                    modifier = Modifier.weight(1f),
                 )
                 if (nowPlaying != null) {
-                    Spacer(Modifier.width(8.dp))
+                    Spacer(Modifier.width(6.dp))
                     LiveBadge()
+                }
+                IconButton(onClick = onToggleFavorite, modifier = Modifier.size(30.dp)) {
+                    Icon(
+                        imageVector = if (channel.favorite) Icons.Filled.Star else Icons.Outlined.StarBorder,
+                        contentDescription = if (channel.favorite) "Remove favourite" else "Add favourite",
+                        tint = if (channel.favorite) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp),
+                    )
                 }
             }
 
@@ -535,15 +621,6 @@ private fun ChannelRow(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-        }
-
-        IconButton(onClick = onToggleFavorite, modifier = Modifier.size(40.dp)) {
-            Icon(
-                imageVector = if (channel.favorite) Icons.Filled.Star else Icons.Outlined.StarBorder,
-                contentDescription = if (channel.favorite) "Remove favourite" else "Add favourite",
-                tint = if (channel.favorite) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(20.dp),
-            )
         }
     }
 }

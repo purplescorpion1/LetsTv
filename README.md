@@ -21,6 +21,8 @@ Install APK on android mobile device (enable install from unknown sources in you
 - Software SAMPLE-AES decryption for Apple FairPlay-keyformat HLS: MPEG-TS H.264/ADTS, packed ADTS audio, and fMP4 cbcs, keyed from a static `license_key` — see [Protected HLS (Apple FairPlay / SAMPLE-AES)](#protected-hls-apple-fairplay--sample-aes)
 - Adaptive-manifest MIME detection for extension-less streams
 - Protected-HLS companion discovery for incompatible SAMPLE-AES/FairPlay manifests
+- Scheduled recordings from the EPG guide or per-channel manual recording, with configurable padding around programme start/end (default 2 min each side, 1-minute steps up to 10 min)
+- Background recording without playback: multiple channels at once, screen off or app closed, streams recorded straight through their decryption to a chosen folder
 - FFmpeg software-decoder fallback for audio, video, and bitmap subtitles
 - Kodi inputstream property compatibility, including request headers and forced manifest types
 - Atomic JSON-backed playlists/channels/EPG storage
@@ -69,6 +71,43 @@ Set `#KODIPROP:inputstream.adaptive.license_type=clearkey` (or `fairplay`) with 
 #KODIPROP:inputstream.adaptive.license_key=00112233445566778899aabbccddeeff:ffeeddccbbaa99887766554433221100:0f1e2d3c4b5a69788796a5b4c3d2e1f0
 https://stream.example/channel/master.m3u8
 ```
+
+## Recording
+
+LetsTv records channels straight from the stream bytes — never the screen. A recording opens its own connection to the channel, runs the same headers/key/decryption pipeline as playback, and writes the decrypted media to disk; the player does not have to be open and the stream does not have to be on screen.
+
+### Settings → Recording options
+
+- **Recording location** — pick any folder with the system folder picker (SAF); the app keeps read/write access across reboots. Without a chosen folder, recordings go to the app's own `Recordings` folder under external app storage.
+- **Record before programme start** / **Record after programme end** — 0–10 minutes in 1-minute steps, default **2 minutes** each.
+- **Exact alarms** — opens the system permission screen; when exact alarms are allowed, scheduled recordings start on time while the app is closed. Without it, Android may defer a start to the next maintenance window.
+- **Show recordings** — opens a separate screen with every active task (Scheduled / Recording with live size, **Stop** or **Cancel**) and every finished file (Completed + filename + size, Failed + reason, Cancelled, **Remove**).
+
+### Starting and stopping a recording
+
+- **Channel list (playlist screen)** — long-pressing a channel opens its full-day EPG popup. The popup's top-right button is **Manual record** (date, start time, end time); while a manual recording for that channel is active it reads **Stop recording** and stops it. Long-pressing a programme in that popup offers **Record programme** — or **Stop recording** when that programme already has an active task.
+- **Guide** — long-pressing a programme (or the hero programme at the top) opens **Record programme** / **Manual record**; an active programme recording turns the action into **Stop recording**.
+- **Record programme** captures `programme start − padBefore` through `programme stop + padAfter`. If the programme has already started (or its padded lead-in has passed), recording starts immediately and runs until `programme stop + padAfter`. A programme that has already finished is rejected with a message.
+- **Manual record** uses the chosen date/start/end times; a start time in the past begins immediately until the end time, and an end that would cross midnight rolls to the next day.
+- A recording can also be stopped at any time from the notification's **Stop** action or from **Settings → Recording options → Show recordings**.
+
+### Running without the screen or the app
+
+- A foreground service (`mediaPlayback` type, ongoing notification with a **Stop** action) runs all active recordings. Each task gets its own coroutine and recorder, so several channels can record in parallel while one plays (or while none plays).
+- While anything is recording the service holds a partial wake lock and a low-latency Wi-Fi lock, so the CPU and stream continue with the screen off, the app in the background, or the task swiped away. When nothing is recording both locks are released and the service stops — idle time costs no battery.
+- Scheduled recordings are started by `AlarmManager` (`setExactAndAllowWhileIdle`, falling back to `setAndAllowWhileIdle` without the exact-alarm permission). A boot receiver re-arms future alarms; a recording still inside its window after a process restart resumes and appends to the same file when the folder allows it.
+- Stopping a running recording keeps the file and marks it completed; cancelling a scheduled task marks it cancelled.
+
+### What can be recorded
+
+- **HLS** — highest-bandwidth variant; live playlists are polled and each new segment (by media sequence) is decrypted and appended. MPEG-TS streams record as `.ts`; packed ADTS audio as `.aac`; fMP4 (CMAF) streams write their init then decrypted segments as `.mp4`. HLS `EXT-X-ENDLIST` playlists record all segments and finish early.
+- **DASH** — highest-bandwidth video representation plus its main audio representation. fMP4 segments (SegmentTemplate `$Number$`/`$Time$`/SegmentTimeline, SegmentList and SegmentBase) are decrypted and remuxed into one MPEG-TS file (H.264/HEVC video, AAC/AC-3/E-AC-3/MP3 audio). SegmentBase single-file VOD reads the initialization range and the `sidx` index with HTTP Range requests and fetches each indexed subsegment by range, so the whole file is never downloaded at once (without `indexRange` the whole fragmented file is fetched once up to 256 MB). DASH with MPEG-TS segments is copied directly, joining separate video/audio TS representations into one program. VOD manifests (`type="static"`) record every segment and finish early; live manifests poll the MPD, start on the newest complete segment, and keep recording new segments (a live SegmentBase polls its index range for new references).
+- **SmoothStreaming (MS-SSTR)** — highest-quality H.264/HEVC video and AAC/AC-3/E-AC-3 audio QualityLevels, with codec config taken from `CodecPrivateData`; VOD records every chunk, live starts on the newest chunk and polls the manifest. PlayReady-protected manifests are rejected with a message.
+- **RTSP** — a direct RTSP/1.0 client (RTSP and RTSPS, Basic/Digest auth, DESCRIBE/SETUP/PLAY/TEARDOWN, keepalive) records TCP-interleaved RTP: H.264 (single NAL, STAP-A, FU-A) and H.265 (single NAL, AP, FU) with parameter sets from SDP `sprop-*` or learned in-band, AAC (`MPEG4-GENERIC`, AAC-hbr AU headers) wrapped into ADTS, and MPEG-TS over RTP (`MP2T`, payload type 33) copied as TS packets. Everything is written as one MPEG-TS file.
+- **Decryption** — segment decryption matches playback: `AES-128` full-segment (key URI, `IV=` or media-sequence IV), Apple `SAMPLE-AES`/FairPlay-keyformat (`skd://`) with the static `license_key` material and KIV, identity key URIs/`data:` keys, and ClearKey/cbcs/cenc fMP4 via the existing CENC decrypter. For DASH ClearKey, keys come from `license_key` (`kid:key` pairs / JWK JSON) or a ClearKey licence server (POST of the MPD key id returning a JWK set). Widevine/PlayReady streams cannot be recorded because Android's CDM does not expose decoded stream bytes; those tasks fail with an explanatory message in the recordings list.
+- **Separate HLS audio renditions** — when a master playlist delivers audio separately from the video variant, the recorder combines both into one output: TS video + TS audio and TS video + packed ADTS audio use a combined PAT/PMT transport stream (PIDs remapped, ADTS wrapped into PES with the ID3 timestamp); fMP4 video + fMP4 audio renditions are remuxed together into one MPEG-TS file.
+- **Progressive streams** — continuous MPEG-TS (and other progressive HTTP media) are copied byte for byte to `.ts`/matching extension until the stop time.
+- **Not recordable** — Widevine/PlayReady-only DASH, PlayReady SmoothStreaming, DASH SegmentBase files that are plain non-fragmented MP4, and RTSP streams that carry neither H.264/H.265/AAC nor MPEG-TS. Those tasks fail with an explanatory message in the recordings list.
 
 ## Toolchain (pinned)
 - Gradle 9.9.4

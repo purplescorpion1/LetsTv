@@ -35,6 +35,19 @@ data class DashTimelineEntry(
     val repeat: Int,
 )
 
+/**
+ * `<SegmentBase>` metadata for single-file representations: the sidx byte range to read the index
+ * from and the optional explicit initialization range (otherwise the bytes before the index are
+ * the initialization segment).
+ */
+data class DashSegmentBase(
+    val timescale: Long,
+    val presentationTimeOffset: Long,
+    val indexRange: String?,
+    val initializationRange: String?,
+    val initializationSourceUrl: String?,
+)
+
 /** One playable representation inside an adaptation set. */
 data class DashRepresentation(
     val id: String,
@@ -50,6 +63,7 @@ data class DashRepresentation(
     val segmentUrls: List<String>,
     val baseUrl: String = "",
     val role: String? = null,
+    val segmentBase: DashSegmentBase? = null,
 )
 
 /** The DRM declarations found in a manifest. */
@@ -122,6 +136,8 @@ object DashManifestParser {
         val period = selected.first
         val periodStartMs = selected.second
         val periodDurationMs = parseDurationMs(period.getAttribute("duration"))
+            ?: parseDurationMs(root.getAttribute("mediaPresentationDuration"))
+                ?.let { (it - periodStartMs).takeIf { value -> value > 0L } }
         val periodBaseUrl = DashPlanner.resolveUrl(baseUrl, firstText(period, "BaseURL")) ?: baseUrl
         val periodTemplate = children(period, "SegmentTemplate").firstOrNull()
         val periodTimeline = children(period, "SegmentTimeline").firstOrNull()
@@ -162,6 +178,9 @@ object DashManifestParser {
                     ?: periodTimeline
                 val segmentList = children(representation, "SegmentList").firstOrNull()
                     ?: children(adaptation, "SegmentList").firstOrNull()
+                val segmentBase = children(representation, "SegmentBase").firstOrNull()
+                    ?: children(adaptation, "SegmentBase").firstOrNull()
+                    ?: children(period, "SegmentBase").firstOrNull()
 
                 val mimeType = representation.getAttribute("mimeType").ifBlank {
                     adaptation.getAttribute("mimeType")
@@ -205,6 +224,7 @@ object DashManifestParser {
                         } ?: emptyList(),
                         baseUrl = repBaseUrl,
                         role = role,
+                        segmentBase = parseSegmentBase(segmentBase),
                     ),
                 )
             }
@@ -264,6 +284,18 @@ object DashManifestParser {
         startNumber = element.getAttribute("startNumber").toLongOrNull() ?: 1L,
         presentationTimeOffset = element.getAttribute("presentationTimeOffset").toLongOrNull() ?: 0L,
     )
+
+    private fun parseSegmentBase(element: Element?): DashSegmentBase? {
+        if (element == null) return null
+        val initialization = children(element, "Initialization").firstOrNull()
+        return DashSegmentBase(
+            timescale = element.getAttribute("timescale").toLongOrNull()?.takeIf { it > 0L } ?: 1L,
+            presentationTimeOffset = element.getAttribute("presentationTimeOffset").toLongOrNull() ?: 0L,
+            indexRange = element.getAttribute("indexRange").ifBlank { null },
+            initializationRange = initialization?.getAttribute("range")?.ifBlank { null },
+            initializationSourceUrl = initialization?.getAttribute("sourceURL")?.ifBlank { null },
+        )
+    }
 
     private fun parseTimeline(element: Element): List<DashTimelineEntry> =
         children(element, "S").map { entry ->
@@ -624,6 +656,93 @@ object DashPlanner {
         segments(manifest, representation, window.endMs).filter {
             it.startTimeMs < window.endMs && it.startTimeMs + it.durationMs > window.startMs
         }
+
+    /**
+     * Every segment of [representation] up to [windowEndMs], starting with the first one. Used when
+     * recording VOD content. Timeline and SegmentList manifests expand their full list; a duration
+     * template is walked from index 0, with the final segment included even when the presentation
+     * duration does not divide evenly.
+     */
+    fun allSegments(
+        manifest: DashManifest,
+        representation: DashRepresentation,
+        windowEndMs: Long,
+    ): List<PlannedSegment> = rangeSegments(manifest, representation, windowEndMs, recentCount = null)
+
+    /** The newest [count] segments ending before [windowEndMs]. Used for live recording. */
+    fun recentSegments(
+        manifest: DashManifest,
+        representation: DashRepresentation,
+        windowEndMs: Long,
+        count: Int,
+    ): List<PlannedSegment> = rangeSegments(manifest, representation, windowEndMs, recentCount = count.coerceAtLeast(1))
+
+    private fun rangeSegments(
+        manifest: DashManifest,
+        representation: DashRepresentation,
+        windowEndMs: Long,
+        recentCount: Int?,
+    ): List<PlannedSegment> {
+        val template = representation.template ?: return emptyList()
+        val timescale = template.timescale.coerceAtLeast(1L)
+        val effectiveBase = representation.baseUrl.ifBlank { manifest.baseUrl }
+        if (representation.segmentUrls.isNotEmpty()) {
+            val duration = segmentListDuration(manifest, representation)
+            val all = representation.segmentUrls.mapIndexed { index, media ->
+                PlannedSegment(
+                    url = resolveUrl(effectiveBase, media) ?: media,
+                    durationMs = duration,
+                    startTimeMs = index * duration,
+                    sequence = index.toLong(),
+                )
+            }
+            return if (recentCount == null) all else all.takeLast(recentCount)
+        }
+        val mediaTemplate = template.media ?: return emptyList()
+        val offsetMs = template.presentationTimeOffset * 1000 / timescale
+        if (representation.timeline.isNotEmpty()) {
+            val all = expandTimeline(manifest, effectiveBase, representation, template, mediaTemplate, timescale)
+            if (recentCount == null) return all
+            val visible = all.filter { it.startTimeMs < windowEndMs }
+            return (visible.ifEmpty { all }).takeLast(recentCount)
+        }
+        val duration = template.duration ?: return emptyList()
+        val durationMs = duration * 1000 / timescale
+        if (durationMs <= 0L) return emptyList()
+        val lastIndex: Long = if (recentCount == null) {
+            if (windowEndMs >= Long.MAX_VALUE / 8) {
+                -1L
+            } else {
+                val exact = windowEndMs.toDouble() * timescale / (duration.toDouble() * 1000.0)
+                kotlin.math.ceil(exact).toLong() - 1L
+            }
+        } else {
+            if (windowEndMs >= Long.MAX_VALUE / 8) {
+                -1L
+            } else {
+                val exact = windowEndMs.toDouble() * timescale / (duration.toDouble() * 1000.0)
+                kotlin.math.floor(exact).toLong() - 1L
+            }
+        }
+        if (lastIndex < 0L) return emptyList()
+        val first = if (recentCount == null) 0L else (lastIndex - (recentCount - 1)).coerceAtLeast(0L)
+        val result = ArrayList<PlannedSegment>()
+        for (index in first..lastIndex) {
+            val number = template.startNumber + index
+            result.add(
+                PlannedSegment(
+                    url = resolveUrl(
+                        effectiveBase,
+                        expandTemplate(mediaTemplate, representation, template, null, number),
+                    ) ?: "",
+                    durationMs = durationMs,
+                    startTimeMs = (index.toDouble() * duration * 1000.0 / timescale).toLong() - offsetMs,
+                    sequence = number,
+                ),
+            )
+        }
+        return result
+    }
 
     private val numberToken = Regex("\\\$Number(?:%0(\\d+)d)?\\\$")
     private val timeToken = Regex("\\\$Time(?:%0(\\d+)d)?\\\$")

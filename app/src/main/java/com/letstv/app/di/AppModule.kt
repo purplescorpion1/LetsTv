@@ -5,6 +5,8 @@ import com.letstv.app.data.cast.CastController
 import com.letstv.app.data.local.AppStorage
 import com.letstv.app.data.local.BackupManager
 import com.letstv.app.data.local.PlayerPreferences
+import com.letstv.app.data.local.RecordingPreferences
+import com.letstv.app.data.recording.RecordingManager
 import com.letstv.app.data.remote.InMemoryCookieJar
 import com.letstv.app.data.remote.M3uParser
 import com.letstv.app.data.remote.PlaylistLoader
@@ -33,7 +35,11 @@ object AppModule {
 
     lateinit var playerPreferences: PlayerPreferences
         private set
+    lateinit var recordingPreferences: RecordingPreferences
+        private set
     lateinit var backup: BackupManager
+        private set
+    lateinit var recordings: RecordingManager
         private set
 
     @Synchronized
@@ -42,6 +48,7 @@ object AppModule {
         appContext = context.applicationContext
         AppStorage.init(appContext)
         playerPreferences = PlayerPreferences(appContext)
+        recordingPreferences = RecordingPreferences(appContext)
 
         httpClient = OkHttpClient.Builder()
             .connectTimeout(20, TimeUnit.SECONDS)
@@ -62,7 +69,9 @@ object AppModule {
         val epgRepository = EpgRepository(loader, xmltvParser, stalkerClient)
         epg = epgRepository
         playlists = PlaylistRepository(loader, m3uParser, xtreamClient, stalkerClient, epgRepository)
-        backup = BackupManager(appContext, epg, playerPreferences)
+        backup = BackupManager(appContext, epg, playerPreferences, recordingPreferences)
+        recordings = RecordingManager(appContext, recordingPreferences)
+        recordings.initialize()
     }
 
     fun context(): Context = appContext

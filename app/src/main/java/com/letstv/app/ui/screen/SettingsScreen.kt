@@ -52,7 +52,10 @@ import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SettingsScreen(onBack: () -> Unit) {
+fun SettingsScreen(
+    onBack: () -> Unit,
+    onRecordingOptions: () -> Unit,
+) {
     val scope = rememberCoroutineScope()
     var confirmClear by remember { mutableStateOf(false) }
     var cleared by remember { mutableStateOf(false) }
@@ -136,6 +139,24 @@ fun SettingsScreen(onBack: () -> Unit) {
                     "Per-channel referrer, origin and user-agent headers",
                 ),
             )
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text("Recording", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                Text(
+                    "Choose where recordings are saved, set the padding before and after scheduled programmes, and open the recordings list.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Button(
+                    onClick = onRecordingOptions,
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("Recording options") }
+            }
 
             InfoCard(
                 title = "Open-source licences",
@@ -277,6 +298,7 @@ fun SettingsScreen(onBack: () -> Unit) {
             confirmButton = {
                 TextButton(onClick = {
                     AppModule.epg.cancelActiveRefreshes()
+                    AppModule.recordings.resetAll()
                     AppStorage.clearAll()
                     AppModule.epg.notifyLibraryChanged()
                     confirmClear = false
@@ -291,7 +313,7 @@ fun SettingsScreen(onBack: () -> Unit) {
     errorMessage?.let { message ->
         AlertDialog(
             onDismissRequest = { errorMessage = null },
-            title = { Text("Backup error") },
+            title = { Text("Something went wrong") },
             text = { Text(message) },
             confirmButton = { TextButton(onClick = { errorMessage = null }) { Text("OK") } },
         )
