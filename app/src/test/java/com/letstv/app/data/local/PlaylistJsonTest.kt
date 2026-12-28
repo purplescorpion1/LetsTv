@@ -36,6 +36,20 @@ class PlaylistJsonTest {
     }
 
     @Test
+    fun roundTripKeepsHiddenGroups() {
+        val original = Playlist(
+            id = "p5",
+            name = "Groups",
+            url = "https://example.com/groups.m3u",
+            hiddenGroups = setOf("News", "Sports"),
+        )
+
+        val decoded = JsonCodec.playlistFromJson(JsonCodec.playlistToJson(original))
+
+        assertEquals(setOf("News", "Sports"), decoded.hiddenGroups)
+    }
+
+    @Test
     fun legacyRecordWithoutNewFieldsFallsBackToDefaults() {
         val legacy = JSONObject()
             .put("id", "p2")
@@ -57,6 +71,7 @@ class PlaylistJsonTest {
         assertNull(decoded.stalkerMac)
         assertTrue(decoded.stalkerEpg)
         assertEquals(12, decoded.channelCount)
+        assertTrue(decoded.hiddenGroups.isEmpty())
     }
 
     @Test

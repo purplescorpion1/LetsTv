@@ -9,7 +9,8 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -56,6 +57,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -108,6 +110,7 @@ import com.letstv.app.data.player.SubtitleOption
 import com.letstv.app.data.player.VideoQualityOption
 import com.letstv.app.data.player.buildPlaybackStreamInfo
 import com.letstv.app.data.player.playbackSpeedLabel
+import com.letstv.app.data.repository.filterOutHiddenGroups
 import com.letstv.app.di.AppModule
 import com.letstv.app.ui.components.LiveBadge
 import kotlinx.coroutines.CancellationException
@@ -115,6 +118,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.abs
 
 @Composable
 fun PlayerScreen(
@@ -129,6 +133,10 @@ fun PlayerScreen(
     val castController = remember { AppModule.cast() }
     val castState by castController.state.collectAsState()
 
+    // The route supplies the opening channel; two-finger zapping advances this id in place so the
+    // back stack stays one player entry instead of pushing a new one per channel change.
+    var activeChannelId by rememberSaveable(channelId) { mutableStateOf(channelId) }
+    var zapChannelIds by remember(playlistId) { mutableStateOf<List<String>>(emptyList()) }
     var channel by remember { mutableStateOf<Channel?>(null) }
     // Portal channels resolve to a real URL only at play time (the middleware command needs a live
     // token). The resolved copy keeps the cast handoff on the same URL the local player opened.
@@ -182,6 +190,11 @@ fun PlayerScreen(
     fun revealControls() {
         playerView.value?.showController()
         controlsVisible = true
+    }
+
+    fun switchChannel(step: Int) {
+        val nextId = channelAtStep(zapChannelIds, activeChannelId, step) ?: return
+        if (nextId != activeChannelId) activeChannelId = nextId
     }
 
     fun chooseSubtitle(option: SubtitleOption?) {
@@ -299,9 +312,21 @@ fun PlayerScreen(
 
     val epgRevision by AppModule.epg.guideRevision.collectAsState()
 
-    LaunchedEffect(channelId) {
+    // Zapping order matches the mobile channel list: the playlist's channel order with hidden
+    // groups removed, so a two-finger swipe never lands on a channel hidden from the list.
+    LaunchedEffect(playlistId) {
+        zapChannelIds = withContext(Dispatchers.IO) {
+            val hidden = AppModule.playlists.hiddenGroups(playlistId)
+            AppModule.playlists.channels(playlistId)
+                .filterOutHiddenGroups(hidden)
+                .map { it.id }
+        }
+    }
+
+    LaunchedEffect(activeChannelId) {
+        val targetId = activeChannelId
         channel = withContext(Dispatchers.IO) {
-            AppModule.playlists.channels(playlistId).firstOrNull { it.id == channelId }
+            AppModule.playlists.channels(playlistId).firstOrNull { it.id == targetId }
         }
         if (channel == null) {
             error = "Channel not found in this playlist"
@@ -485,7 +510,11 @@ fun PlayerScreen(
                     view.player = next
                     // Autoplay flips playWhenReady before the view is attached, so media3's own
                     // auto-show would skip the controller and leave the chrome pending forever.
-                    if (next != null) view.showController()
+                    // When the overlay is hidden and zapping swaps players, keep it hidden so the
+                    // next two-finger swipe still lands on the gesture layer.
+                    if (next != null) {
+                        if (controlsVisible) view.showController() else view.hideController()
+                    }
                 }
                 view.resizeMode = resizeMode
             },
@@ -495,12 +524,64 @@ fun PlayerScreen(
         // PlayerView's native click target can be swallowed by the SurfaceView/Compose interop
         // bridge, so the hidden state gets an explicit, transparent tap target. It is removed while
         // the controller is visible so the native play, seek, and fullscreen controls stay usable.
+        // While hidden, a single-finger tap brings the overlay back and a two-finger vertical swipe
+        // zaps: down = next channel, up = previous channel (wrapping at both ends of the playlist).
         if (!controlsVisible) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .pointerInput(Unit) {
-                        detectTapGestures { revealControls() }
+                    .pointerInput(activeChannelId, zapChannelIds) {
+                        val swipeThreshold = 72.dp.toPx()
+                        val touchSlop = viewConfiguration.touchSlop
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            down.consume()
+                            var maxPointers = 1
+                            var singleMoved = false
+                            var twoFingerStartY: Float? = null
+                            var swipeFired = false
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val pressed = event.changes.filter { it.pressed }
+                                if (pressed.isEmpty()) {
+                                    if (!swipeFired && maxPointers == 1 && !singleMoved) {
+                                        revealControls()
+                                    }
+                                    event.changes.forEach { it.consume() }
+                                    break
+                                }
+                                val count = pressed.size
+                                if (count > maxPointers) maxPointers = count
+                                if (count >= 2) {
+                                    singleMoved = true
+                                    var ySum = 0f
+                                    pressed.forEach { ySum += it.position.y }
+                                    val centroidY = ySum / count
+                                    val startY = twoFingerStartY
+                                    if (startY == null) {
+                                        twoFingerStartY = centroidY
+                                    } else if (!swipeFired) {
+                                        val dy = centroidY - startY
+                                        if (abs(dy) >= swipeThreshold) {
+                                            swipeFired = true
+                                            event.changes.forEach { it.consume() }
+                                            switchChannel(if (dy > 0f) 1 else -1)
+                                        }
+                                    }
+                                } else {
+                                    // Back to one finger: restart any later two-finger baseline.
+                                    twoFingerStartY = null
+                                    if (maxPointers == 1) {
+                                        val change = pressed.first()
+                                        val dx = change.position.x - down.position.x
+                                        val dy = change.position.y - down.position.y
+                                        if (dx * dx + dy * dy > touchSlop * touchSlop) {
+                                            singleMoved = true
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     },
             )
         }
@@ -807,6 +888,19 @@ fun PlayerScreen(
             PlayerDialog.NONE -> Unit
         }
     }
+}
+
+/**
+ * One zapping step through [channelIds] with wrap-around: +1 is the next channel, -1 the
+ * previous one. A current id missing from the list (for example a channel hidden after playback
+ * started) resolves to the first channel when stepping forward and the last when stepping back.
+ */
+internal fun channelAtStep(channelIds: List<String>, currentId: String, step: Int): String? {
+    if (channelIds.isEmpty()) return null
+    val index = channelIds.indexOf(currentId)
+    if (index < 0) return if (step >= 0) channelIds.first() else channelIds.last()
+    val next = Math.floorMod(index + step, channelIds.size)
+    return channelIds[next]
 }
 
 @Composable

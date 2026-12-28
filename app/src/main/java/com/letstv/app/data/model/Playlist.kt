@@ -71,6 +71,11 @@ data class Playlist(
      * playlist setting.
      */
     val groupChannelOrder: Map<String, String> = emptyMap(),
+    /**
+     * Group titles hidden from the mobile channel list (long-press on a group chip, or from
+     * Playlist settings → Hide/unhide groups). Stored on the playlist so refreshes keep them.
+     */
+    val hiddenGroups: Set<String> = emptySet(),
 ) {
     val isPasswordProtected: Boolean get() = !passwordHash.isNullOrBlank()
     val isXtream: Boolean get() = kind == PlaylistKind.XTREAM

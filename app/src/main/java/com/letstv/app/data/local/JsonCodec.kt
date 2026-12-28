@@ -46,6 +46,7 @@ internal object JsonCodec {
         put("stalkerSerial", p.stalkerSerial ?: JSONObject.NULL)
         put("stalkerEpg", p.stalkerEpg)
         put("groupChannelOrder", JSONObject(p.groupChannelOrder as Map<*, *>))
+        put("hiddenGroups", JSONArray(p.hiddenGroups.toList()))
     }
 
     fun playlistFromJson(o: JSONObject): Playlist = Playlist(
@@ -78,6 +79,7 @@ internal object JsonCodec {
         stalkerSerial = o.optNullableString("stalkerSerial"),
         stalkerEpg = o.optBoolean("stalkerEpg", true),
         groupChannelOrder = o.optJSONObject("groupChannelOrder").toStringMap(),
+        hiddenGroups = o.optJSONArray("hiddenGroups").toStringSet(),
     )
 
     /** Unknown or missing names fall back to the playlist defaults; old files stay readable. */
@@ -274,6 +276,16 @@ internal object JsonCodec {
         if (this == null) return emptyMap()
         val out = LinkedHashMap<String, String>()
         keys().forEach { k -> out[k] = optString(k) }
+        return out
+    }
+
+    private fun JSONArray?.toStringSet(): Set<String> {
+        if (this == null) return emptySet()
+        val out = LinkedHashSet<String>()
+        for (i in 0 until length()) {
+            val value = optString(i, "")
+            if (value.isNotEmpty()) out.add(value)
+        }
         return out
     }
 }

@@ -1,6 +1,8 @@
 package com.letstv.app.ui.components
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,8 +17,6 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -55,6 +55,7 @@ fun GroupChips(
     selected: String?,
     onSelected: (String?) -> Unit,
     modifier: Modifier = Modifier,
+    onGroupLongPress: ((String) -> Unit)? = null,
 ) {
     LazyRow(
         modifier = modifier.fillMaxWidth(),
@@ -62,37 +63,56 @@ fun GroupChips(
         contentPadding = PaddingValues(horizontal = 16.dp),
     ) {
         item {
-            GroupChip("All", selected == null) { onSelected(null) }
+            GroupChip(
+                label = "All",
+                selected = selected == null,
+                onClick = { onSelected(null) },
+            )
         }
         item {
-            GroupChip("★ Favourites", selected == "__fav__") { onSelected("__fav__") }
+            GroupChip(
+                label = "★ Favourites",
+                selected = selected == "__fav__",
+                onClick = { onSelected("__fav__") },
+            )
         }
         items(groups) { group ->
-            GroupChip(group, selected == group) { onSelected(group) }
+            GroupChip(
+                label = group,
+                selected = selected == group,
+                onClick = { onSelected(group) },
+                onLongClick = onGroupLongPress?.let { callback -> { callback(group) } },
+            )
         }
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun GroupChip(label: String, selected: Boolean, onClick: () -> Unit) {
-    FilterChip(
-        selected = selected,
-        onClick = onClick,
-        label = { Text(label, style = MaterialTheme.typography.labelLarge) },
-        shape = RoundedCornerShape(8.dp),
-        colors = FilterChipDefaults.filterChipColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-            labelColor = MaterialTheme.colorScheme.onSurfaceVariant,
-            selectedContainerColor = MaterialTheme.colorScheme.primary,
-            selectedLabelColor = Color.White,
-        ),
-        border = FilterChipDefaults.filterChipBorder(
-            enabled = true,
-            selected = selected,
-            borderColor = Color.Transparent,
-            selectedBorderColor = Color.Transparent,
-        ),
-    )
+private fun GroupChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    onLongClick: (() -> Unit)? = null,
+) {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(
+                if (selected) MaterialTheme.colorScheme.primary
+                else MaterialTheme.colorScheme.surfaceContainerHigh,
+            )
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelLarge,
+            color = if (selected) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+        )
+    }
 }
 
 @Composable

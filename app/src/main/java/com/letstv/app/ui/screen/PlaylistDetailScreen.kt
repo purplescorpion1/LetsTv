@@ -26,6 +26,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.outlined.StarBorder
 import androidx.compose.material3.AlertDialog
@@ -65,6 +66,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.letstv.app.data.model.Channel
+import com.letstv.app.data.model.Playlist
 import com.letstv.app.data.model.Program
 import com.letstv.app.data.model.RecordingStatus
 import com.letstv.app.data.model.RecordingTask
@@ -106,7 +108,8 @@ fun PlaylistDetailScreen(
     var playlistName by remember { mutableStateOf("") }
     var playlistUrl by remember { mutableStateOf("") }
     var channels by remember { mutableStateOf<List<Channel>>(emptyList()) }
-    var groups by remember { mutableStateOf<List<String>>(emptyList()) }
+    var allGroups by remember { mutableStateOf<List<String>>(emptyList()) }
+    var hiddenGroups by remember { mutableStateOf<Set<String>>(emptySet()) }
     var guideWindow by remember { mutableStateOf<Map<String, List<Program>>>(emptyMap()) }
     var epgCount by remember { mutableStateOf(0) }
     var linkedEpgIds by remember { mutableStateOf<Set<String>>(emptySet()) }
@@ -116,6 +119,9 @@ fun PlaylistDetailScreen(
     var selectedGroup by remember { mutableStateOf<String?>(null) }
     var menuOpen by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
+    var settingsPlaylist by remember { mutableStateOf<Playlist?>(null) }
+    var groupToHide by remember { mutableStateOf<String?>(null) }
+    var settingsRevision by remember { mutableStateOf(0) }
     var error by remember { mutableStateOf<String?>(null) }
     var reloadToken by remember { mutableStateOf(0) }
     var now by remember { mutableStateOf(System.currentTimeMillis()) }
@@ -150,6 +156,7 @@ fun PlaylistDetailScreen(
         withContext(Dispatchers.IO) {
             val playlist = AppModule.playlists.playlist(playlistId)
             val list = AppModule.playlists.channels(playlistId)
+            val groupNames = AppModule.playlists.groups(playlistId)
             val anchor = System.currentTimeMillis()
             val window = AppModule.epg.guide(
                 playlistId,
@@ -162,7 +169,8 @@ fun PlaylistDetailScreen(
                 playlistName = playlist?.name ?: "Playlist"
                 playlistUrl = playlist?.url.orEmpty()
                 channels = list
-                groups = AppModule.playlists.groups(playlistId)
+                allGroups = groupNames
+                hiddenGroups = playlist?.hiddenGroups.orEmpty()
                 guideWindow = window
                 now = anchor
                 epgCount = sources.size
@@ -171,6 +179,23 @@ fun PlaylistDetailScreen(
                 loading = false
             }
         }
+    }
+
+    // Playlist settings (display order, hidden groups) changed; reload the list without the
+    // full-screen spinner so the dialog stays smooth while toggles apply.
+    LaunchedEffect(settingsRevision) {
+        if (settingsRevision == 0) return@LaunchedEffect
+        val (hidden, list, groupNames) = withContext(Dispatchers.IO) {
+            val playlist = AppModule.playlists.playlist(playlistId)
+            val channelList = AppModule.playlists.channels(playlistId)
+            val groups = AppModule.playlists.groups(playlistId)
+            Triple(playlist?.hiddenGroups.orEmpty(), channelList, groups)
+        }
+        hiddenGroups = hidden
+        channels = list
+        allGroups = groupNames
+        val selected = selectedGroup
+        if (selected != null && selected in hidden) selectedGroup = null
     }
 
     LaunchedEffect(playlistId, epgRevision) {
@@ -194,18 +219,27 @@ fun PlaylistDetailScreen(
         }
     }
 
-    val visible = remember(channels, query, selectedGroup) {
+    val visibleGroups = remember(allGroups, hiddenGroups) {
+        allGroups.filterNot { it in hiddenGroups }
+    }
+
+    val visible = remember(channels, query, selectedGroup, hiddenGroups) {
         channels.asSequence()
             .filter { channel ->
-                val groupOk = when (selectedGroup) {
-                    null -> true
-                    "__fav__" -> channel.favorite
-                    else -> channel.groupTitle == selectedGroup
+                val group = channel.groupTitle
+                if (group != null && group in hiddenGroups) {
+                    false
+                } else {
+                    val groupOk = when (selectedGroup) {
+                        null -> true
+                        "__fav__" -> channel.favorite
+                        else -> channel.groupTitle == selectedGroup
+                    }
+                    val queryOk = query.isBlank() ||
+                        channel.name.contains(query, ignoreCase = true) ||
+                        channel.groupTitle?.contains(query, ignoreCase = true) == true
+                    groupOk && queryOk
                 }
-                val queryOk = query.isBlank() ||
-                    channel.name.contains(query, ignoreCase = true) ||
-                    channel.groupTitle?.contains(query, ignoreCase = true) == true
-                groupOk && queryOk
             }
             .toList()
     }
@@ -260,6 +294,14 @@ fun PlaylistDetailScreen(
                                 onClick = { menuOpen = false; onEpgSources() },
                             )
                             DropdownMenuItem(
+                                text = { Text("Playlist settings") },
+                                leadingIcon = { Icon(Icons.Filled.Settings, contentDescription = null) },
+                                onClick = {
+                                    menuOpen = false
+                                    settingsPlaylist = AppModule.playlists.playlist(playlistId)
+                                },
+                            )
+                            DropdownMenuItem(
                                 text = { Text("Delete playlist", color = MaterialTheme.colorScheme.error) },
                                 onClick = { menuOpen = false; confirmDelete = true },
                             )
@@ -303,19 +345,22 @@ fun PlaylistDetailScreen(
 
             Spacer(Modifier.height(6.dp))
             GroupChips(
-                groups = groups,
+                groups = visibleGroups,
                 selected = selectedGroup,
                 onSelected = { selectedGroup = it },
+                onGroupLongPress = { group -> groupToHide = group },
             )
             Spacer(Modifier.height(6.dp))
 
             if (visible.isEmpty()) {
                 EmptyState(
                     title = "No channels",
-                    message = if (channels.isEmpty()) {
-                        "This playlist returned no channels. Pull to refresh or check the subscription."
-                    } else {
-                        "Nothing matches that filter."
+                    message = when {
+                        channels.isEmpty() ->
+                            "This playlist returned no channels. Pull to refresh or check the subscription."
+                        hiddenGroups.isNotEmpty() && query.isBlank() && selectedGroup == null ->
+                            "All channels are in hidden groups. Show them again from Playlist settings → Hide/unhide groups."
+                        else -> "Nothing matches that filter."
                     },
                     modifier = Modifier.fillMaxSize(),
                 )
@@ -398,6 +443,38 @@ fun PlaylistDetailScreen(
             playlistId = playlistId,
             channel = channel,
             onDismiss = { manualRecordChannel = null },
+        )
+    }
+
+    settingsPlaylist?.let { target ->
+        PlaylistSettingsDialog(
+            playlist = target,
+            onDismiss = { settingsPlaylist = null },
+            onChanged = { settingsRevision++ },
+        )
+    }
+
+    groupToHide?.let { group ->
+        AlertDialog(
+            onDismissRequest = { groupToHide = null },
+            title = { Text("Hide group") },
+            text = {
+                Text(
+                    "\"$group\" will be hidden from the channel list. You can show it again in " +
+                        "Playlist settings → Hide/unhide groups.",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    AppModule.playlists.setGroupHidden(playlistId, group, hidden = true)
+                    hiddenGroups = hiddenGroups + group
+                    if (selectedGroup == group) selectedGroup = null
+                    groupToHide = null
+                }) { Text("Hide") }
+            },
+            dismissButton = {
+                TextButton(onClick = { groupToHide = null }) { Text("Cancel") }
+            },
         )
     }
 

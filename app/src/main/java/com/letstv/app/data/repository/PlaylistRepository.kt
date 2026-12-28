@@ -437,6 +437,18 @@ class PlaylistRepository(
         AppStorage.upsertPlaylist(playlist.copy(groupChannelOrder = next))
     }
 
+    /** Group titles currently hidden from the mobile channel list. */
+    fun hiddenGroups(playlistId: String): Set<String> =
+        playlist(playlistId)?.hiddenGroups.orEmpty()
+
+    /** Hides or restores one group in the mobile channel list. */
+    fun setGroupHidden(playlistId: String, group: String, hidden: Boolean) {
+        val playlist = playlist(playlistId) ?: return
+        val next = if (hidden) playlist.hiddenGroups + group else playlist.hiddenGroups - group
+        if (next == playlist.hiddenGroups) return
+        AppStorage.upsertPlaylist(playlist.copy(hiddenGroups = next))
+    }
+
     /**
      * Assigns (or clears, with null) the EPG channel id this playlist channel reads its guide from.
      * The override is stored on the channel and survives a playlist refresh.
@@ -846,6 +858,10 @@ class EpgRepository(
         return if (cleaned.isEmpty() || cleaned.contains("://")) "Guide" else cleaned
     }
 }
+
+/** Drops channels whose group title is in [hiddenGroups]; ungrouped channels always stay. */
+fun List<Channel>.filterOutHiddenGroups(hiddenGroups: Set<String>): List<Channel> =
+    filter { channel -> channel.groupTitle?.let { it in hiddenGroups } != true }
 
 private fun String.isLocalSourceUri(): Boolean =
     startsWith("content://", ignoreCase = true) || startsWith("file://", ignoreCase = true)
