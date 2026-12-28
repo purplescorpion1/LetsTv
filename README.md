@@ -8,7 +8,11 @@ LetsTv is an IPTV player only. It does not include, host, or endorse any streams
 2. Enable installation from unknown sources on Android (and disable restrictions such as Samsung Auto Blocker if enabled), then install the APK.
 
 ## Screenshots
+### Android Mobile
 <img src="/preview/1.png" alt="Home" width="200"/><img src="/preview/2.png" alt="Player" width="200"/><img src="/preview/3.png" alt="Guide" width="200"/>
+
+### Android TV
+<img src="/preview/4.png" alt="Playertv" width="500"/><img src="/preview/5.png" alt="Guidetv" width="500"/>
 
 ## Features
 - **Sources & EPG:** M3U/M3U8 (URL or local file), Xtream Codes (auto-linked channels + XMLTV EPG), Stalker Portal (MAC + optional credentials), XMLTV (`.xml` / `.xml.gz`), and Kodi `#KODIPROP:inputstream.adaptive` properties/headers.
