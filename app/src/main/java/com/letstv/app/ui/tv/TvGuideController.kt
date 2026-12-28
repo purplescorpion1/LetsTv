@@ -28,6 +28,15 @@ data class TvPlaylistEntry(
     val channelCount: Int,
     val favoriteCount: Int,
     val groups: List<TvGroupEntry>,
+    /** Every real group title in the playlist, including hidden ones (for the visibility window). */
+    val allGroupNames: List<String> = emptyList(),
+)
+
+/** Side-window target for the "Hide/Unhide groups" picker. */
+data class TvGroupVisibilityTarget(
+    val playlistId: String,
+    val playlistName: String,
+    val groups: List<String>,
 )
 
 sealed interface TvGroupPanelRow {
@@ -112,11 +121,8 @@ class TvGuideController(
         return pid to group
     }
 
-    /** In-memory copy of the loaded playlist's channels and guide window for fast group switches. */
-    private var cachedGuidePlaylistId: String? = null
-    private var cachedGuideRevision = -1L
-    private var cachedGuideWindowStart = -1L
-    private var rawGuide: Map<String, List<Program>> = emptyMap()
+    /** Initialized eagerly for the Android TV layout; never touched by mobile screens. */
+    private val tvCache = AppTvGuideCache.get()
 
     var playlistName by mutableStateOf("")
         private set
@@ -127,6 +133,9 @@ class TvGuideController(
     var groups by mutableStateOf<List<String>>(emptyList())
         private set
     var guide by mutableStateOf<Map<String, List<Program>>>(emptyMap())
+        private set
+    /** Shared hourly "No information" blocks reused by all channels without EPG data. */
+    var emptyChannelPrograms by mutableStateOf<List<Program>>(emptyList())
         private set
     var groupKey by mutableStateOf(Playlist.GROUP_ALL)
         private set
@@ -162,6 +171,9 @@ class TvGuideController(
     var actionFocus by mutableIntStateOf(0)
     var sortTarget by mutableStateOf<TvSortTarget?>(null)
     var sortFocus by mutableIntStateOf(0)
+    var hideGroupsTarget by mutableStateOf<TvGroupVisibilityTarget?>(null)
+    var hideGroupsHidden by mutableStateOf<Set<String>>(emptySet())
+    var hideGroupsFocus by mutableIntStateOf(0)
     var assignEpgChannel by mutableStateOf<Channel?>(null)
     var recordProgram by mutableStateOf<Pair<Channel, Program>?>(null)
     var manualRecordChannel by mutableStateOf<Channel?>(null)
@@ -172,11 +184,18 @@ class TvGuideController(
         val filtered: List<Channel>,
         val groupNames: List<String>,
         val guide: Map<String, List<Program>>,
+        val origin: Long,
+        val end: Long,
+        val dummyPrograms: List<Program>,
+        val groupKey: String,
     )
 
     fun currentChannel(): Channel? = channels.getOrNull(focusChannel)
 
-    fun focusedPrograms(): List<Program> = currentChannel()?.let { guide[it.guideKey] }.orEmpty()
+    fun programsFor(channel: Channel): List<Program> =
+        guide[channel.guideKey]?.takeIf { it.isNotEmpty() } ?: emptyChannelPrograms
+
+    fun focusedPrograms(): List<Program> = currentChannel()?.let(::programsFor).orEmpty()
 
     fun focusedProgram(): Program? = focusedPrograms().getOrNull(focusProgram)
 
@@ -190,92 +209,70 @@ class TvGuideController(
         reuseCache: Boolean = false,
     ) {
         val initial = this.playlistId != playlistId
-        if (initial) loading = true
+        if (initial && channels.isEmpty()) loading = true
         val previousChannelId = if (keepFocus) currentChannel()?.id else null
         val previousFocusTime = focusTime
         val previousAtLive = atLive
         val previousPastBrowse = pastBrowse
         val anchorNow = System.currentTimeMillis()
-        val epgRevisionNow = AppModule.epg.guideRevision.value
         val windowStart = Math.floorDiv(anchorNow - GUIDE_WINDOW_PAST_MS, GUIDE_WINDOW_STEP_MS) *
             GUIDE_WINDOW_STEP_MS
         val windowEnd = windowStart + GUIDE_WINDOW_PAST_MS + GUIDE_WINDOW_FUTURE_MS
-        val canReuse = reuseCache && !initial &&
-            cachedGuidePlaylistId == playlistId &&
-            cachedGuideRevision == epgRevisionNow &&
-            cachedGuideWindowStart == windowStart
-        val cachedChannels = allChannels
-        val cachedGroupNames = groups
-        val cachedGuide = rawGuide
         val loaded = withContext(Dispatchers.IO) {
-            if (canReuse) {
-                // Group switch inside the same playlist: filter the in-memory channel list and
-                // reuse the loaded guide window instead of re-reading files from disk.
-                val playlist = AppModule.playlists.playlist(playlistId)
-                val filtered = AppModule.playlists.filterGroupChannels(playlistId, cachedChannels, groupKey)
-                Loaded(playlist, cachedChannels, filtered, cachedGroupNames, cachedGuide)
+            val playlist = AppModule.playlists.playlist(playlistId)
+            val cachedPlaylist = playlist?.let { AppTvGuideCache.loadPlaylist(it) }
+            val resolvedGroupKey = if (
+                groupKey != Playlist.GROUP_ALL &&
+                groupKey != Playlist.GROUP_FAVORITES &&
+                playlist?.hiddenGroups?.contains(groupKey) == true
+            ) {
+                Playlist.GROUP_ALL
             } else {
-                val playlist = AppModule.playlists.playlist(playlistId)
-                val stored = AppModule.playlists.storedChannels(playlistId)
-                val all = AppModule.playlists.orderedChannels(playlistId, stored)
-                val names = AppModule.playlists.groupsFromChannels(playlistId, stored)
-                val filtered = AppModule.playlists.filterGroupChannels(playlistId, stored, groupKey)
-                // Only the playlist's own guide ids inside a bounded window: a linked XMLTV
-                // source can hold hundreds of thousands of programmes and must never be loaded
-                // whole into memory.
-                val guideKeys = all.mapTo(HashSet(all.size)) { it.guideKey }
-                val windowGuide = AppModule.epg.guideForChannels(
-                    playlistId = playlistId,
-                    from = windowStart,
-                    to = windowEnd,
-                    channelIds = guideKeys,
-                )
-                Loaded(playlist, all, filtered, names, windowGuide)
+                groupKey
             }
-        }
-        if (!canReuse) {
-            cachedGuidePlaylistId = playlistId
-            cachedGuideRevision = epgRevisionNow
-            cachedGuideWindowStart = windowStart
-            rawGuide = loaded.guide
+            val all = cachedPlaylist?.orderedAllChannels ?: emptyList()
+            val names = cachedPlaylist?.groupNames ?: emptyList()
+            val filtered = cachedPlaylist?.channelsForGroup(resolvedGroupKey) ?: emptyList()
+            val windowGuide = if (cachedPlaylist != null) {
+                AppTvGuideCache.loadGuide(playlistId, cachedPlaylist, windowStart, windowEnd)
+            } else {
+                emptyMap()
+            }
+            val (rawOrigin, rawEnd) = TvGuideMath.timelineBounds(filtered, windowGuide, anchorNow)
+            val hasMissing = filtered.any { windowGuide[it.guideKey].isNullOrEmpty() }
+            val origin: Long
+            val end: Long
+            val dummy: List<Program>
+            if (hasMissing) {
+                val hour = 60 * 60_000L
+                origin = minOf(rawOrigin, Math.floorDiv(rawOrigin, hour) * hour)
+                end = maxOf(rawEnd, -Math.floorDiv(-rawEnd, hour) * hour)
+                dummy = TvGuideMath.dummyPrograms(TvGuideMath.DUMMY_EPG_SOURCE, origin, end)
+            } else {
+                origin = rawOrigin
+                end = rawEnd
+                dummy = emptyList()
+            }
+            Loaded(playlist, all, filtered, names, windowGuide, origin, end, dummy, resolvedGroupKey)
         }
         this.playlistId = playlistId
-        this.groupKey = groupKey
+        this.groupKey = loaded.groupKey
         playlistName = loaded.playlist?.name ?: "Playlist"
         allChannels = loaded.allChannels
         channels = loaded.filtered
         groups = loaded.groupNames
         now = anchorNow
-        val (origin, end) = TvGuideMath.timelineBounds(channels, loaded.guide, anchorNow)
-        val needsDummy = channels.any { loaded.guide[it.guideKey].isNullOrEmpty() }
-        if (needsDummy) {
-            val hour = 60 * 60_000L
-            timelineOrigin = minOf(origin, Math.floorDiv(origin, hour) * hour)
-            timelineEnd = maxOf(end, -Math.floorDiv(-end, hour) * hour)
-        } else {
-            timelineOrigin = origin
-            timelineEnd = end
-        }
-        val displayGuide = if (needsDummy) {
-            val copy = loaded.guide.toMutableMap()
-            channels.forEach { channel ->
-                val key = channel.guideKey
-                if (copy[key].isNullOrEmpty()) {
-                    copy[key] = TvGuideMath.dummyPrograms(key, timelineOrigin, timelineEnd)
-                }
-            }
-            copy
-        } else {
-            loaded.guide
-        }
-        guide = displayGuide
+        timelineOrigin = loaded.origin
+        timelineEnd = loaded.end
+        emptyChannelPrograms = loaded.dummyPrograms
+        guide = loaded.guide
 
         var restored = false
         if (keepFocus && previousChannelId != null) {
             val index = channels.indexOfFirst { it.id == previousChannelId }
             if (index >= 0) {
                 focusChannel = index
-                val programs = guide[channels[index].guideKey].orEmpty()
+                val programs = programsFor(channels[index])
                 if (previousAtLive) {
                     atLive = true
                     pastBrowse = false
@@ -298,7 +295,7 @@ class TvGuideController(
                 atLive = true
                 pastBrowse = false
                 focusTime = anchorNow
-                val programs = guide[channels[index].guideKey].orEmpty()
+                val programs = programsFor(channels[index])
                 focusProgram = if (programs.isEmpty()) -1 else TvGuideMath.nearestProgramIndex(programs, anchorNow)
                 restored = true
             }
@@ -308,14 +305,14 @@ class TvGuideController(
             pastBrowse = false
             scrollToLiveTick++
         }
-        uiPreferences.saveLastView(playlistId, groupKey)
+        uiPreferences.saveLastView(playlistId, loaded.groupKey)
         // Any later reload (EPG refresh finishing, favourite/EPG edit) keeps the cursor where it is.
         requestedKeepFocus = true
         requestedFocusChannelId = null
         loading = false
         if (initial) {
-            // Kick the normal stale/empty EPG refresh policy; guideRevision reloads when done.
-            AppModule.epg.autoRefreshIfNeeded(playlistId)
+            // Pass the already-loaded channels and guide window so autoRefreshIfNeeded skips a redundant disk scan.
+            AppModule.epg.autoRefreshIfNeeded(playlistId, loaded.allChannels, loaded.guide)
         }
     }
 
@@ -328,7 +325,7 @@ class TvGuideController(
             focusProgram = -1
             return
         }
-        focusProgram = TvGuideMath.nearestProgramIndex(guide[channel.guideKey].orEmpty(), at)
+        focusProgram = TvGuideMath.nearestProgramIndex(programsFor(channel), at)
     }
 
     /** Moves the cursor back to the current live programme of the focused channel. */
@@ -338,7 +335,7 @@ class TvGuideController(
         pastBrowse = false
         focusTime = now
         val channel = currentChannel() ?: return
-        focusProgram = TvGuideMath.nearestProgramIndex(guide[channel.guideKey].orEmpty(), now)
+        focusProgram = TvGuideMath.nearestProgramIndex(programsFor(channel), now)
         scrollToLiveTick++
     }
 
@@ -351,7 +348,7 @@ class TvGuideController(
         pastBrowse = false
         focusTime = now
         val channel = channels[focusChannel]
-        focusProgram = TvGuideMath.nearestProgramIndex(guide[channel.guideKey].orEmpty(), now)
+        focusProgram = TvGuideMath.nearestProgramIndex(programsFor(channel), now)
     }
 
     /** Long-press Left at the live position: one hour/previous-programme step into the past. */
@@ -412,7 +409,7 @@ class TvGuideController(
         val next = ((focusChannel + delta) % count + count) % count
         if (next == focusChannel) return
         focusChannel = next
-        val programs = guide[channels[next].guideKey].orEmpty()
+        val programs = programsFor(channels[next])
         if (programs.isEmpty()) {
             focusProgram = -1
         } else if (atLive) {
@@ -449,7 +446,7 @@ class TvGuideController(
     /** Moves the clock forward on the 30 s ticker; keeps a live cursor on the current programme. */
     fun tickNow() {
         val channel = currentChannel()
-        val programs = channel?.let { guide[it.guideKey] }.orEmpty()
+        val programs = channel?.let(::programsFor).orEmpty()
         now = System.currentTimeMillis()
         if (atLive) {
             focusTime = now
@@ -472,30 +469,42 @@ class TvGuideController(
         panelLoadMutex.withLock {
             if (!force && panelEntriesLoaded) return
             val entries = withContext(Dispatchers.IO) {
-                AppModule.playlists.playlists().map { playlist ->
-                    val stored = AppModule.playlists.storedChannels(playlist.id)
-                    val groupNames = AppModule.playlists.groupsFromChannels(playlist.id, stored)
-                    val counts = stored.groupingBy {
-                        it.groupTitle?.takeIf { title -> title.isNotBlank() } ?: "Ungrouped"
-                    }.eachCount()
+                val playlists = AppModule.playlists.playlists()
+                tvCache.pruneOrphans(playlists.map { it.id }.toSet())
+                playlists.map { playlist ->
+                    val summary = AppTvGuideCache.loadSummary(playlist)
+                    val hidden = playlist.hiddenGroups
+                    val hiddenChannels = summary.groupNames
+                        .filter { it in hidden }
+                        .sumOf { summary.groupCounts[it] ?: 0 }
+                    val visibleChannels = (summary.channelCount - hiddenChannels).coerceAtLeast(0)
                     val groupEntries = buildList {
                         add(
                             TvGroupEntry(
                                 key = Playlist.GROUP_FAVORITES,
                                 label = Playlist.FAVORITES_LABEL,
-                                count = stored.count { it.favorite },
+                                count = summary.favoriteCount,
                             ),
                         )
-                        add(TvGroupEntry(key = Playlist.GROUP_ALL, label = "All channels", count = stored.size))
-                        groupNames.forEach { name ->
-                            add(TvGroupEntry(key = name, label = name, count = counts[name] ?: 0))
+                        add(
+                            TvGroupEntry(
+                                key = Playlist.GROUP_ALL,
+                                label = "All channels",
+                                count = visibleChannels,
+                            ),
+                        )
+                        summary.groupNames.forEach { name ->
+                            if (name !in hidden) {
+                                add(TvGroupEntry(key = name, label = name, count = summary.groupCounts[name] ?: 0))
+                            }
                         }
                     }
                     TvPlaylistEntry(
                         playlist = playlist,
-                        channelCount = stored.size,
-                        favoriteCount = stored.count { it.favorite },
+                        channelCount = summary.channelCount,
+                        favoriteCount = summary.favoriteCount,
                         groups = groupEntries,
+                        allGroupNames = summary.groupNames,
                     )
                 }
             }
@@ -610,6 +619,44 @@ class TvGuideController(
         loadPanelEntries()
         val pid = playlistId
         if (pid == target.playlistId) requestLoad(pid, groupKey, keepFocus = true)
+        panelFocus = panelFocus.coerceIn(0, (groupRows().size - 1).coerceAtLeast(0))
+    }
+
+    /** Opens the Hide/Unhide groups side window for the playlist behind [target]. */
+    fun openGroupVisibility(target: TvSortTarget) {
+        val entry = panelEntries.firstOrNull { it.playlist.id == target.playlistId }
+        val playlist = AppModule.playlists.playlist(target.playlistId) ?: entry?.playlist
+        val allGroups = entry?.allGroupNames?.takeIf { it.isNotEmpty() }
+            ?: AppModule.playlists.groups(target.playlistId)
+        hideGroupsTarget = TvGroupVisibilityTarget(
+            playlistId = target.playlistId,
+            playlistName = playlist?.name ?: target.playlistName,
+            groups = allGroups,
+        )
+        hideGroupsHidden = playlist?.hiddenGroups.orEmpty()
+        hideGroupsFocus = 0
+    }
+
+    /** Hides one real group, e.g. from the group long-press menu. */
+    suspend fun hideGroup(playlistId: String, group: String) {
+        setGroupVisible(playlistId, group, visible = false)
+    }
+
+    /**
+     * Persists whether [group] is visible on the playlist (survives restarts and refreshes),
+     * refreshes the side panel and reloads the guide when the active playlist is affected.
+     */
+    suspend fun setGroupVisible(playlistId: String, group: String, visible: Boolean) {
+        withContext(Dispatchers.IO) {
+            AppModule.playlists.setGroupHidden(playlistId, group, hidden = !visible)
+        }
+        val hidden = withContext(Dispatchers.IO) { AppModule.playlists.hiddenGroups(playlistId) }
+        if (hideGroupsTarget?.playlistId == playlistId) hideGroupsHidden = hidden
+        loadPanelEntries()
+        if (this.playlistId == playlistId) {
+            val nextGroup = if (!visible && groupKey == group) Playlist.GROUP_ALL else groupKey
+            requestLoad(playlistId, nextGroup, keepFocus = true)
+        }
         panelFocus = panelFocus.coerceIn(0, (groupRows().size - 1).coerceAtLeast(0))
     }
 

@@ -940,7 +940,7 @@ internal fun TvGuideOverlay(
         ) {
             if (viewportWidthPx <= 0) return@LaunchedEffect
             val channel = controller.currentChannel() ?: return@LaunchedEffect
-            val list = controller.guide[channel.guideKey].orEmpty()
+            val list = controller.programsFor(channel)
             val program = list.getOrNull(controller.focusProgram)
             val pxPerMinute = with(density) { OV_PX_PER_MINUTE.toPx() }
             val totalWidthPx = with(density) { gridWidth.toPx() }
@@ -1033,7 +1033,7 @@ internal fun TvGuideOverlay(
                 modifier = Modifier.fillMaxWidth().weight(1f),
             ) {
                 itemsIndexed(controller.channels, key = { _, channel -> channel.id }) { index, channel ->
-                    val programs = controller.guide[channel.guideKey].orEmpty()
+                    val programs = controller.programsFor(channel)
                     val isFocusedChannel = controller.focusChannel == index
                     Row(Modifier.fillMaxWidth().height(OV_ROW_HEIGHT)) {
                         Row(

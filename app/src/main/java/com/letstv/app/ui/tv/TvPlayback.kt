@@ -537,8 +537,15 @@ fun TvFullscreenPlayer(
     LaunchedEffect(playback.playlistId) {
         val pid = playback.playlistId
         playlistChannels = if (pid != null) {
-            withContext(Dispatchers.IO) {
-                runCatching { AppModule.playlists.channels(pid) }.getOrDefault(emptyList())
+            if (guide.playlistId == pid && guide.allChannels.isNotEmpty()) {
+                guide.allChannels
+            } else {
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        AppModule.playlists.playlist(pid)?.let(AppTvGuideCache::loadPlaylist)?.orderedAllChannels
+                            ?: AppModule.playlists.channels(pid)
+                    }.getOrDefault(emptyList())
+                }
             }
         } else {
             emptyList()
@@ -553,12 +560,20 @@ fun TvFullscreenPlayer(
         programs = if (pid != null && channel != null) {
             val loaded = runCatching {
                 withContext(Dispatchers.IO) {
-                    AppModule.epg.guideForChannels(
-                        playlistId = pid,
-                        from = anchor - 6 * 60 * 60_000L,
-                        to = anchor + 24 * 60 * 60_000L,
-                        channelIds = setOf(channel.guideKey),
-                    )[channel.guideKey].orEmpty().sortedBy { it.start }
+                    val playlist = AppModule.playlists.playlist(pid)
+                    if (playlist != null) {
+                        val cached = AppTvGuideCache.loadPlaylist(playlist)
+                        val from = anchor - 6 * 60 * 60_000L
+                        val to = anchor + 24 * 60 * 60_000L
+                        AppTvGuideCache.loadGuide(pid, cached, from, to)[channel.guideKey].orEmpty()
+                    } else {
+                        AppModule.epg.guideForChannels(
+                            playlistId = pid,
+                            from = anchor - 6 * 60 * 60_000L,
+                            to = anchor + 24 * 60 * 60_000L,
+                            channelIds = setOf(channel.guideKey),
+                        )[channel.guideKey].orEmpty().sortedBy { it.start }
+                    }
                 }
             }.getOrDefault(emptyList())
             if (loaded.isEmpty()) {

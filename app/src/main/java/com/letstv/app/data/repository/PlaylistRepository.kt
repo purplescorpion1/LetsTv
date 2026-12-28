@@ -437,11 +437,11 @@ class PlaylistRepository(
         AppStorage.upsertPlaylist(playlist.copy(groupChannelOrder = next))
     }
 
-    /** Group titles currently hidden from the mobile channel list. */
+    /** Group titles currently hidden from the channel lists (mobile and Android TV). */
     fun hiddenGroups(playlistId: String): Set<String> =
         playlist(playlistId)?.hiddenGroups.orEmpty()
 
-    /** Hides or restores one group in the mobile channel list. */
+    /** Hides or restores one group. Stored on the playlist so restarts and refreshes keep it. */
     fun setGroupHidden(playlistId: String, group: String, hidden: Boolean) {
         val playlist = playlist(playlistId) ?: return
         val next = if (hidden) playlist.hiddenGroups + group else playlist.hiddenGroups - group
@@ -744,12 +744,16 @@ class EpgRepository(
      * Automatically refreshes any EPG linked to [playlistId] (including shared guides) if no
      * channel currently has EPG data or if the source has not been refreshed within 24 hours.
      */
-    fun autoRefreshIfNeeded(playlistId: String): Job = scope.launch {
+    fun autoRefreshIfNeeded(
+        playlistId: String,
+        preloadedChannels: List<Channel>? = null,
+        preloadedGuideWindow: Map<String, List<Program>>? = null,
+    ): Job = scope.launch {
         val sources = sources(playlistId)
         if (sources.isEmpty()) return@launch
         val now = clock()
-        val channels = AppStorage.loadChannels(playlistId)
-        val currentGuide = AppStorage.loadGuideWindow(
+        val channels = preloadedChannels ?: AppStorage.loadChannels(playlistId)
+        val currentGuide = preloadedGuideWindow ?: AppStorage.loadGuideWindow(
             playlistId,
             now,
             now + EPG_AUTO_REFRESH_WINDOW_MS,
@@ -822,6 +826,7 @@ class EpgRepository(
     }
 
     fun notifyLibraryChanged() {
+        AppStorage.tvCacheListener?.onLibraryCleared()
         _guideRevision.update { it + 1 }
     }
 

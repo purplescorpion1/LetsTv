@@ -123,6 +123,42 @@ private data class EpgChoice(
     val sampleRange: String?,
 )
 
+private enum class TvSortAction {
+    REFRESH,
+    BY_NAME,
+    AS_PLAYLIST,
+    HIDE_GROUP,
+    HIDE_UNHIDE_GROUPS,
+}
+
+private data class TvSortMenuItem(
+    val label: String,
+    val detail: String,
+    val action: TvSortAction,
+)
+
+/** Rows of the long-press menu: playlist header menu or group menu, in display order. */
+private fun sortMenuItems(target: TvSortTarget): List<TvSortMenuItem> = buildList {
+    if (target.groupKey == null) {
+        add(TvSortMenuItem("Refresh playlist", "Reload channels from the playlist source", TvSortAction.REFRESH))
+        add(TvSortMenuItem("By name", "Alphabetical channel order", TvSortAction.BY_NAME))
+        add(TvSortMenuItem("As playlist", "Order the playlist lists them in", TvSortAction.AS_PLAYLIST))
+        add(
+            TvSortMenuItem(
+                label = "Hide/Unhide groups",
+                detail = "Tick the groups to keep visible for this playlist",
+                action = TvSortAction.HIDE_UNHIDE_GROUPS,
+            ),
+        )
+    } else {
+        add(TvSortMenuItem("By name", "Alphabetical channel order", TvSortAction.BY_NAME))
+        add(TvSortMenuItem("As playlist", "Order the playlist lists them in", TvSortAction.AS_PLAYLIST))
+        if (target.groupKey != Playlist.GROUP_ALL && target.groupKey != Playlist.GROUP_FAVORITES) {
+            add(TvSortMenuItem("Hide group", "Remove this group from the list", TvSortAction.HIDE_GROUP))
+        }
+    }
+}
+
 @Composable
 fun TvGuideScreen(
     controller: TvGuideController,
@@ -181,6 +217,7 @@ fun TvGuideScreen(
         controller.assignEpgChannel,
         controller.actionTarget,
         controller.sortTarget,
+        controller.hideGroupsTarget,
         controller.panel,
         controller.recordProgram,
         controller.manualRecordChannel,
@@ -189,7 +226,8 @@ fun TvGuideScreen(
             controller.recordProgram == null &&
             controller.manualRecordChannel == null &&
             controller.actionTarget == null &&
-            controller.sortTarget == null
+            controller.sortTarget == null &&
+            controller.hideGroupsTarget == null
         ) {
             runCatching { guideFocus.requestFocus() }
         }
@@ -268,6 +306,7 @@ fun TvGuideScreen(
 
     var actionCenterDown by remember { mutableStateOf(false) }
     var sortCenterDown by remember { mutableStateOf(false) }
+    var hideGroupsCenterDown by remember { mutableStateOf(false) }
 
     fun openActionMenu() {
         val channel = controller.currentChannel() ?: return
@@ -336,6 +375,59 @@ fun TvGuideScreen(
                 val up = event.type == KeyEventType.KeyUp
                 val repeat = event.nativeKeyEvent.repeatCount
 
+                // ------------------------------------------ hide/unhide groups side window
+                val hideGroupsTarget = controller.hideGroupsTarget
+                if (hideGroupsTarget != null) {
+                    val count = hideGroupsTarget.groups.size
+                    val maxIndex = (count - 1).coerceAtLeast(0)
+                    val isCenter = event.key == Key.DirectionCenter || event.key == Key.Enter ||
+                        event.key == Key.NumPadEnter || event.key == Key.ButtonA
+                    if (isCenter) {
+                        if (down && repeat == 0) {
+                            hideGroupsCenterDown = true
+                            return@onPreviewKeyEvent true
+                        }
+                        if (up) {
+                            if (hideGroupsCenterDown && count > 0) {
+                                val focus = controller.hideGroupsFocus.coerceIn(0, maxIndex)
+                                val group = hideGroupsTarget.groups[focus]
+                                val currentlyHidden = group in controller.hideGroupsHidden
+                                scope.launch {
+                                    controller.setGroupVisible(
+                                        hideGroupsTarget.playlistId,
+                                        group,
+                                        visible = currentlyHidden,
+                                    )
+                                }
+                            }
+                            hideGroupsCenterDown = false
+                            return@onPreviewKeyEvent true
+                        }
+                        return@onPreviewKeyEvent true
+                    }
+                    when {
+                        down && event.key == Key.DirectionUp -> {
+                            if (count > 0) {
+                                controller.hideGroupsFocus =
+                                    (controller.hideGroupsFocus - 1).coerceAtLeast(0)
+                            }
+                            return@onPreviewKeyEvent true
+                        }
+                        down && event.key == Key.DirectionDown -> {
+                            if (count > 0) {
+                                controller.hideGroupsFocus =
+                                    (controller.hideGroupsFocus + 1).coerceAtMost(maxIndex)
+                            }
+                            return@onPreviewKeyEvent true
+                        }
+                        down && event.key == Key.DirectionLeft -> {
+                            controller.hideGroupsTarget = null
+                            return@onPreviewKeyEvent true
+                        }
+                    }
+                    return@onPreviewKeyEvent false
+                }
+
                 // ------------------------------------------------ long-press overlays
                 val actionTarget = controller.actionTarget
                 if (actionTarget != null) {
@@ -372,9 +464,8 @@ fun TvGuideScreen(
 
                 val sortTarget = controller.sortTarget
                 if (sortTarget != null) {
-                    val hasRefresh = sortTarget.groupKey == null
-                    val sortRows = if (hasRefresh) 3 else 2
-                    val sortMax = sortRows - 1
+                    val items = sortMenuItems(sortTarget)
+                    val sortMax = items.lastIndex
                     val isCenter = event.key == Key.DirectionCenter || event.key == Key.Enter ||
                         event.key == Key.NumPadEnter || event.key == Key.ButtonA
                     if (isCenter) {
@@ -385,49 +476,76 @@ fun TvGuideScreen(
                         if (up) {
                             if (sortCenterDown) {
                                 val focus = controller.sortFocus.coerceIn(0, sortMax)
-                                if (hasRefresh && focus == 0) {
-                                    controller.sortTarget = null
-                                    scope.launch {
-                                        Toast.makeText(
-                                            context,
-                                            "Refreshing ${sortTarget.playlistName}…",
-                                            Toast.LENGTH_SHORT,
-                                        ).show()
-                                        val result = runCatching {
-                                            withContext(Dispatchers.IO) {
-                                                AppModule.playlists.refresh(sortTarget.playlistId)
+                                when (items[focus].action) {
+                                    TvSortAction.REFRESH -> {
+                                        controller.sortTarget = null
+                                        scope.launch {
+                                            Toast.makeText(
+                                                context,
+                                                "Refreshing ${sortTarget.playlistName}…",
+                                                Toast.LENGTH_SHORT,
+                                            ).show()
+                                            val result = runCatching {
+                                                withContext(Dispatchers.IO) {
+                                                    AppModule.playlists.refresh(sortTarget.playlistId)
+                                                }
+                                            }
+                                            result.onSuccess {
+                                                Toast.makeText(
+                                                    context,
+                                                    "Playlist refreshed",
+                                                    Toast.LENGTH_SHORT,
+                                                ).show()
+                                            }.onFailure { failure ->
+                                                Toast.makeText(
+                                                    context,
+                                                    failure.message ?: "Refresh failed",
+                                                    Toast.LENGTH_SHORT,
+                                                ).show()
+                                            }
+                                            controller.loadPanelEntries()
+                                            if (controller.playlistId == sortTarget.playlistId) {
+                                                controller.requestLoad(
+                                                    sortTarget.playlistId,
+                                                    controller.groupKey,
+                                                    keepFocus = true,
+                                                )
                                             }
                                         }
-                                        result.onSuccess {
-                                            Toast.makeText(
-                                                context,
-                                                "Playlist refreshed",
-                                                Toast.LENGTH_SHORT,
-                                            ).show()
-                                        }.onFailure { failure ->
-                                            Toast.makeText(
-                                                context,
-                                                failure.message ?: "Refresh failed",
-                                                Toast.LENGTH_SHORT,
-                                            ).show()
-                                        }
-                                        controller.loadPanelEntries()
-                                        if (controller.playlistId == sortTarget.playlistId) {
-                                            controller.requestLoad(
-                                                sortTarget.playlistId,
-                                                controller.groupKey,
-                                                keepFocus = true,
-                                            )
+                                    }
+
+                                    TvSortAction.BY_NAME -> {
+                                        scope.launch {
+                                            controller.applySort(sortTarget, PlaylistOrder.ALPHABETICAL)
                                         }
                                     }
-                                } else {
-                                    val orderFocus = if (hasRefresh) focus - 1 else focus
-                                    val order = if (orderFocus == 0) {
-                                        PlaylistOrder.ALPHABETICAL
-                                    } else {
-                                        PlaylistOrder.AS_PLAYLIST
+
+                                    TvSortAction.AS_PLAYLIST -> {
+                                        scope.launch {
+                                            controller.applySort(sortTarget, PlaylistOrder.AS_PLAYLIST)
+                                        }
                                     }
-                                    scope.launch { controller.applySort(sortTarget, order) }
+
+                                    TvSortAction.HIDE_GROUP -> {
+                                        controller.sortTarget = null
+                                        val group = sortTarget.groupKey
+                                        if (group != null) {
+                                            val label = sortTarget.label
+                                            scope.launch {
+                                                controller.hideGroup(sortTarget.playlistId, group)
+                                                Toast.makeText(
+                                                    context,
+                                                    "$label hidden — hold OK on the playlist to pick Hide/Unhide groups",
+                                                    Toast.LENGTH_SHORT,
+                                                ).show()
+                                            }
+                                        }
+                                    }
+
+                                    TvSortAction.HIDE_UNHIDE_GROUPS -> {
+                                        controller.sortTarget = null
+                                        controller.openGroupVisibility(sortTarget)
+                                    }
                                 }
                             }
                             sortCenterDown = false
@@ -780,14 +898,13 @@ fun TvGuideScreen(
             }
         }
 
-        // Playlist header menu (refresh + sort) or group sort menu.
+        // Playlist header menu (refresh + sort + group visibility) or group sort/hide menu.
         controller.sortTarget?.let { target ->
-            val hasRefresh = target.groupKey == null
-            val orderOffset = if (hasRefresh) 1 else 0
+            val items = sortMenuItems(target)
             TvOverlayScrim {
                 TvOverlayCard(width = 440.dp) {
                     Text(
-                        text = if (hasRefresh) "Playlist options" else "Sort channels · group",
+                        text = if (target.groupKey == null) "Playlist options" else "Sort channels · group",
                         style = MaterialTheme.typography.labelMedium,
                         color = TvOnSurfaceVariant,
                     )
@@ -799,7 +916,7 @@ fun TvGuideScreen(
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        text = if (hasRefresh) {
+                        text = if (target.groupKey == null) {
                             "Refresh re-downloads this playlist's channels; sorting applies to every group until overridden."
                         } else {
                             "Overrides the playlist setting for this group only."
@@ -808,25 +925,20 @@ fun TvGuideScreen(
                         color = TvOnSurfaceVariant,
                     )
                     Spacer(Modifier.height(10.dp))
-                    if (hasRefresh) {
+                    items.forEachIndexed { index, item ->
                         TvOverlayRow(
-                            label = "Refresh playlist",
-                            detail = "Reload channels from the playlist source",
-                            focused = controller.sortFocus == 0,
+                            label = item.label,
+                            detail = item.detail,
+                            focused = controller.sortFocus == index,
                         )
                     }
-                    TvOverlayRow(
-                        label = "By name",
-                        detail = "Alphabetical channel order",
-                        focused = controller.sortFocus == orderOffset,
-                    )
-                    TvOverlayRow(
-                        label = "As playlist",
-                        detail = "Order the playlist lists them in",
-                        focused = controller.sortFocus == orderOffset + 1,
-                    )
                 }
             }
+        }
+
+        // Hide/Unhide groups side window opened from the playlist long-press menu.
+        controller.hideGroupsTarget?.let { target ->
+            TvGroupVisibilityWindow(controller = controller, target = target)
         }
 
         // Long-press Assign EPG picker: every channel id present in the guide linked to this playlist.
@@ -903,12 +1015,22 @@ private fun GuideContent(
 
     val focusedChannel = controller.currentChannel()
     val focusedProgram = controller.focusedProgram()
+    val activeTasksByChannel = remember(recordings, controller.playlistId) {
+        val pid = controller.playlistId.orEmpty()
+        if (recordings.isEmpty() || pid.isEmpty()) emptyMap()
+        else recordings.filter { it.isActive && it.playlistId == pid }.groupBy { it.channel.id }
+    }
     val heroProgram = focusedProgram ?: focusedChannel?.let { channel ->
-        val list = controller.guide[channel.guideKey].orEmpty()
+        val list = controller.programsFor(channel)
         list.getOrNull(TvGuideMath.liveProgramIndex(list, controller.now))
     }
     val heroTask = if (focusedChannel != null && heroProgram != null) {
-        findActiveProgramTask(recordings, controller.playlistId.orEmpty(), focusedChannel, heroProgram)
+        findActiveProgramTask(
+            activeTasksByChannel[focusedChannel.id].orEmpty(),
+            controller.playlistId.orEmpty(),
+            focusedChannel,
+            heroProgram,
+        )
     } else null
 
     LaunchedEffect(controller.focusChannel, controller.channels) {
@@ -926,7 +1048,7 @@ private fun GuideContent(
     ) {
         if (viewportWidthPx <= 0) return@LaunchedEffect
         val channel = controller.currentChannel() ?: return@LaunchedEffect
-        val list = controller.guide[channel.guideKey].orEmpty()
+        val list = controller.programsFor(channel)
         val program = list.getOrNull(controller.focusProgram)
         val pxPerMinute = with(density) { PX_PER_MINUTE.toPx() }
         val totalWidthPx = with(density) { gridWidth.toPx() }
@@ -1112,14 +1234,15 @@ private fun GuideContent(
             modifier = Modifier.fillMaxWidth().weight(1f),
         ) {
             itemsIndexed(controller.channels, key = { _, channel -> channel.id }) { index, channel ->
-                val programs = controller.guide[channel.guideKey].orEmpty()
+                val programs = controller.programsFor(channel)
+                val channelTasks = activeTasksByChannel[channel.id].orEmpty()
                 GuideGridRow(
                     index = index,
                     channel = channel,
                     programs = programs,
                     controller = controller,
                     playback = playback,
-                    recordings = recordings,
+                    channelTasks = channelTasks,
                     hScroll = hScroll,
                     gridWidth = gridWidth,
                     viewportWidthPx = viewportWidthPx,
@@ -1136,7 +1259,7 @@ private fun GuideGridRow(
     programs: List<Program>,
     controller: TvGuideController,
     playback: TvPlaybackController,
-    recordings: List<RecordingTask>,
+    channelTasks: List<RecordingTask>,
     hScroll: androidx.compose.foundation.ScrollState,
     gridWidth: Dp,
     viewportWidthPx: Int,
@@ -1244,12 +1367,16 @@ private fun GuideGridRow(
                         past -> TvSurface.copy(alpha = 0.72f)
                         else -> TvSurface
                     }
-                    val task = findActiveProgramTask(
-                        recordings,
-                        controller.playlistId.orEmpty(),
-                        channel,
-                        program,
-                    )
+                    val task = if (channelTasks.isEmpty()) {
+                        null
+                    } else {
+                        findActiveProgramTask(
+                            channelTasks,
+                            controller.playlistId.orEmpty(),
+                            channel,
+                            program,
+                        )
+                    }
                     val pxPerMinute = with(density) { PX_PER_MINUTE.toPx() }
                     val blockLeftPx = startMinutes.toFloat() * pxPerMinute + with(density) { 2.dp.toPx() }
                     val blockWidthPx = (endMinutes - startMinutes).toFloat() * pxPerMinute -
@@ -1697,6 +1824,139 @@ private fun TvOverlayRow(label: String, detail: String, focused: Boolean) {
                 color = if (focused) Color.White.copy(alpha = 0.85f) else TvOnSurfaceVariant,
             )
         }
+    }
+}
+
+@Composable
+private fun TvGroupVisibilityWindow(
+    controller: TvGuideController,
+    target: TvGroupVisibilityTarget,
+) {
+    val hidden = controller.hideGroupsHidden
+    val groups = target.groups
+    val visibleCount = groups.count { it !in hidden }
+    val hiddenCount = groups.size - visibleCount
+    val listState = rememberLazyListState()
+    LaunchedEffect(controller.hideGroupsFocus, groups.size) {
+        if (groups.isNotEmpty()) {
+            listState.animateScrollToItem(controller.hideGroupsFocus.coerceIn(0, groups.lastIndex))
+        }
+    }
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.58f)),
+    ) {
+        Column(
+            modifier = Modifier
+                .align(Alignment.CenterEnd)
+                .fillMaxHeight()
+                .width(480.dp)
+                .background(Color(0xFF11151A))
+                .border(1.dp, TvOutline.copy(alpha = 0.6f))
+                .padding(horizontal = 18.dp, vertical = 18.dp),
+        ) {
+            Text(
+                text = "Hide/Unhide groups",
+                style = MaterialTheme.typography.titleLarge.copy(fontSize = 20.sp),
+                color = Color.White,
+            )
+            Text(
+                text = target.playlistName,
+                style = MaterialTheme.typography.titleMedium,
+                color = TvBlue,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = "$visibleCount visible · $hiddenCount hidden · tick to show, untick to hide. Saved with the playlist.",
+                style = MaterialTheme.typography.labelMedium,
+                color = TvOnSurfaceVariant,
+            )
+            Spacer(Modifier.height(12.dp))
+            if (groups.isEmpty()) {
+                Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    Text(
+                        text = "This playlist has no groups.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TvOnSurfaceVariant,
+                    )
+                }
+            } else {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    itemsIndexed(groups, key = { _, group -> group }) { index, group ->
+                        GroupVisibilityRow(
+                            label = group,
+                            visible = group !in hidden,
+                            focused = controller.hideGroupsFocus == index,
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+            Text(
+                text = "OK: tick / untick · Up / Down: move · Left / Back: close",
+                style = MaterialTheme.typography.labelMedium.copy(fontSize = 10.5.sp),
+                color = TvOnSurfaceVariant.copy(alpha = 0.75f),
+            )
+        }
+    }
+}
+
+@Composable
+private fun GroupVisibilityRow(label: String, visible: Boolean, focused: Boolean) {
+    val shape = RoundedCornerShape(8.dp)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(
+                if (focused) TvBlue
+                else if (visible) TvSurface
+                else TvSurface.copy(alpha = 0.55f),
+            )
+            .then(if (focused) Modifier.border(2.dp, Color.White, shape) else Modifier)
+            .padding(horizontal = 12.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        val boxShape = RoundedCornerShape(5.dp)
+        Box(
+            modifier = Modifier
+                .size(22.dp)
+                .clip(boxShape)
+                .background(if (visible) Color.White else Color.Transparent)
+                .border(1.5.dp, if (focused || visible) Color.White else TvOnSurfaceVariant, boxShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (visible) {
+                Text(
+                    text = "✓",
+                    color = TvBlue,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+        }
+        Spacer(Modifier.width(10.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp),
+            color = if (visible || focused) Color.White else TvOnSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Spacer(Modifier.width(8.dp))
+        Text(
+            text = if (visible) "Visible" else "Hidden",
+            style = MaterialTheme.typography.labelMedium,
+            color = if (focused) Color.White.copy(alpha = 0.85f) else TvOnSurfaceVariant,
+        )
     }
 }
 

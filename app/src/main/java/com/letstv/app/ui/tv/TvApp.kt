@@ -137,10 +137,11 @@ fun TvApp() {
         // Prefer the last channel that was actually played: open its playlist in the channel's
         // own group (or All channels when ungrouped) with the cursor sitting on that channel.
         val lastPlayed = withContext(Dispatchers.IO) {
+            AppTvGuideCache.pruneOrphans(initialPlaylists)
             val entry = playback.recentChannels.firstOrNull() ?: return@withContext null
             runCatching {
-                if (AppModule.playlists.playlist(entry.playlistId) == null) return@runCatching null
-                AppModule.playlists.channels(entry.playlistId).firstOrNull { it.id == entry.channelId }
+                val playlist = AppModule.playlists.playlist(entry.playlistId) ?: return@runCatching null
+                AppTvGuideCache.loadPlaylist(playlist).orderedAllChannels.firstOrNull { it.id == entry.channelId }
             }.getOrNull()?.let { channel ->
                 Triple(
                     entry.playlistId,
@@ -282,6 +283,10 @@ fun TvApp() {
                 }
                 if (guide.actionTarget != null) {
                     guide.actionTarget = null
+                    return true
+                }
+                if (guide.hideGroupsTarget != null) {
+                    guide.hideGroupsTarget = null
                     return true
                 }
                 if (guide.sortTarget != null) {

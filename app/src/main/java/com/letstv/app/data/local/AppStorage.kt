@@ -31,6 +31,16 @@ import java.io.RandomAccessFile
  */
 object AppStorage {
 
+    interface TvCacheListener {
+        fun onPlaylistChanged(playlistId: String)
+        fun onPlaylistDeleted(playlistId: String)
+        fun onEpgChanged(playlistIds: Collection<String>)
+        fun onLibraryCleared()
+    }
+
+    @Volatile
+    var tvCacheListener: TvCacheListener? = null
+
     private var context: Context? = null
 
     fun init(context: Context) {
@@ -49,6 +59,16 @@ object AppStorage {
     private val channelsDir: File get() = File(rootDir, "channels")
     private val epgDir: File get() = File(rootDir, "epg")
     private val programsDir: File get() = File(rootDir, "programs")
+
+    fun tvCacheDirectory(): File = File(rootDir, "tv_cache")
+    fun channelsFileLengthAndModified(playlistId: String): Pair<Long, Long> {
+        val file = File(channelsDir, "$playlistId.jsonl")
+        return if (file.exists()) file.length() to file.lastModified() else 0L to 0L
+    }
+    fun programsFileLengthAndModified(epgSourceId: String): Pair<Long, Long> {
+        val file = programsFile(epgSourceId)
+        return if (file.exists()) file.length() to file.lastModified() else 0L to 0L
+    }
 
     // ---------------------------------------------------------------- playlists
 
@@ -73,6 +93,7 @@ object AppStorage {
         val idx = all.indexOfFirst { it.id == playlist.id }
         if (idx >= 0) all[idx] = playlist else all.add(playlist)
         savePlaylists(all)
+        tvCacheListener?.onPlaylistChanged(playlist.id)
     }
 
     @Synchronized
@@ -92,6 +113,7 @@ object AppStorage {
         savePlaylists(loadPlaylists().filterNot { it.id == id })
         File(channelsDir, "$id.jsonl").delete()
         File(channelsDir, "$id.json").delete()
+        tvCacheListener?.onPlaylistDeleted(id)
     }
 
     // ----------------------------------------------------------------- channels
@@ -140,6 +162,7 @@ object AppStorage {
             }
         }
         File(channelsDir, "$playlistId.json").delete()
+        tvCacheListener?.onPlaylistChanged(playlistId)
     }
 
     @Synchronized
@@ -175,8 +198,10 @@ object AppStorage {
     fun upsertEpgSource(source: EpgSource) {
         val all = loadEpgSources().toMutableList()
         val idx = all.indexOfFirst { it.id == source.id }
+        val previousIds = if (idx >= 0) all[idx].playlistIds else emptyList()
         if (idx >= 0) all[idx] = source else all.add(source)
         saveEpgSources(all)
+        tvCacheListener?.onEpgChanged((previousIds + source.playlistIds).distinct())
     }
 
     /** Attaches an existing guide to another playlist without re-downloading it. */
@@ -187,6 +212,7 @@ object AppStorage {
         if (source.isLinkedTo(playlistId)) return source
         val updated = source.copy(playlistIds = source.playlistIds + playlistId)
         saveEpgSources(all.map { if (it.id == sourceId) updated else it })
+        tvCacheListener?.onEpgChanged(listOf(playlistId))
         return updated
     }
 
@@ -202,12 +228,16 @@ object AppStorage {
         } else {
             saveEpgSources(all.map { if (it.id == sourceId) it.copy(playlistIds = ids) else it })
         }
+        tvCacheListener?.onEpgChanged(listOf(playlistId))
     }
 
     @Synchronized
     fun deleteEpgSource(sourceId: String) {
-        saveEpgSources(loadEpgSources().filterNot { it.id == sourceId })
+        val all = loadEpgSources()
+        val affected = all.firstOrNull { it.id == sourceId }?.playlistIds.orEmpty()
+        saveEpgSources(all.filterNot { it.id == sourceId })
         deletePrograms(sourceId)
+        if (affected.isNotEmpty()) tvCacheListener?.onEpgChanged(affected)
     }
 
     /**
@@ -299,6 +329,8 @@ object AppStorage {
     fun finishProgramIndex(epgSourceId: String) {
         val builder = indexBuilders.remove(epgSourceId) ?: return
         builder.write(programsIndexFile(epgSourceId), programsFile(epgSourceId).length())
+        val affected = loadEpgSources().firstOrNull { it.id == epgSourceId }?.playlistIds.orEmpty()
+        if (affected.isNotEmpty()) tvCacheListener?.onEpgChanged(affected)
     }
 
     @Synchronized
@@ -528,6 +560,7 @@ object AppStorage {
             }
         }
         saveEpgSources(restoredSources)
+        tvCacheListener?.onLibraryCleared()
     }
 
     @Synchronized
@@ -538,6 +571,7 @@ object AppStorage {
         channelsDir.mkdirs()
         epgDir.mkdirs()
         programsDir.mkdirs()
+        tvCacheListener?.onLibraryCleared()
     }
 
     // ------------------------------------------------------------------- writing

@@ -101,7 +101,7 @@ fun TvVodScreen(
         loading = true
         items = withContext(Dispatchers.IO) {
             AppModule.playlists.playlists().flatMap { playlist ->
-                AppModule.playlists.channels(playlist.id)
+                AppTvGuideCache.loadPlaylist(playlist).orderedAllChannels
                     .filter { TvGuideMath.isVodChannel(it) }
                     .map { channel -> TvVodItem(playlist.id, playlist.name, channel) }
             }
