@@ -369,6 +369,31 @@ object AppStorage {
         return out.mapValues { (_, list) -> list.sortedBy { it.start } }
     }
 
+    /**
+     * Every stored programme from every source attached to [playlistId], grouped by XMLTV channel
+     * id and sorted by start time. One sequential pass per source file; the TV guide browses the
+     * whole stored guide instead of a fixed time window.
+     */
+    @Synchronized
+    fun loadAllGuide(playlistId: String): Map<String, List<Program>> {
+        val out = HashMap<String, MutableList<Program>>()
+        sourcesForPlaylist(playlistId).forEach { source ->
+            val file = programsFile(source.id)
+            if (!file.exists()) return@forEach
+            runCatching {
+                file.forEachLine { line ->
+                    if (line.isNotBlank()) {
+                        runCatching { JsonCodec.programFromJson(JSONObject(line)) }
+                            .getOrNull()?.let { program ->
+                                out.getOrPut(program.channelId) { ArrayList() }.add(program)
+                            }
+                    }
+                }
+            }
+        }
+        return out.mapValues { (_, list) -> list.sortedBy { it.start } }
+    }
+
     private fun readIndexEntries(sourceId: String, dataLength: Long, from: Long, to: Long): LongArray? {
         val file = programsIndexFile(sourceId)
         if (!file.exists()) return null

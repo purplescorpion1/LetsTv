@@ -64,8 +64,21 @@ data class Playlist(
     val stalkerDeviceId2: String? = null,
     val stalkerSerial: String? = null,
     val stalkerEpg: Boolean = true,
+    /**
+     * Per-group channel order overrides set from the TV group list. The map key is a real group
+     * title, or the synthetic keys [GROUP_ALL] / [GROUP_FAVORITES]; a missing key follows
+     * [channelOrder]. Changing [channelOrder] clears every override so each group follows the
+     * playlist setting.
+     */
+    val groupChannelOrder: Map<String, String> = emptyMap(),
 ) {
     val isPasswordProtected: Boolean get() = !passwordHash.isNullOrBlank()
     val isXtream: Boolean get() = kind == PlaylistKind.XTREAM
     val isStalker: Boolean get() = kind == PlaylistKind.STALKER
+
+    companion object {
+        const val GROUP_ALL = "__all__"
+        const val GROUP_FAVORITES = "__fav__"
+        const val FAVORITES_LABEL = "Favorites"
+    }
 }

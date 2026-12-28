@@ -59,11 +59,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.letstv.app.data.model.Channel
 import com.letstv.app.data.model.Program
+import com.letstv.app.data.model.RecordingTask
 import com.letstv.app.di.AppModule
 import com.letstv.app.ui.components.ChannelLogo
 import com.letstv.app.ui.components.EmptyState
 import com.letstv.app.ui.components.ManualRecordDialog
 import com.letstv.app.ui.components.RecordProgramDialog
+import com.letstv.app.ui.components.RecordingStatusBadge
+import com.letstv.app.ui.components.findActiveProgramTask
 import com.letstv.app.ui.components.rememberRemoteBitmap
 import com.letstv.app.ui.theme.TvBackground
 import com.letstv.app.ui.theme.TvBlue
@@ -107,6 +110,7 @@ fun GuideScreen(
 
     val epgRevision by AppModule.epg.guideRevision.collectAsState()
     val refreshingEpgIds by AppModule.epg.refreshingSourceIds.collectAsState()
+    val recordings by AppModule.recordings.recordings.collectAsState()
     val epgRefreshing = linkedEpgIds.any { it in refreshingEpgIds }
 
     val windowStart = remember(now) { startOfHour(now) }
@@ -214,6 +218,9 @@ fun GuideScreen(
                 channel = selectedChannel,
                 program = heroProgram,
                 now = now,
+                recordingTask = if (selectedChannel != null && heroProgram != null) {
+                    findActiveProgramTask(recordings, playlistId, selectedChannel, heroProgram)
+                } else null,
                 onPlay = { selectedChannel?.let { onPlay(it.id) } },
                 onToggleFavorite = {
                     val target = selectedChannel ?: return@HeroPanel
@@ -263,8 +270,10 @@ fun GuideScreen(
             LazyColumn(Modifier.fillMaxSize()) {
                 items(channels, key = { it.id }) { channel ->
                     GuideRow(
+                        playlistId = playlistId,
                         channel = channel,
                         programs = guide[channel.guideKey].orEmpty(),
+                        recordings = recordings,
                         windowStart = windowStart,
                         now = now,
                         selected = channel.id == selectedChannelId,
@@ -335,6 +344,7 @@ private fun HeroPanel(
     channel: Channel?,
     program: Program?,
     now: Long,
+    recordingTask: RecordingTask?,
     onPlay: () -> Unit,
     onToggleFavorite: () -> Unit,
     onLongPressProgram: () -> Unit,
@@ -405,6 +415,11 @@ private fun HeroPanel(
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
+                )
+                RecordingStatusBadge(
+                    task = recordingTask,
+                    modifier = Modifier.padding(top = 6.dp),
+                    scheduledTint = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 IconButton(
                     onClick = onToggleFavorite,
@@ -478,8 +493,10 @@ private fun HeroPanel(
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun GuideRow(
+    playlistId: String,
     channel: Channel,
     programs: List<Program>,
+    recordings: List<RecordingTask>,
     windowStart: Long,
     now: Long,
     selected: Boolean,
@@ -572,13 +589,25 @@ private fun GuideRow(
                         .padding(horizontal = 8.dp, vertical = 8.dp),
                     contentAlignment = Alignment.CenterStart,
                 ) {
-                    Text(
-                        text = program.title,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = if (live) Color.White else MaterialTheme.colorScheme.onSurface,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    val recordingTask = findActiveProgramTask(recordings, playlistId, channel, program)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = program.title,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = if (live) Color.White else MaterialTheme.colorScheme.onSurface,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        if (recordingTask != null) {
+                            Spacer(Modifier.width(4.dp))
+                            RecordingStatusBadge(
+                                task = recordingTask,
+                                scheduledTint = if (live) Color.White.copy(alpha = 0.85f)
+                                else MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
                 }
             }
 

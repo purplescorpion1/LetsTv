@@ -30,7 +30,15 @@ data class Channel(
     val licenseType: String? = null,
     val licenseKey: String? = null,
     val licenseUrl: String? = null,
+    /**
+     * Manually assigned EPG channel id (Android TV "Assign EPG"). When set it overrides [tvgId]
+     * for guide lookups and survives playlist refreshes.
+     */
+    val epgOverride: String? = null,
 ) {
-    /** Stable key for guide matching: XMLTV matches on tvg-id, falling back to the display name. */
-    val guideKey: String get() = tvgId?.takeIf { it.isNotBlank() } ?: name.lowercase()
+    /** Stable key for guide matching: a manual assignment wins, then tvg-id, then the display name. */
+    val guideKey: String
+        get() = epgOverride?.takeIf { it.isNotBlank() }
+            ?: tvgId?.takeIf { it.isNotBlank() }
+            ?: name.lowercase()
 }

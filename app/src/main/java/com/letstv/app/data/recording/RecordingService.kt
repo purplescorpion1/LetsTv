@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.wifi.WifiManager
+import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
@@ -238,7 +239,11 @@ class RecordingService : Service() {
 
     private fun startInForeground() {
         val notification = buildNotification()
-        startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
     }
 
     private fun refreshNotification() {
@@ -315,7 +320,15 @@ class RecordingService : Service() {
             runCatching {
                 val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
                     ?: return@runCatching
-                wifiLock = wifi.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "LetsTv:recording").apply {
+                // WIFI_MODE_FULL_LOW_LATENCY is API 29+; older Android 8/9 devices use the
+                // high-performance lock so a recording keeps running with the screen off.
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    @Suppress("DEPRECATION")
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                wifiLock = wifi.createWifiLock(mode, "LetsTv:recording")?.apply {
                     setReferenceCounted(false)
                     acquire()
                 }

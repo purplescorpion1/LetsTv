@@ -67,6 +67,7 @@ import androidx.compose.ui.unit.sp
 import com.letstv.app.data.model.Channel
 import com.letstv.app.data.model.Program
 import com.letstv.app.data.model.RecordingStatus
+import com.letstv.app.data.model.RecordingTask
 import com.letstv.app.di.AppModule
 import com.letstv.app.ui.components.ChannelLogo
 import com.letstv.app.ui.components.EmptyState
@@ -74,7 +75,9 @@ import com.letstv.app.ui.components.GroupChips
 import com.letstv.app.ui.components.LiveBadge
 import com.letstv.app.ui.components.ManualRecordDialog
 import com.letstv.app.ui.components.RecordProgramDialog
+import com.letstv.app.ui.components.RecordingStatusBadge
 import com.letstv.app.ui.components.findActiveManualTask
+import com.letstv.app.ui.components.findActiveProgramTask
 import com.letstv.app.ui.theme.TvBackground
 import com.letstv.app.ui.theme.TvBlue
 import com.letstv.app.ui.theme.TvGreen
@@ -501,6 +504,7 @@ private fun DayGuideSheet(
                         DayProgramRow(
                             program = program,
                             live = program.isLiveAt(now),
+                            recordingTask = findActiveProgramTask(recordings, playlistId, channel, program),
                             onLongPress = { onLongPressProgram(program) },
                         )
                     }
@@ -512,7 +516,12 @@ private fun DayGuideSheet(
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun DayProgramRow(program: Program, live: Boolean, onLongPress: () -> Unit) {
+private fun DayProgramRow(
+    program: Program,
+    live: Boolean,
+    recordingTask: RecordingTask?,
+    onLongPress: () -> Unit,
+) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -530,14 +539,25 @@ private fun DayProgramRow(program: Program, live: Boolean, onLongPress: () -> Un
             maxLines = 1,
         )
         Column(Modifier.weight(1f)) {
-            Text(
-                text = program.title,
-                style = MaterialTheme.typography.bodyMedium,
-                fontWeight = if (live) FontWeight.SemiBold else FontWeight.Normal,
-                color = if (live) Color.White else MaterialTheme.colorScheme.onSurface,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = program.title,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = if (live) FontWeight.SemiBold else FontWeight.Normal,
+                    color = if (live) Color.White else MaterialTheme.colorScheme.onSurface,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                if (recordingTask != null) {
+                    Spacer(Modifier.width(5.dp))
+                    RecordingStatusBadge(
+                        task = recordingTask,
+                        scheduledTint = if (live) Color.White.copy(alpha = 0.85f)
+                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
             program.description?.takeIf { it.isNotBlank() }?.let { description ->
                 Spacer(Modifier.height(2.dp))
                 Text(

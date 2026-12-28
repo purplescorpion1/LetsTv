@@ -1,6 +1,9 @@
 package com.letstv.app.ui
 
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -23,16 +26,77 @@ import com.letstv.app.ui.screen.RecordingSettingsScreen
 import com.letstv.app.ui.screen.RecordingsScreen
 import com.letstv.app.ui.screen.SettingsScreen
 import com.letstv.app.ui.theme.LetsTvTheme
+import com.letstv.app.ui.tv.TvApp
+import com.letstv.app.ui.tv.TvBackBus
+import com.letstv.app.ui.tv.isTelevision
 
 class MainActivity : ComponentActivity() {
+
+    /** TV devices get the remote-first layout; phones/tablets keep the mobile layout untouched. */
+    private val tvMode: Boolean by lazy(LazyThreadSafetyMode.NONE) { isTelevision() }
+    private val tvBackHandler = Handler(Looper.getMainLooper())
+    private var tvBackDown = false
+    private var tvBackLongFired = false
+    private val tvBackLongRunnable = Runnable {
+        if (tvBackDown) {
+            tvBackLongFired = true
+            TvBackBus.handler?.invoke(true)
+        }
+    }
+
+    private fun resetTvBack() {
+        tvBackHandler.removeCallbacks(tvBackLongRunnable)
+        tvBackDown = false
+        tvBackLongFired = false
+    }
+
+    override fun onDestroy() {
+        resetTvBack()
+        super.onDestroy()
+    }
 
     /**
      * While a Cast session is running the phone's volume rocker must not reach the receiver: the
      * Cast media session is disabled in `CastOptionsProvider` and these keys are consumed here
      * before the window or any remote-display volume provider can see them. Local playback is
      * stopped during a cast, so there is no local stream volume to adjust either.
+     *
+     * On Android TV the Back key is tracked here so the TV layout can distinguish a short tap
+     * from a two-second hold: short Back closes one overlay/panel layer, while holding Back for
+     * two seconds stops a fullscreen stream (or opens it / leaves to home on the guide).
      */
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (tvMode) {
+            if (event.keyCode == KeyEvent.KEYCODE_BACK) {
+                when (event.action) {
+                    KeyEvent.ACTION_DOWN -> {
+                        if (event.repeatCount == 0 && !tvBackDown) {
+                            tvBackDown = true
+                            tvBackLongFired = false
+                            tvBackHandler.removeCallbacks(tvBackLongRunnable)
+                            tvBackHandler.postDelayed(tvBackLongRunnable, TV_LONG_PRESS_MS)
+                        }
+                        return true
+                    }
+
+                    KeyEvent.ACTION_UP -> {
+                        tvBackHandler.removeCallbacks(tvBackLongRunnable)
+                        tvBackDown = false
+                        val longAlreadyFired = tvBackLongFired
+                        tvBackLongFired = false
+                        if (!longAlreadyFired) {
+                            val handled = TvBackBus.handler?.invoke(false) ?: false
+                            if (!handled) {
+                                runCatching { onBackPressedDispatcher.onBackPressed() }
+                            }
+                        }
+                        return true
+                    }
+                }
+                return true
+            }
+            return super.dispatchKeyEvent(event)
+        }
         if (CastVolumeGuard.castActive && isVolumeKey(event.keyCode)) return true
         return super.dispatchKeyEvent(event)
     }
@@ -50,9 +114,13 @@ class MainActivity : ComponentActivity() {
         )
         setContent {
             LetsTvTheme {
-                LetsTvNavGraph()
+                if (tvMode) TvApp() else LetsTvNavGraph()
             }
         }
+    }
+
+    private companion object {
+        const val TV_LONG_PRESS_MS = 2_000L
     }
 }
 

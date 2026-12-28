@@ -1,0 +1,1821 @@
+package com.letstv.app.ui.tv
+
+import android.widget.Toast
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.outlined.StarBorder
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.foundation.focusable
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEvent
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.letstv.app.data.model.Channel
+import com.letstv.app.data.model.Playlist
+import com.letstv.app.data.model.PlaylistOrder
+import com.letstv.app.data.model.Program
+import com.letstv.app.data.model.RecordingStatus
+import com.letstv.app.data.model.RecordingTask
+import com.letstv.app.di.AppModule
+import com.letstv.app.ui.components.ChannelLogo
+import com.letstv.app.ui.components.ManualRecordDialog
+import com.letstv.app.ui.components.RecordProgramDialog
+import com.letstv.app.ui.components.RecordingStatusBadge
+import com.letstv.app.ui.components.findActiveManualTask
+import com.letstv.app.ui.components.findActiveProgramTask
+import com.letstv.app.ui.components.rememberNotificationPermissionRequest
+import com.letstv.app.ui.components.showRecordingOutcome
+import com.letstv.app.ui.theme.TvBackground
+import com.letstv.app.ui.theme.TvBlue
+import com.letstv.app.ui.theme.TvBlueDim
+import com.letstv.app.ui.theme.TvOnSurface
+import com.letstv.app.ui.theme.TvOnSurfaceVariant
+import com.letstv.app.ui.theme.TvOutline
+import com.letstv.app.ui.theme.TvSurface
+import com.letstv.app.ui.theme.TvSurfaceHigh
+import com.letstv.app.ui.theme.TvSurfaceHighest
+import com.letstv.app.ui.util.formatClock
+import com.letstv.app.ui.util.formatDay
+import com.letstv.app.ui.util.formatDuration
+import com.letstv.app.ui.util.formatHourLabel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+private val CHANNEL_COLUMN = 220.dp
+private val ROW_HEIGHT = 52.dp
+private val PX_PER_MINUTE = 5.dp
+private val RULER_HEIGHT = 30.dp
+private val HERO_HEIGHT = 148.dp
+private val MINI_WIDTH = 262.dp
+private val PANEL_WIDTH = 312.dp
+private val NOW_LINE = Color(0xFF8FB8FF)
+private const val LIVE_VIEWPORT_INSET = 0.11f
+
+private val MENU_ENTRIES = listOf(
+    Triple("playlists", "Playlist settings", "Add or modify playlists"),
+    Triple("epg", "EPG settings", "Add, edit, link or refresh EPG sources"),
+    Triple("vod", "VOD", "Movies and on-demand streams"),
+    Triple("recordings", "Recordings", "Scheduled and past recordings"),
+    Triple("settings", "Settings", "App, recording and backup settings"),
+)
+
+private data class EpgChoice(
+    val id: String,
+    val sampleTitle: String?,
+    val sampleRange: String?,
+)
+
+@Composable
+fun TvGuideScreen(
+    controller: TvGuideController,
+    playback: TvPlaybackController,
+    guideFocus: FocusRequester,
+    onPlayChannel: (String, Channel) -> Unit,
+    onOpenScreen: (TvScreen) -> Unit,
+    onEditPlaylist: (String?) -> Unit,
+    onSelectGroup: (playlistId: String, groupKey: String) -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val epgRevision by AppModule.epg.guideRevision.collectAsState()
+    val recordings by AppModule.recordings.recordings.collectAsState()
+    val requestNotifications = rememberNotificationPermissionRequest()
+
+    // Load requests from the controller: side panel actions, EPG/favourite edits and the 30 s
+    // EPG revision broadcast all funnel through this single loader.
+    LaunchedEffect(controller.loadRequest, epgRevision) {
+        val playlistId = controller.requestedPlaylistId ?: return@LaunchedEffect
+        controller.load(
+            playlistId = playlistId,
+            groupKey = controller.requestedGroupKey,
+            keepFocus = controller.requestedKeepFocus,
+            focusChannelId = controller.requestedFocusChannelId,
+            reuseCache = controller.requestedReuseCache,
+        )
+    }
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(30_000)
+            controller.tickNow()
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        runCatching { guideFocus.requestFocus() }
+    }
+
+    LaunchedEffect(controller.panel) {
+        val panel = controller.panel
+        if (panel == TvPanel.GROUPS || panel == TvPanel.PLAYLIST_SETTINGS) {
+            controller.loadPanelEntries()
+            if (panel == TvPanel.GROUPS) controller.applyPendingGroupFocus() else controller.panelFocus = 0
+        }
+        if (panel != TvPanel.NONE) runCatching { guideFocus.requestFocus() }
+    }
+
+    LaunchedEffect(
+        controller.assignEpgChannel,
+        controller.actionTarget,
+        controller.sortTarget,
+        controller.panel,
+        controller.recordProgram,
+        controller.manualRecordChannel,
+    ) {
+        if (controller.assignEpgChannel == null &&
+            controller.recordProgram == null &&
+            controller.manualRecordChannel == null &&
+            controller.actionTarget == null &&
+            controller.sortTarget == null
+        ) {
+            runCatching { guideFocus.requestFocus() }
+        }
+    }
+
+    fun activeTaskFor(target: TvActionTarget): RecordingTask? {
+        val pid = controller.playlistId.orEmpty()
+        val program = target.program
+        return if (program != null) {
+            findActiveProgramTask(recordings, pid, target.channel, program)
+        } else {
+            findActiveManualTask(recordings, pid, target.channel)
+        }
+    }
+
+    fun actionItems(target: TvActionTarget): List<String> {
+        val active = activeTaskFor(target)
+        val recordLabel = when (active?.status) {
+            RecordingStatus.RECORDING -> "Stop recording"
+            RecordingStatus.SCHEDULED -> "Cancel recording"
+            else -> "Record"
+        }
+        val favoriteLabel = if (target.channel.favorite) "Unfavorite channel" else "Favorite channel"
+        return listOf(recordLabel, favoriteLabel, "Assign EPG")
+    }
+
+    fun invokeAction(target: TvActionTarget, index: Int) {
+        val pid = controller.playlistId ?: return
+        val channel = target.channel
+        val program = target.program
+        when (index) {
+            0 -> {
+                val active = activeTaskFor(target)
+                if (active != null) {
+                    AppModule.recordings.stop(active.id)
+                    Toast.makeText(
+                        context,
+                        if (active.status == RecordingStatus.RECORDING) {
+                            "Recording stopped — the file is kept."
+                        } else {
+                            "Scheduled recording cancelled."
+                        },
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                    controller.actionTarget = null
+                } else if (program != null) {
+                    requestNotifications()
+                    showRecordingOutcome(
+                        context,
+                        AppModule.recordings.scheduleProgram(pid, channel, program),
+                    )
+                    controller.actionTarget = null
+                } else {
+                    controller.actionTarget = null
+                    controller.manualRecordChannel = channel
+                }
+            }
+
+            1 -> {
+                val next = !channel.favorite
+                controller.actionTarget = null
+                Toast.makeText(
+                    context,
+                    if (next) "${channel.name} added to Favorites" else "${channel.name} removed from Favorites",
+                    Toast.LENGTH_SHORT,
+                ).show()
+                scope.launch { controller.setFavorite(channel.id, next) }
+            }
+
+            2 -> {
+                controller.actionTarget = null
+                controller.assignEpgChannel = channel
+            }
+        }
+    }
+
+    var actionCenterDown by remember { mutableStateOf(false) }
+    var sortCenterDown by remember { mutableStateOf(false) }
+
+    fun openActionMenu() {
+        val channel = controller.currentChannel() ?: return
+        val program = controller.focusedProgram()
+        controller.actionFocus = 0
+        actionCenterDown = false
+        controller.actionTarget = TvActionTarget(channel, program)
+    }
+
+    fun openSortForRow(row: TvGroupPanelRow) {
+        sortCenterDown = false
+        when (row) {
+            is TvGroupPanelRow.PlaylistHeader -> {
+                val playlist = row.entry.playlist
+                controller.sortTarget = TvSortTarget(
+                    playlistId = playlist.id,
+                    playlistName = playlist.name,
+                    groupKey = null,
+                    label = playlist.name,
+                )
+                // Row 0 is Refresh playlist; sort rows follow it for playlist headers.
+                controller.sortFocus = if (playlist.channelOrder == PlaylistOrder.ALPHABETICAL) 1 else 2
+            }
+
+            is TvGroupPanelRow.GroupRow -> {
+                val playlist = row.entry.playlist
+                val override = AppModule.playlists.groupOrderOverride(playlist.id, row.group.key)
+                val effective = override ?: playlist.channelOrder
+                controller.sortTarget = TvSortTarget(
+                    playlistId = playlist.id,
+                    playlistName = playlist.name,
+                    groupKey = row.group.key,
+                    label = row.group.label,
+                )
+                controller.sortFocus = if (effective == PlaylistOrder.ALPHABETICAL) 0 else 1
+            }
+        }
+    }
+
+    // Long-press state for the root focus target. D-pad repeats carry the hold; the short Left on
+    // the live block is deferred to key-up so a hold can become "past browsing" instead.
+    var leftDown by remember { mutableStateOf(false) }
+    var leftLongFired by remember { mutableStateOf(false) }
+    var centerDown by remember { mutableStateOf(false) }
+    var centerLongFired by remember { mutableStateOf(false) }
+    var panelCenterDown by remember { mutableStateOf(false) }
+    var panelCenterLongFired by remember { mutableStateOf(false) }
+    var leftHoldJob by remember { mutableStateOf<Job?>(null) }
+    var centerHoldJob by remember { mutableStateOf<Job?>(null) }
+    var panelHoldJob by remember { mutableStateOf<Job?>(null) }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(TvBackground)
+            .focusRequester(guideFocus)
+            .focusable()
+            .onPreviewKeyEvent { event ->
+                if (controller.assignEpgChannel != null ||
+                    controller.recordProgram != null ||
+                    controller.manualRecordChannel != null
+                ) {
+                    return@onPreviewKeyEvent false
+                }
+                val down = event.type == KeyEventType.KeyDown
+                val up = event.type == KeyEventType.KeyUp
+                val repeat = event.nativeKeyEvent.repeatCount
+
+                // ------------------------------------------------ long-press overlays
+                val actionTarget = controller.actionTarget
+                if (actionTarget != null) {
+                    val count = actionItems(actionTarget).size
+                    val isCenter = event.key == Key.DirectionCenter || event.key == Key.Enter ||
+                        event.key == Key.NumPadEnter || event.key == Key.ButtonA
+                    if (isCenter) {
+                        if (down && repeat == 0) {
+                            actionCenterDown = true
+                            return@onPreviewKeyEvent true
+                        }
+                        if (up) {
+                            if (actionCenterDown) {
+                                invokeAction(actionTarget, controller.actionFocus.coerceIn(0, count - 1))
+                            }
+                            actionCenterDown = false
+                            return@onPreviewKeyEvent true
+                        }
+                        return@onPreviewKeyEvent true
+                    }
+                    when {
+                        down && event.key == Key.DirectionUp -> {
+                            controller.actionFocus = (controller.actionFocus - 1).coerceAtLeast(0)
+                            return@onPreviewKeyEvent true
+                        }
+                        down && event.key == Key.DirectionDown -> {
+                            controller.actionFocus = (controller.actionFocus + 1).coerceIn(0, count - 1)
+                            return@onPreviewKeyEvent true
+                        }
+                        down && (event.key == Key.Back || event.key == Key.Escape) -> return@onPreviewKeyEvent true
+                    }
+                    return@onPreviewKeyEvent false
+                }
+
+                val sortTarget = controller.sortTarget
+                if (sortTarget != null) {
+                    val hasRefresh = sortTarget.groupKey == null
+                    val sortRows = if (hasRefresh) 3 else 2
+                    val sortMax = sortRows - 1
+                    val isCenter = event.key == Key.DirectionCenter || event.key == Key.Enter ||
+                        event.key == Key.NumPadEnter || event.key == Key.ButtonA
+                    if (isCenter) {
+                        if (down && repeat == 0) {
+                            sortCenterDown = true
+                            return@onPreviewKeyEvent true
+                        }
+                        if (up) {
+                            if (sortCenterDown) {
+                                val focus = controller.sortFocus.coerceIn(0, sortMax)
+                                if (hasRefresh && focus == 0) {
+                                    controller.sortTarget = null
+                                    scope.launch {
+                                        Toast.makeText(
+                                            context,
+                                            "Refreshing ${sortTarget.playlistName}…",
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                        val result = runCatching {
+                                            withContext(Dispatchers.IO) {
+                                                AppModule.playlists.refresh(sortTarget.playlistId)
+                                            }
+                                        }
+                                        result.onSuccess {
+                                            Toast.makeText(
+                                                context,
+                                                "Playlist refreshed",
+                                                Toast.LENGTH_SHORT,
+                                            ).show()
+                                        }.onFailure { failure ->
+                                            Toast.makeText(
+                                                context,
+                                                failure.message ?: "Refresh failed",
+                                                Toast.LENGTH_SHORT,
+                                            ).show()
+                                        }
+                                        controller.loadPanelEntries()
+                                        if (controller.playlistId == sortTarget.playlistId) {
+                                            controller.requestLoad(
+                                                sortTarget.playlistId,
+                                                controller.groupKey,
+                                                keepFocus = true,
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    val orderFocus = if (hasRefresh) focus - 1 else focus
+                                    val order = if (orderFocus == 0) {
+                                        PlaylistOrder.ALPHABETICAL
+                                    } else {
+                                        PlaylistOrder.AS_PLAYLIST
+                                    }
+                                    scope.launch { controller.applySort(sortTarget, order) }
+                                }
+                            }
+                            sortCenterDown = false
+                            return@onPreviewKeyEvent true
+                        }
+                        return@onPreviewKeyEvent true
+                    }
+                    when {
+                        down && event.key == Key.DirectionUp -> {
+                            controller.sortFocus = (controller.sortFocus - 1).coerceIn(0, sortMax)
+                            return@onPreviewKeyEvent true
+                        }
+                        down && event.key == Key.DirectionDown -> {
+                            controller.sortFocus = (controller.sortFocus + 1).coerceIn(0, sortMax)
+                            return@onPreviewKeyEvent true
+                        }
+                    }
+                    return@onPreviewKeyEvent false
+                }
+
+                // ------------------------------------------------------- side panels
+                val panel = controller.panel
+                if (panel != TvPanel.NONE) {
+                    val rows = if (panel == TvPanel.GROUPS) controller.groupRows() else emptyList()
+                    val count = when (panel) {
+                        TvPanel.GROUPS -> rows.size
+                        TvPanel.MENU -> MENU_ENTRIES.size
+                        TvPanel.PLAYLIST_SETTINGS -> 2 + controller.panelEntries.size
+                        else -> 0
+                    }
+                    val maxIndex = (count - 1).coerceAtLeast(0)
+                    val isCenter = event.key == Key.DirectionCenter || event.key == Key.Enter ||
+                        event.key == Key.NumPadEnter || event.key == Key.ButtonA
+                    when {
+                        down && event.key == Key.DirectionUp -> {
+                            controller.cancelPendingGroupFocus()
+                            controller.panelFocus = if (panel == TvPanel.GROUPS && count > 0) {
+                                ((controller.panelFocus - 1) % count + count) % count
+                            } else {
+                                (controller.panelFocus - 1).coerceIn(0, maxIndex)
+                            }
+                            return@onPreviewKeyEvent true
+                        }
+
+                        down && event.key == Key.DirectionDown -> {
+                            controller.cancelPendingGroupFocus()
+                            controller.panelFocus = if (panel == TvPanel.GROUPS && count > 0) {
+                                (controller.panelFocus + 1) % count
+                            } else {
+                                (controller.panelFocus + 1).coerceIn(0, maxIndex)
+                            }
+                            return@onPreviewKeyEvent true
+                        }
+
+                        down && event.key == Key.DirectionLeft -> {
+                            controller.panel = when (panel) {
+                                TvPanel.GROUPS, TvPanel.PLAYLIST_SETTINGS -> TvPanel.MENU
+                                else -> TvPanel.NONE
+                            }
+                            controller.panelFocus = 0
+                            return@onPreviewKeyEvent true
+                        }
+
+                        down && event.key == Key.DirectionRight -> {
+                            controller.panel = TvPanel.NONE
+                            runCatching { guideFocus.requestFocus() }
+                            return@onPreviewKeyEvent true
+                        }
+
+                        isCenter && down -> {
+                            if (repeat == 0) {
+                                controller.cancelPendingGroupFocus()
+                                panelCenterDown = true
+                                panelCenterLongFired = false
+                                panelHoldJob?.cancel()
+                                if (panel == TvPanel.GROUPS) {
+                                    panelHoldJob = scope.launch {
+                                        delay(550)
+                                        if (panelCenterDown && !panelCenterLongFired &&
+                                            controller.panel == TvPanel.GROUPS && controller.sortTarget == null
+                                        ) {
+                                            panelCenterLongFired = true
+                                            val target = controller.groupRows()
+                                                .getOrNull(controller.panelFocus.coerceIn(0, (controller.groupRows().size - 1).coerceAtLeast(0)))
+                                            if (target != null) openSortForRow(target)
+                                        }
+                                    }
+                                }
+                            } else if (panelCenterDown && !panelCenterLongFired && panel == TvPanel.GROUPS) {
+                                panelHoldJob?.cancel()
+                                panelCenterLongFired = true
+                                rows.getOrNull(controller.panelFocus)?.let(::openSortForRow)
+                            }
+                            return@onPreviewKeyEvent true
+                        }
+
+                        isCenter && up -> {
+                            panelHoldJob?.cancel()
+                            if (panelCenterDown && !panelCenterLongFired) {
+                                val focus = controller.panelFocus.coerceIn(0, maxIndex)
+                                when (panel) {
+                                    TvPanel.GROUPS -> {
+                                        when (val row = rows.getOrNull(focus)) {
+                                            is TvGroupPanelRow.PlaylistHeader -> {
+                                                controller.togglePlaylistExpanded(row.entry.playlist.id)
+                                                controller.panelFocus =
+                                                    controller.panelFocus.coerceIn(0, (controller.groupRows().size - 1).coerceAtLeast(0))
+                                            }
+
+                                            is TvGroupPanelRow.GroupRow -> {
+                                                onSelectGroup(row.entry.playlist.id, row.group.key)
+                                            }
+
+                                            null -> Unit
+                                        }
+                                    }
+
+                                    TvPanel.MENU -> {
+                                        when (MENU_ENTRIES[focus].first) {
+                                            "playlists" -> {
+                                                controller.panel = TvPanel.PLAYLIST_SETTINGS
+                                                controller.panelFocus = 0
+                                            }
+
+                                            "epg" -> {
+                                                controller.panel = TvPanel.NONE
+                                                onOpenScreen(TvScreen.EPG_SOURCES)
+                                            }
+
+                                            "vod" -> {
+                                                controller.panel = TvPanel.NONE
+                                                onOpenScreen(TvScreen.VOD)
+                                            }
+
+                                            "recordings" -> {
+                                                controller.panel = TvPanel.NONE
+                                                onOpenScreen(TvScreen.RECORDINGS)
+                                            }
+
+                                            "settings" -> {
+                                                controller.panel = TvPanel.NONE
+                                                onOpenScreen(TvScreen.SETTINGS)
+                                            }
+                                        }
+                                    }
+
+                                    TvPanel.PLAYLIST_SETTINGS -> {
+                                        when {
+                                            focus == 0 -> onEditPlaylist(null)
+                                            focus == 1 -> {
+                                                if (!controller.refreshingAllPlaylists) {
+                                                    scope.launch {
+                                                        Toast.makeText(
+                                                            context,
+                                                            "Refreshing all playlists…",
+                                                            Toast.LENGTH_SHORT,
+                                                        ).show()
+                                                        val failures = controller.refreshAllPlaylists()
+                                                        Toast.makeText(
+                                                            context,
+                                                            if (failures == 0) {
+                                                                "All playlists refreshed"
+                                                            } else {
+                                                                "Refreshed with $failures failure" +
+                                                                    if (failures == 1) "" else "s"
+                                                            },
+                                                            Toast.LENGTH_SHORT,
+                                                        ).show()
+                                                    }
+                                                }
+                                            }
+                                            else -> controller.panelEntries.getOrNull(focus - 2)?.let { entry ->
+                                                onEditPlaylist(entry.playlist.id)
+                                            }
+                                        }
+                                    }
+
+                                    else -> Unit
+                                }
+                            }
+                            panelCenterDown = false
+                            panelCenterLongFired = false
+                            return@onPreviewKeyEvent true
+                        }
+                    }
+                    return@onPreviewKeyEvent false
+                }
+
+                // ----------------------------------------------------------- grid
+                val isCenter = event.key == Key.DirectionCenter || event.key == Key.Enter ||
+                    event.key == Key.NumPadEnter || event.key == Key.ButtonA
+                when {
+                    event.key == Key.DirectionLeft && down -> {
+                        if (repeat == 0) {
+                            leftDown = true
+                            leftLongFired = false
+                            if (!controller.isAtLivePosition()) {
+                                controller.stepProgram(-1)
+                                leftDown = false
+                            } else {
+                                // Some remotes stop repeating while held; the timer backs up the
+                                // repeat-count long press so holding Left always enters past browsing.
+                                leftHoldJob?.cancel()
+                                leftHoldJob = scope.launch {
+                                    delay(550)
+                                    if (leftDown && !leftLongFired && controller.isAtLivePosition() &&
+                                        controller.panel == TvPanel.NONE && controller.actionTarget == null
+                                    ) {
+                                        leftLongFired = true
+                                        controller.enterPastBrowseLeft()
+                                    }
+                                }
+                            }
+                        } else if (controller.isAtLivePosition() && !controller.pastBrowse) {
+                            if (!leftLongFired) {
+                                leftHoldJob?.cancel()
+                                leftLongFired = true
+                                controller.enterPastBrowseLeft()
+                            }
+                        } else if (controller.pastBrowse) {
+                            controller.stepProgram(-1)
+                        }
+                        true
+                    }
+
+                    event.key == Key.DirectionLeft && up -> {
+                        leftHoldJob?.cancel()
+                        if (leftDown && !leftLongFired && controller.isAtLivePosition()) {
+                            controller.openGroupsPanel()
+                        }
+                        leftDown = false
+                        leftLongFired = false
+                        true
+                    }
+
+                    event.key == Key.DirectionRight && down -> {
+                        controller.stepProgram(1)
+                        true
+                    }
+
+                    event.key == Key.DirectionRight && up -> true
+
+                    event.key == Key.DirectionUp && down -> {
+                        controller.stepChannel(-1)
+                        true
+                    }
+
+                    event.key == Key.DirectionDown && down -> {
+                        controller.stepChannel(1)
+                        true
+                    }
+
+                    isCenter && down -> {
+                        if (repeat == 0) {
+                            centerDown = true
+                            centerLongFired = false
+                            centerHoldJob?.cancel()
+                            centerHoldJob = scope.launch {
+                                delay(550)
+                                if (centerDown && !centerLongFired && controller.panel == TvPanel.NONE &&
+                                    controller.actionTarget == null && controller.sortTarget == null
+                                ) {
+                                    centerLongFired = true
+                                    openActionMenu()
+                                }
+                            }
+                        } else if (centerDown && !centerLongFired) {
+                            centerHoldJob?.cancel()
+                            centerLongFired = true
+                            openActionMenu()
+                        }
+                        true
+                    }
+
+                    isCenter && up -> {
+                        centerHoldJob?.cancel()
+                        if (centerDown && !centerLongFired) {
+                            val channel = controller.currentChannel()
+                            val pid = controller.playlistId
+                            if (channel != null && pid != null) {
+                                if (playback.channel?.id == channel.id && playback.session != null) {
+                                    playback.overlay = TvPlayerOverlay.NONE
+                                    playback.fullscreen = true
+                                } else {
+                                    playback.fullscreen = false
+                                    onPlayChannel(pid, channel)
+                                }
+                            }
+                        }
+                        centerDown = false
+                        centerLongFired = false
+                        true
+                    }
+
+                    else -> false
+                }
+            },
+    ) {
+        Row(Modifier.fillMaxSize()) {
+            if (controller.panel != TvPanel.NONE) {
+                TvSidePanel(
+                    controller = controller,
+                    modifier = Modifier.width(PANEL_WIDTH).fillMaxHeight(),
+                )
+            }
+            GuideContent(
+                controller = controller,
+                playback = playback,
+                recordings = recordings,
+                modifier = Modifier.weight(1f).fillMaxHeight(),
+            )
+        }
+
+        // Long-press programme menu.
+        controller.actionTarget?.let { target ->
+            val items = actionItems(target)
+            TvOverlayScrim {
+                TvOverlayCard(width = 440.dp) {
+                    Text(
+                        text = target.program?.title ?: target.channel.name,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = Color.White,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = if (target.program != null) {
+                            "${target.channel.name} · ${formatClock(target.program.start)} – ${formatClock(target.program.stop)}"
+                        } else {
+                            "${target.channel.name} · no EPG data · manual recording"
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        color = TvOnSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    items.forEachIndexed { index, label ->
+                        TvOverlayRow(
+                            label = label,
+                            detail = when (index) {
+                                0 -> if (target.program != null) "Record this programme" else "Open manual recording options"
+                                1 -> if (target.channel.favorite) "Remove from Favorites" else "Add channel to Favorites"
+                                else -> "Map this channel to another guide channel"
+                            },
+                            focused = controller.actionFocus == index,
+                        )
+                    }
+                }
+            }
+        }
+
+        // Playlist header menu (refresh + sort) or group sort menu.
+        controller.sortTarget?.let { target ->
+            val hasRefresh = target.groupKey == null
+            val orderOffset = if (hasRefresh) 1 else 0
+            TvOverlayScrim {
+                TvOverlayCard(width = 440.dp) {
+                    Text(
+                        text = if (hasRefresh) "Playlist options" else "Sort channels · group",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = TvOnSurfaceVariant,
+                    )
+                    Text(
+                        text = target.label,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = Color.White,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = if (hasRefresh) {
+                            "Refresh re-downloads this playlist's channels; sorting applies to every group until overridden."
+                        } else {
+                            "Overrides the playlist setting for this group only."
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        color = TvOnSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    if (hasRefresh) {
+                        TvOverlayRow(
+                            label = "Refresh playlist",
+                            detail = "Reload channels from the playlist source",
+                            focused = controller.sortFocus == 0,
+                        )
+                    }
+                    TvOverlayRow(
+                        label = "By name",
+                        detail = "Alphabetical channel order",
+                        focused = controller.sortFocus == orderOffset,
+                    )
+                    TvOverlayRow(
+                        label = "As playlist",
+                        detail = "Order the playlist lists them in",
+                        focused = controller.sortFocus == orderOffset + 1,
+                    )
+                }
+            }
+        }
+
+        // Long-press Assign EPG picker: every channel id present in the guide linked to this playlist.
+        controller.assignEpgChannel?.let { channel ->
+            TvAssignEpgOverlay(
+                controller = controller,
+                channel = channel,
+                onDismiss = {
+                    controller.assignEpgChannel = null
+                    runCatching { guideFocus.requestFocus() }
+                },
+            )
+        }
+    }
+
+    controller.recordProgram?.let { (channel, program) ->
+        RecordProgramDialog(
+            playlistId = controller.playlistId.orEmpty(),
+            channel = channel,
+            program = program,
+            onDismiss = { controller.recordProgram = null },
+            onManualRecord = {
+                controller.recordProgram = null
+                controller.manualRecordChannel = channel
+            },
+        )
+    }
+
+    controller.manualRecordChannel?.let { channel ->
+        ManualRecordDialog(
+            playlistId = controller.playlistId.orEmpty(),
+            channel = channel,
+            onDismiss = { controller.manualRecordChannel = null },
+        )
+    }
+}
+
+@Composable
+private fun GuideContent(
+    controller: TvGuideController,
+    playback: TvPlaybackController,
+    recordings: List<RecordingTask>,
+    modifier: Modifier = Modifier,
+) {
+    if (controller.loading && controller.channels.isEmpty()) {
+        Box(modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            CircularProgressIndicator()
+        }
+        return
+    }
+    if (controller.channels.isEmpty() && !controller.loading) {
+        Box(modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text("No channels", style = MaterialTheme.typography.titleLarge, color = Color.White)
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = "This playlist has no channels or the group is empty. Left opens the group list.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = TvOnSurfaceVariant,
+                )
+            }
+        }
+        return
+    }
+
+    val hScroll = rememberScrollState()
+    val listState = rememberLazyListState()
+    val density = LocalDensity.current
+    var viewportWidthPx by remember { mutableIntStateOf(0) }
+
+    val totalMinutes = ((controller.timelineEnd - controller.timelineOrigin) / 60_000L)
+        .coerceAtLeast(60L).toFloat()
+    val gridWidth: Dp = PX_PER_MINUTE * totalMinutes
+
+    val focusedChannel = controller.currentChannel()
+    val focusedProgram = controller.focusedProgram()
+    val heroProgram = focusedProgram ?: focusedChannel?.let { channel ->
+        val list = controller.guide[channel.guideKey].orEmpty()
+        list.getOrNull(TvGuideMath.liveProgramIndex(list, controller.now))
+    }
+    val heroTask = if (focusedChannel != null && heroProgram != null) {
+        findActiveProgramTask(recordings, controller.playlistId.orEmpty(), focusedChannel, heroProgram)
+    } else null
+
+    LaunchedEffect(controller.focusChannel, controller.channels) {
+        if (controller.channels.isNotEmpty()) {
+            listState.animateScrollToItem((controller.focusChannel - 1).coerceAtLeast(0))
+        }
+    }
+
+    LaunchedEffect(
+        controller.focusTime,
+        controller.atLive,
+        controller.scrollToLiveTick,
+        controller.timelineOrigin,
+        viewportWidthPx,
+    ) {
+        if (viewportWidthPx <= 0) return@LaunchedEffect
+        val channel = controller.currentChannel() ?: return@LaunchedEffect
+        val list = controller.guide[channel.guideKey].orEmpty()
+        val program = list.getOrNull(controller.focusProgram)
+        val pxPerMinute = with(density) { PX_PER_MINUTE.toPx() }
+        val totalWidthPx = with(density) { gridWidth.toPx() }
+        val maxScroll = (totalWidthPx - viewportWidthPx).coerceAtLeast(0f).toInt()
+        fun xFor(time: Long): Int =
+            ((time - controller.timelineOrigin) / 60_000.0 * pxPerMinute).toInt()
+        val target: Int = if (controller.isAtLivePosition()) {
+            // Current time sits near the left edge of the grid, matching the TV reference layout;
+            // long programmes that started hours ago stay highlighted under the now cursor.
+            val nowX = xFor(controller.now)
+            (nowX - (viewportWidthPx * LIVE_VIEWPORT_INSET).toInt()).coerceIn(0, maxScroll)
+        } else {
+            // Browsing moves the time cursor itself (programme boundary or one hour), so keep that
+            // cursor anchored at a steady inset instead of following programme block edges.
+            val focusX = xFor(controller.focusTime)
+            (focusX - (viewportWidthPx * 28 / 100)).coerceIn(0, maxScroll)
+        }
+        val clamped = target.coerceIn(0, maxScroll)
+        val distance = kotlin.math.abs(clamped - hScroll.value)
+        if (distance > viewportWidthPx * 2) {
+            hScroll.scrollTo(clamped)
+        } else {
+            hScroll.animateScrollTo(clamped)
+        }
+    }
+
+    Column(modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
+        // Hero: mini player at the top-left, focused programme card to its right.
+        Row(Modifier.fillMaxWidth().height(HERO_HEIGHT)) {
+            TvMiniPlayer(
+                playback = playback,
+                previewUrl = heroProgram?.icon ?: focusedChannel?.logoUrl,
+                previewLabel = focusedChannel?.name,
+                modifier = Modifier.width(MINI_WIDTH).fillMaxHeight(),
+            )
+            Spacer(Modifier.width(14.dp))
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(TvSurface)
+                    .padding(horizontal = 18.dp, vertical = 14.dp),
+            ) {
+                Row(verticalAlignment = Alignment.Top) {
+                    Text(
+                        text = heroProgram?.title ?: "No guide data",
+                        style = MaterialTheme.typography.titleLarge.copy(fontSize = 20.sp),
+                        color = Color.White,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (heroTask != null) {
+                        Spacer(Modifier.width(8.dp))
+                        RecordingStatusBadge(
+                            task = heroTask,
+                            modifier = Modifier.padding(top = 6.dp),
+                            scheduledTint = TvOnSurfaceVariant,
+                        )
+                    }
+                    Spacer(Modifier.width(10.dp))
+                    Icon(
+                        imageVector = if (focusedChannel?.favorite == true) Icons.Filled.Star else Icons.Outlined.StarBorder,
+                        contentDescription = if (focusedChannel?.favorite == true) "Favorite channel" else "Not favorite",
+                        tint = if (focusedChannel?.favorite == true) MaterialTheme.colorScheme.secondary else TvOnSurfaceVariant,
+                        modifier = Modifier.size(24.dp),
+                    )
+                }
+                if (heroProgram != null) {
+                    Spacer(Modifier.height(6.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = "${formatClock(heroProgram.start)} – ${formatClock(heroProgram.stop)}",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = TvOnSurfaceVariant,
+                        )
+                        Box(
+                            Modifier
+                                .padding(horizontal = 10.dp)
+                                .width(24.dp)
+                                .height(1.dp)
+                                .background(TvOnSurfaceVariant.copy(alpha = 0.5f)),
+                        )
+                        val remaining = if (heroProgram.isLiveAt(controller.now)) {
+                            val minutes = ((heroProgram.stop - controller.now) / 60_000L).toInt().coerceAtLeast(1)
+                            "$minutes min left"
+                        } else {
+                            formatDuration(heroProgram.durationMinutes)
+                        }
+                        Text(
+                            text = remaining,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = TvOnSurfaceVariant,
+                        )
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = buildString {
+                            append(focusedChannel?.name.orEmpty())
+                            focusedChannel?.groupTitle?.takeIf { it.isNotBlank() }?.let { append(" • ").append(it) }
+                            if (isNotEmpty()) append(" • ")
+                            append(controller.playlistName)
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        color = TvOnSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    heroProgram.description?.takeIf { it.isNotBlank() }?.let { description ->
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = description,
+                            style = MaterialTheme.typography.bodyMedium.copy(fontSize = 12.5.sp),
+                            color = TvOnSurfaceVariant.copy(alpha = 0.8f),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                } else {
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = "Attach an EPG source or assign guide data to see what's on now.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TvOnSurfaceVariant,
+                    )
+                }
+            }
+        }
+
+        Spacer(Modifier.height(8.dp))
+
+        // Ruler: date/clock pinned to the channel column, half-hour labels scroll with the grid.
+        Row(Modifier.fillMaxWidth().height(RULER_HEIGHT)) {
+            Box(
+                modifier = Modifier.width(CHANNEL_COLUMN).fillMaxHeight().padding(start = 4.dp),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                Text(
+                    text = "${formatDay(controller.now)}, ${formatClock(controller.now)}",
+                    style = MaterialTheme.typography.labelMedium.copy(fontSize = 12.sp),
+                    fontWeight = FontWeight.Bold,
+                    color = TvBlue,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .onSizeChanged { viewportWidthPx = it.width }
+                    .horizontalScroll(hScroll),
+            ) {
+                Box(Modifier.width(gridWidth).fillMaxHeight()) {
+                    val tickMinutes = 0..((controller.timelineEnd - controller.timelineOrigin) / 60_000L).toInt() step 30
+                    tickMinutes.forEach { minute ->
+                        Text(
+                            text = formatHourLabel(controller.timelineOrigin + minute * 60_000L),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = TvOnSurfaceVariant,
+                            modifier = Modifier
+                                .offset(x = PX_PER_MINUTE * minute.toFloat() + 8.dp)
+                                .padding(top = 4.dp),
+                        )
+                    }
+                    NowMarker(
+                        now = controller.now,
+                        origin = controller.timelineOrigin,
+                        showDot = true,
+                    )
+                }
+            }
+        }
+
+        Spacer(Modifier.height(2.dp))
+
+        // Channel column + scrollable programme grid.
+        LazyColumn(
+            state = listState,
+            modifier = Modifier.fillMaxWidth().weight(1f),
+        ) {
+            itemsIndexed(controller.channels, key = { _, channel -> channel.id }) { index, channel ->
+                val programs = controller.guide[channel.guideKey].orEmpty()
+                GuideGridRow(
+                    index = index,
+                    channel = channel,
+                    programs = programs,
+                    controller = controller,
+                    playback = playback,
+                    recordings = recordings,
+                    hScroll = hScroll,
+                    gridWidth = gridWidth,
+                    viewportWidthPx = viewportWidthPx,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun GuideGridRow(
+    index: Int,
+    channel: Channel,
+    programs: List<Program>,
+    controller: TvGuideController,
+    playback: TvPlaybackController,
+    recordings: List<RecordingTask>,
+    hScroll: androidx.compose.foundation.ScrollState,
+    gridWidth: Dp,
+    viewportWidthPx: Int,
+) {
+    val density = LocalDensity.current
+    val isFocusedChannel = controller.focusChannel == index
+    val playingThisChannel = playback.channel?.id == channel.id && (playback.session != null || playback.loading)
+    Row(Modifier.fillMaxWidth().height(ROW_HEIGHT)) {
+        Row(
+            modifier = Modifier
+                .width(CHANNEL_COLUMN)
+                .fillMaxHeight()
+                .background(if (isFocusedChannel) TvSurfaceHigh else Color.Transparent)
+                .padding(horizontal = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = channel.channelNumber.toString(),
+                style = MaterialTheme.typography.labelMedium,
+                color = TvOnSurfaceVariant,
+                modifier = Modifier.width(24.dp),
+                maxLines = 1,
+            )
+            ChannelLogo(url = channel.logoUrl, label = channel.name, size = 36.dp)
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = channel.name,
+                style = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp),
+                color = if (isFocusedChannel) Color.White else TvOnSurface,
+                fontWeight = if (isFocusedChannel) FontWeight.SemiBold else FontWeight.Normal,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (playingThisChannel) {
+                Icon(
+                    imageVector = Icons.Filled.PlayArrow,
+                    contentDescription = "Playing",
+                    tint = TvBlue,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+            if (channel.favorite) {
+                Icon(
+                    imageVector = Icons.Filled.Star,
+                    contentDescription = "Favorite channel",
+                    tint = MaterialTheme.colorScheme.secondary,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxHeight()
+                .horizontalScroll(hScroll),
+        ) {
+            Box(Modifier.width(gridWidth).fillMaxHeight()) {
+                if (programs.isEmpty()) {
+                    val focused = isFocusedChannel && controller.focusProgram == -1
+                    Box(
+                        modifier = Modifier
+                            .padding(start = 2.dp, top = 4.dp, bottom = 4.dp)
+                            .width(340.dp)
+                            .fillMaxHeight()
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(if (focused) TvBlueDim else TvSurface.copy(alpha = 0.55f))
+                            .then(
+                                if (focused) Modifier.border(2.dp, Color.White, RoundedCornerShape(5.dp))
+                                else Modifier,
+                            )
+                            .padding(horizontal = 10.dp),
+                        contentAlignment = Alignment.CenterStart,
+                    ) {
+                        Text(
+                            text = "No guide data · press OK to watch · hold OK for options",
+                            style = MaterialTheme.typography.bodyMedium.copy(fontSize = 12.sp),
+                            color = if (focused) Color.White else TvOnSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+
+                programs.forEachIndexed { programIndex, program ->
+                    val startMinutes = (program.start - controller.timelineOrigin) / 60_000.0
+                    val endMinutes = (program.stop - controller.timelineOrigin) / 60_000.0
+                    val left = PX_PER_MINUTE * startMinutes.toFloat() + 2.dp
+                    val width = (PX_PER_MINUTE * (endMinutes - startMinutes).toFloat() - 4.dp)
+                        .coerceAtLeast(26.dp)
+                    val live = program.isLiveAt(controller.now)
+                    val past = program.stop <= controller.now
+                    val focused = isFocusedChannel && controller.focusProgram == programIndex
+                    val background = when {
+                        focused && live -> TvBlue
+                        focused -> TvSurfaceHighest
+                        live -> TvSurfaceHigh
+                        past -> TvSurface.copy(alpha = 0.72f)
+                        else -> TvSurface
+                    }
+                    val task = findActiveProgramTask(
+                        recordings,
+                        controller.playlistId.orEmpty(),
+                        channel,
+                        program,
+                    )
+                    val pxPerMinute = with(density) { PX_PER_MINUTE.toPx() }
+                    val blockLeftPx = startMinutes.toFloat() * pxPerMinute + with(density) { 2.dp.toPx() }
+                    val blockWidthPx = (endMinutes - startMinutes).toFloat() * pxPerMinute -
+                        with(density) { 4.dp.toPx() }
+                    val actualBlockWidthPx = blockWidthPx.coerceAtLeast(with(density) { 26.dp.toPx() })
+                    val blockRightPx = blockLeftPx + actualBlockWidthPx
+                    val paddingPx = with(density) { 8.dp.toPx() }
+                    val visibleLeft = if (viewportWidthPx > 0) hScroll.value.toFloat() else blockLeftPx
+                    val visibleRight = if (viewportWidthPx > 0) {
+                        visibleLeft + viewportWidthPx
+                    } else {
+                        blockRightPx
+                    }
+                    // Keep the title pinned inside the visible part of long programme blocks so a
+                    // multi-hour live programme never loses its title as the timeline scrolls.
+                    val titleStartPx = maxOf(blockLeftPx + paddingPx, visibleLeft + paddingPx)
+                    val titleEndPx = minOf(blockRightPx - paddingPx, visibleRight - paddingPx)
+                    val titleWidthPx = (titleEndPx - titleStartPx).coerceAtLeast(0f)
+                    val showTitle = titleWidthPx > 1f &&
+                        blockRightPx > visibleLeft && blockLeftPx < visibleRight
+                    val titleOffset = with(density) {
+                        (titleStartPx - blockLeftPx).coerceAtLeast(0f).toDp()
+                    }
+                    val titleWidth = with(density) { titleWidthPx.toDp() }
+                    Box(
+                        modifier = Modifier
+                            .offset(x = left, y = 4.dp)
+                            .width(width)
+                            .height(ROW_HEIGHT - 8.dp)
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(background)
+                            .then(
+                                if (focused) Modifier.border(2.dp, Color.White, RoundedCornerShape(5.dp))
+                                else Modifier,
+                            ),
+                    ) {
+                        if (showTitle) {
+                            Row(
+                                modifier = Modifier
+                                    .offset(x = titleOffset)
+                                    .width(titleWidth)
+                                    .fillMaxHeight(),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = program.title,
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontSize = 12.sp),
+                                    color = if (live || focused) Color.White else TvOnSurface,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                                if (task != null) {
+                                    Spacer(Modifier.width(4.dp))
+                                    RecordingStatusBadge(
+                                        task = task,
+                                        scheduledTint = if (live || focused) Color.White.copy(alpha = 0.85f)
+                                        else TvOnSurfaceVariant,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                NowMarker(
+                    now = controller.now,
+                    origin = controller.timelineOrigin,
+                    showDot = false,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun NowMarker(now: Long, origin: Long, showDot: Boolean) {
+    val minutes = (now - origin) / 60_000.0
+    if (minutes < 0) return
+    val x = PX_PER_MINUTE * minutes.toFloat()
+    if (showDot) {
+        Box(
+            Modifier
+                .offset(x = x - 4.dp, y = 7.dp)
+                .size(8.dp)
+                .clip(CircleShape)
+                .background(NOW_LINE),
+        )
+    }
+    Box(
+        Modifier
+            .offset(x = x)
+            .width(1.5.dp)
+            .fillMaxHeight()
+            .background(NOW_LINE.copy(alpha = 0.75f)),
+    )
+}
+
+@Composable
+private fun TvSidePanel(
+    controller: TvGuideController,
+    modifier: Modifier = Modifier,
+) {
+    val panel = controller.panel
+    val groupRows = if (panel == TvPanel.GROUPS) controller.groupRows() else emptyList()
+
+    Column(
+        modifier = modifier
+            .background(Color(0xFF11151A))
+            .border(1.dp, TvOutline.copy(alpha = 0.6f))
+            .padding(horizontal = 10.dp, vertical = 12.dp),
+    ) {
+        when (panel) {
+            TvPanel.GROUPS -> {
+                // A fresh list state per entries revision starts on the focus row, so opening the
+                // panel or reloading the entries never scrolls down from the top.
+                val listState = remember(controller.panelRevision) {
+                    LazyListState(
+                        firstVisibleItemIndex = if (groupRows.isEmpty()) {
+                            0
+                        } else {
+                            controller.panelFocus.coerceIn(0, groupRows.lastIndex)
+                        },
+                    )
+                }
+                LaunchedEffect(listState, controller.panelFocus) {
+                    if (groupRows.isNotEmpty()) {
+                        listState.animateScrollToItem(controller.panelFocus.coerceIn(0, groupRows.lastIndex))
+                    }
+                }
+                Text(
+                    text = "My list",
+                    style = MaterialTheme.typography.titleLarge.copy(fontSize = 18.sp),
+                    color = Color.White,
+                    modifier = Modifier.padding(start = 8.dp, bottom = 6.dp),
+                )
+                LazyColumn(state = listState, modifier = Modifier.weight(1f)) {
+                    itemsIndexed(groupRows, key = { _, row -> row.key }) { index, row ->
+                        val focused = controller.panelFocus == index
+                        when (row) {
+                            is TvGroupPanelRow.PlaylistHeader -> {
+                                PanelRow(
+                                    focused = focused,
+                                    height = 42.dp,
+                                    background = if (focused) TvBlue else Color.Transparent,
+                                ) {
+                                    Icon(
+                                        imageVector = if (row.expanded) Icons.Filled.KeyboardArrowDown
+                                        else Icons.Filled.KeyboardArrowRight,
+                                        contentDescription = null,
+                                        tint = if (focused) Color.White else TvOnSurfaceVariant,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(
+                                        text = row.entry.playlist.name,
+                                        style = MaterialTheme.typography.titleMedium.copy(fontSize = 15.sp),
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = Color.White,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Text(
+                                        text = row.entry.channelCount.toString(),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = if (focused) Color.White else TvOnSurfaceVariant,
+                                    )
+                                }
+                            }
+
+                            is TvGroupPanelRow.GroupRow -> {
+                                PanelRow(
+                                    focused = focused,
+                                    height = 36.dp,
+                                    background = when {
+                                        focused -> TvBlue
+                                        row.isCurrent -> TvSurfaceHigh
+                                        else -> Color.Transparent
+                                    },
+                                    startPadding = 26.dp,
+                                ) {
+                                    if (row.isCurrent) {
+                                        Box(
+                                            Modifier
+                                                .size(6.dp)
+                                                .clip(CircleShape)
+                                                .background(if (focused) Color.White else TvBlue),
+                                        )
+                                        Spacer(Modifier.width(8.dp))
+                                    }
+                                    Text(
+                                        text = row.group.label,
+                                        style = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.5.sp),
+                                        color = when {
+                                            focused -> Color.White
+                                            row.isCurrent -> Color.White
+                                            else -> TvOnSurfaceVariant
+                                        },
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Text(
+                                        text = row.group.count.toString(),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = if (focused || row.isCurrent) Color.White.copy(alpha = 0.85f)
+                                        else TvOnSurfaceVariant.copy(alpha = 0.8f),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            TvPanel.MENU -> {
+                val listState = rememberLazyListState()
+                LaunchedEffect(controller.panelFocus) {
+                    listState.animateScrollToItem(controller.panelFocus.coerceIn(0, MENU_ENTRIES.lastIndex))
+                }
+                Text(
+                    text = "LetsTv",
+                    style = MaterialTheme.typography.titleLarge.copy(fontSize = 20.sp),
+                    color = Color.White,
+                    modifier = Modifier.padding(start = 8.dp, top = 4.dp, bottom = 10.dp),
+                )
+                LazyColumn(state = listState, modifier = Modifier.weight(1f)) {
+                    itemsIndexed(MENU_ENTRIES) { index, entry ->
+                        val focused = controller.panelFocus == index
+                        PanelRow(
+                            focused = focused,
+                            height = 58.dp,
+                            background = if (focused) TvBlue else Color.Transparent,
+                            contentAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column {
+                                Text(
+                                    text = entry.second,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color.White,
+                                )
+                                Text(
+                                    text = entry.third,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (focused) Color.White.copy(alpha = 0.85f) else TvOnSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            TvPanel.PLAYLIST_SETTINGS -> {
+                val listState = rememberLazyListState()
+                LaunchedEffect(controller.panelFocus, controller.panelRevision) {
+                    val count = 2 + controller.panelEntries.size
+                    listState.animateScrollToItem(controller.panelFocus.coerceIn(0, count - 1))
+                }
+                Text(
+                    text = "Playlist settings",
+                    style = MaterialTheme.typography.titleLarge.copy(fontSize = 18.sp),
+                    color = Color.White,
+                    modifier = Modifier.padding(start = 8.dp, bottom = 6.dp),
+                )
+                LazyColumn(state = listState, modifier = Modifier.weight(1f)) {
+                    item(key = "add") {
+                        val focused = controller.panelFocus == 0
+                        PanelRow(
+                            focused = focused,
+                            height = 48.dp,
+                            background = if (focused) TvBlue else Color.Transparent,
+                            contentAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column {
+                                Text(
+                                    text = "+ Add playlist",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color.White,
+                                )
+                                Text(
+                                    text = "M3U · Xtream · Stalker",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (focused) Color.White.copy(alpha = 0.85f) else TvOnSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                    item(key = "refresh_all") {
+                        val focused = controller.panelFocus == 1
+                        PanelRow(
+                            focused = focused,
+                            height = 48.dp,
+                            background = if (focused) TvBlue else Color.Transparent,
+                            contentAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column {
+                                Text(
+                                    text = if (controller.refreshingAllPlaylists) {
+                                        "Refreshing all playlists…"
+                                    } else {
+                                        "Refresh all playlists"
+                                    },
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color.White,
+                                )
+                                Text(
+                                    text = "Re-download channels for every playlist",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (focused) Color.White.copy(alpha = 0.85f) else TvOnSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                    itemsIndexed(controller.panelEntries, key = { _, entry -> entry.playlist.id }) { index, entry ->
+                        val focused = controller.panelFocus == index + 2
+                        val kind = when {
+                            entry.playlist.isXtream -> "Xtream"
+                            entry.playlist.isStalker -> "Stalker"
+                            entry.playlist.isLocal -> "Local file"
+                            else -> "M3U"
+                        }
+                        PanelRow(
+                            focused = focused,
+                            height = 48.dp,
+                            background = if (focused) TvBlue else Color.Transparent,
+                            contentAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column {
+                                Text(
+                                    text = entry.playlist.name,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = if (entry.playlist.id == controller.playlistId) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = Color.White,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = "${entry.channelCount} channels · $kind · select to modify",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (focused) Color.White.copy(alpha = 0.85f) else TvOnSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            else -> Unit
+        }
+        Spacer(Modifier.height(8.dp))
+        Text(
+            text = when (panel) {
+                TvPanel.GROUPS -> "OK: open / expand · Hold OK: options · Left / Back: menu"
+                TvPanel.MENU -> "OK: open · Left: close · Back: exit"
+                TvPanel.PLAYLIST_SETTINGS -> "OK: add / refresh / modify · Left / Back: menu"
+                else -> ""
+            },
+            style = MaterialTheme.typography.labelMedium.copy(fontSize = 10.5.sp),
+            color = TvOnSurfaceVariant.copy(alpha = 0.75f),
+            modifier = Modifier.padding(horizontal = 6.dp),
+        )
+    }
+}
+
+@Composable
+private fun PanelRow(
+    focused: Boolean,
+    height: Dp,
+    background: Color,
+    startPadding: Dp = 8.dp,
+    contentAlignment: Alignment.Vertical = Alignment.CenterVertically,
+    content: @Composable androidx.compose.foundation.layout.RowScope.() -> Unit,
+) {
+    val shape = RoundedCornerShape(7.dp)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(height)
+            .padding(vertical = 1.dp)
+            .clip(shape)
+            .background(background)
+            .then(if (focused) Modifier.border(1.dp, Color.White.copy(alpha = 0.65f), shape) else Modifier)
+            .padding(start = startPadding, end = 8.dp),
+        verticalAlignment = contentAlignment,
+        content = content,
+    )
+}
+
+@Composable
+private fun TvOverlayScrim(content: @Composable () -> Unit) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.58f)),
+        contentAlignment = Alignment.Center,
+        content = { content() },
+    )
+}
+
+@Composable
+private fun TvOverlayCard(
+    width: Dp,
+    content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .width(width)
+            .clip(RoundedCornerShape(14.dp))
+            .background(TvSurface)
+            .border(1.dp, TvOutline, RoundedCornerShape(14.dp))
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp),
+        content = content,
+    )
+}
+
+@Composable
+private fun TvOverlayRow(label: String, detail: String, focused: Boolean) {
+    val shape = RoundedCornerShape(8.dp)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(if (focused) TvBlue else Color.Transparent)
+            .then(if (focused) Modifier.border(1.dp, Color.White.copy(alpha = 0.65f), shape) else Modifier)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.titleMedium,
+                color = Color.White,
+                fontWeight = if (focused) FontWeight.SemiBold else FontWeight.Normal,
+            )
+            Text(
+                text = detail,
+                style = MaterialTheme.typography.labelMedium,
+                color = if (focused) Color.White.copy(alpha = 0.85f) else TvOnSurfaceVariant,
+            )
+        }
+    }
+}
+
+@Composable
+private fun TvAssignEpgOverlay(
+    controller: TvGuideController,
+    channel: Channel,
+    onDismiss: () -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    val firstFocus = remember { FocusRequester() }
+    val choices = remember(controller.guide) {
+        controller.guide.entries
+            .mapNotNull { (id, allPrograms) ->
+                val programs = allPrograms.filter { it.epgSourceId != TvGuideMath.DUMMY_EPG_SOURCE }
+                if (programs.isEmpty()) return@mapNotNull null
+                val now = System.currentTimeMillis()
+                val sample = programs.firstOrNull { it.isLiveAt(now) } ?: programs.firstOrNull()
+                EpgChoice(
+                    id = id,
+                    sampleTitle = sample?.title,
+                    sampleRange = sample?.let { "${formatClock(it.start)} – ${formatClock(it.stop)}" },
+                )
+            }
+            .sortedBy { it.id.lowercase() }
+    }
+    LaunchedEffect(channel.id, choices.size) {
+        runCatching { firstFocus.requestFocus() }
+    }
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.86f))
+            .padding(horizontal = 60.dp, vertical = 28.dp),
+    ) {
+        Column(Modifier.fillMaxSize()) {
+            Text(
+                text = "Assign EPG",
+                style = MaterialTheme.typography.headlineMedium,
+                color = Color.White,
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = "Channel: ${channel.name} · current guide id: ${channel.guideKey}",
+                style = MaterialTheme.typography.bodyMedium,
+                color = TvOnSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = "Choose any channel present in the guide linked to this playlist. The choice overrides the tvg-id and survives playlist refreshes.",
+                style = MaterialTheme.typography.labelMedium,
+                color = TvOnSurfaceVariant.copy(alpha = 0.8f),
+            )
+            Spacer(Modifier.height(12.dp))
+
+            if (choices.isEmpty()) {
+                Text(
+                    text = "No EPG channels are available for this playlist. Attach an EPG source first.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = TvOnSurfaceVariant,
+                )
+                Spacer(Modifier.height(12.dp))
+                TvButton(text = "Close", onClick = onDismiss)
+            } else {
+                LazyColumn(
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    if (channel.epgOverride != null) {
+                        item(key = "__clear__") {
+                            TvClickableRow(
+                                onClick = { scope.launch { controller.assignEpg(channel.id, null) } },
+                                modifier = if (choices.isNotEmpty()) Modifier.focusRequester(firstFocus) else Modifier,
+                                background = TvSurfaceHigh,
+                            ) {
+                                Text(
+                                    text = "Clear manual assignment (use tvg-id / channel name)",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = Color.White,
+                                )
+                            }
+                        }
+                    }
+                    items(choices, key = { it.id }) { choice ->
+                        val isFirst = choice.id == choices.first().id && channel.epgOverride == null
+                        val assigned = channel.epgOverride == choice.id ||
+                            (channel.epgOverride == null && channel.tvgId == choice.id)
+                        TvClickableRow(
+                            onClick = { scope.launch { controller.assignEpg(channel.id, choice.id) } },
+                            modifier = if (isFirst) Modifier.focusRequester(firstFocus) else Modifier,
+                            selected = assigned,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    text = choice.id,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = Color.White,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                choice.sampleTitle?.let { title ->
+                                    Text(
+                                        text = buildString {
+                                            append(title)
+                                            choice.sampleRange?.let { append("  ·  ").append(it) }
+                                        },
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = TvOnSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                            if (assigned) {
+                                Text(
+                                    text = "ASSIGNED",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = TvBlue,
+                                )
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = "OK: assign · Back: cancel",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = TvOnSurfaceVariant.copy(alpha = 0.75f),
+                )
+            }
+        }
+    }
+}

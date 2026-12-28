@@ -45,6 +45,7 @@ internal object JsonCodec {
         put("stalkerDeviceId2", p.stalkerDeviceId2 ?: JSONObject.NULL)
         put("stalkerSerial", p.stalkerSerial ?: JSONObject.NULL)
         put("stalkerEpg", p.stalkerEpg)
+        put("groupChannelOrder", JSONObject(p.groupChannelOrder as Map<*, *>))
     }
 
     fun playlistFromJson(o: JSONObject): Playlist = Playlist(
@@ -76,6 +77,7 @@ internal object JsonCodec {
         stalkerDeviceId2 = o.optNullableString("stalkerDeviceId2"),
         stalkerSerial = o.optNullableString("stalkerSerial"),
         stalkerEpg = o.optBoolean("stalkerEpg", true),
+        groupChannelOrder = o.optJSONObject("groupChannelOrder").toStringMap(),
     )
 
     /** Unknown or missing names fall back to the playlist defaults; old files stay readable. */
@@ -104,6 +106,7 @@ internal object JsonCodec {
         put("licenseType", c.licenseType ?: JSONObject.NULL)
         put("licenseKey", c.licenseKey ?: JSONObject.NULL)
         put("licenseUrl", c.licenseUrl ?: JSONObject.NULL)
+        put("epgOverride", c.epgOverride ?: JSONObject.NULL)
     }
 
     fun channelFromJson(o: JSONObject): Channel = Channel(
@@ -125,6 +128,7 @@ internal object JsonCodec {
         licenseType = o.optNullableString("licenseType"),
         licenseKey = o.optNullableString("licenseKey"),
         licenseUrl = o.optNullableString("licenseUrl"),
+        epgOverride = o.optNullableString("epgOverride"),
     )
 
     fun epgToJson(e: EpgSource): JSONObject = JSONObject().apply {

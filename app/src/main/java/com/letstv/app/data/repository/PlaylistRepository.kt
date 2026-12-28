@@ -52,27 +52,78 @@ class PlaylistRepository(
 
     fun playlist(id: String): Playlist? = AppStorage.loadPlaylists().firstOrNull { it.id == id }
 
+    /** Raw stored channels for [playlistId] in the order the playlist lists them. */
+    fun storedChannels(playlistId: String): List<Channel> = AppStorage.loadChannels(playlistId)
+
     /**
      * Channels in the order this playlist asks for. `AS_PLAYLIST` keeps the parser's own order
      * (the order the entries first appear in the file); `ALPHABETICAL` sorts by display name.
      */
-    fun channels(playlistId: String): List<Channel> {
-        val stored = AppStorage.loadChannels(playlistId)
-        return when (playlist(playlistId)?.channelOrder ?: PlaylistOrder.AS_PLAYLIST) {
+    fun channels(playlistId: String): List<Channel> =
+        orderedChannels(playlistId, AppStorage.loadChannels(playlistId))
+
+    /** Orders an already-loaded channel list by the playlist's own channel sort. */
+    fun orderedChannels(playlistId: String, stored: List<Channel>): List<Channel> =
+        when (playlist(playlistId)?.channelOrder ?: PlaylistOrder.AS_PLAYLIST) {
             PlaylistOrder.ALPHABETICAL -> stored.sortedWith(
                 compareBy<Channel> { it.name.lowercase() }.thenBy { it.channelNumber },
             )
 
             PlaylistOrder.AS_PLAYLIST -> stored
         }
+
+    /**
+     * Channels for one TV group: null / [Playlist.GROUP_ALL] is every channel, [Playlist.GROUP_FAVORITES]
+     * is the favourites group, anything else matches [Channel.groupTitle]. The channel order is
+     * the group's own override when one exists, otherwise the playlist's [Playlist.channelOrder].
+     */
+    fun channelsInGroup(playlistId: String, groupKey: String?): List<Channel> =
+        filterGroupChannels(playlistId, AppStorage.loadChannels(playlistId), groupKey)
+
+    /** Filters an already-loaded channel list to [groupKey] and applies that group's sort. */
+    fun filterGroupChannels(
+        playlistId: String,
+        stored: List<Channel>,
+        groupKey: String?,
+    ): List<Channel> {
+        val filtered = when (groupKey) {
+            null, Playlist.GROUP_ALL -> stored
+            Playlist.GROUP_FAVORITES -> stored.filter { it.favorite }
+            else -> stored.filter { it.groupTitle == groupKey }
+        }
+        val playlist = playlist(playlistId)
+        val order = effectiveChannelOrder(playlist, groupKey ?: Playlist.GROUP_ALL)
+        return when (order) {
+            PlaylistOrder.ALPHABETICAL -> filtered.sortedWith(
+                compareBy<Channel> { it.name.lowercase() }.thenBy { it.channelNumber },
+            )
+
+            PlaylistOrder.AS_PLAYLIST -> filtered
+        }
+    }
+
+    /** The order a group currently follows, or null when it inherits the playlist default. */
+    fun groupOrderOverride(playlistId: String, groupKey: String): PlaylistOrder? {
+        val raw = playlist(playlistId)?.groupChannelOrder?.get(groupKey) ?: return null
+        return PlaylistOrder.entries.firstOrNull { it.name == raw }
+    }
+
+    private fun effectiveChannelOrder(playlist: Playlist?, groupKey: String): PlaylistOrder {
+        val override = playlist?.groupChannelOrder?.get(groupKey)
+        val parsed = PlaylistOrder.entries.firstOrNull { it.name == override }
+        return parsed ?: playlist?.channelOrder ?: PlaylistOrder.AS_PLAYLIST
     }
 
     /**
      * Group names for the filter chips. `AS_PLAYLIST` follows the order the first channel of each
      * group appears in the playlist file, independent of the current channel sort.
      */
-    fun groups(playlistId: String): List<String> {
-        val firstAppearance = AppStorage.loadChannels(playlistId)
+    fun groups(playlistId: String): List<String> =
+        groupsFromChannels(playlistId, AppStorage.loadChannels(playlistId))
+
+    /** Group names from an already-loaded channel list. */
+    fun groupsFromChannels(playlistId: String, stored: List<Channel>): List<String> {
+        val firstAppearance = stored
             .mapNotNull { it.groupTitle?.takeIf(String::isNotBlank) }
             .distinct()
         return when (playlist(playlistId)?.groupOrder ?: PlaylistOrder.ALPHABETICAL) {
@@ -276,8 +327,17 @@ class PlaylistRepository(
     suspend fun refresh(playlistId: String): Int {
         val playlist = playlist(playlistId) ?: error("Playlist $playlistId not found")
         val channels = loadChannelsFor(playlist)
-        val favourites = AppStorage.loadChannels(playlistId).filter { it.favorite }.map { it.id }.toSet()
-        val merged = channels.map { if (it.id in favourites) it.copy(favorite = true) else it }
+        val previous = AppStorage.loadChannels(playlistId)
+        val favourites = previous.filter { it.favorite }.map { it.id }.toSet()
+        val epgOverrides = previous.mapNotNull { channel ->
+            channel.epgOverride?.takeIf { it.isNotBlank() }?.let { channel.id to it }
+        }.toMap()
+        val merged = channels.map { channel ->
+            channel.copy(
+                favorite = channel.id in favourites,
+                epgOverride = epgOverrides[channel.id] ?: channel.epgOverride,
+            )
+        }
         AppStorage.saveChannels(playlistId, merged)
         AppStorage.upsertPlaylist(
             playlist.copy(channelCount = merged.size, updatedAt = System.currentTimeMillis()),
@@ -364,7 +424,33 @@ class PlaylistRepository(
 
     fun setChannelOrder(playlistId: String, order: PlaylistOrder) {
         val playlist = playlist(playlistId) ?: return
-        AppStorage.upsertPlaylist(playlist.copy(channelOrder = order))
+        // Choosing the playlist-wide order makes every group follow it; group overrides are
+        // stashed only when the user picks a different order on an individual group later.
+        AppStorage.upsertPlaylist(playlist.copy(channelOrder = order, groupChannelOrder = emptyMap()))
+    }
+
+    /** Sets or clears a per-group channel order override (null clears it). */
+    fun setGroupChannelOrder(playlistId: String, groupKey: String, order: PlaylistOrder?) {
+        val playlist = playlist(playlistId) ?: return
+        val next = playlist.groupChannelOrder.toMutableMap()
+        if (order == null) next.remove(groupKey) else next[groupKey] = order.name
+        AppStorage.upsertPlaylist(playlist.copy(groupChannelOrder = next))
+    }
+
+    /**
+     * Assigns (or clears, with null) the EPG channel id this playlist channel reads its guide from.
+     * The override is stored on the channel and survives a playlist refresh.
+     */
+    fun setEpgOverride(playlistId: String, channelId: String, epgChannelId: String?): Channel? {
+        val all = AppStorage.loadChannels(playlistId)
+        val value = epgChannelId?.trim()?.takeIf { it.isNotEmpty() }
+        var updated: Channel? = null
+        val next = all.map { channel ->
+            if (channel.id == channelId) channel.copy(epgOverride = value).also { updated = it }
+            else channel
+        }
+        if (updated != null) AppStorage.saveChannels(playlistId, next)
+        return updated
     }
 
     // --------------------------------------------------------------- password
@@ -729,6 +815,43 @@ class EpgRepository(
 
     fun guide(playlistId: String, from: Long, to: Long): Map<String, List<Program>> =
         AppStorage.loadGuideWindow(playlistId, from, to)
+
+    private val guideCacheLock = Any()
+    private var guideCacheRevision = -1L
+    private val guideCache = LinkedHashMap<String, Map<String, List<Program>>>()
+
+    /**
+     * Whole stored guide for [playlistId], grouped by XMLTV channel id (TV guide). Parsed guides
+     * are kept in memory until the guide revision changes, so switching groups or reopening the
+     * same playlist does not re-read every programme file from disk.
+     */
+    fun guideAll(playlistId: String): Map<String, List<Program>> {
+        val revision = _guideRevision.value
+        synchronized(guideCacheLock) {
+            if (guideCacheRevision == revision) {
+                guideCache[playlistId]?.let { return it }
+            } else {
+                guideCache.clear()
+                guideCacheRevision = revision
+            }
+        }
+        val loaded = AppStorage.loadAllGuide(playlistId)
+        synchronized(guideCacheLock) {
+            if (guideCacheRevision != revision) {
+                guideCache.clear()
+                guideCacheRevision = revision
+            }
+            guideCache[playlistId] = loaded
+            if (guideCache.size > MAX_CACHED_GUIDES) {
+                guideCache.remove(guideCache.keys.first())
+            }
+        }
+        return loaded
+    }
+
+    private companion object {
+        const val MAX_CACHED_GUIDES = 3
+    }
 
     private fun stalkerPlaylistFor(source: EpgSource): Playlist? =
         AppStorage.loadPlaylists().firstOrNull { it.id in source.playlistIds }

@@ -9,12 +9,19 @@ import android.os.Build
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
@@ -27,6 +34,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -40,6 +49,8 @@ import com.letstv.app.data.recording.RecordingPlanner
 import com.letstv.app.data.recording.RecordingScheduleOutcome
 import com.letstv.app.di.AppModule
 import com.letstv.app.ui.screen.formatBytes
+import com.letstv.app.ui.theme.TvLive
+import com.letstv.app.ui.theme.TvOnSurfaceVariant
 import com.letstv.app.ui.util.formatClock
 import com.letstv.app.ui.util.formatDay
 import com.letstv.app.ui.util.formatRange
@@ -93,6 +104,35 @@ internal fun findActiveProgramTask(
             else -> task.programTitle == program.title &&
                 task.startAt <= program.stop && task.stopAt > program.start
         }
+}
+
+/**
+ * Trailing marker for a guide programme: a red circle while the programme is being recorded and a
+ * clock while it is scheduled to record. Nothing renders when the programme has no active task.
+ */
+@Composable
+internal fun RecordingStatusBadge(
+    task: RecordingTask?,
+    modifier: Modifier = Modifier,
+    scheduledTint: Color = TvOnSurfaceVariant,
+) {
+    when (task?.status) {
+        RecordingStatus.RECORDING -> Box(
+            modifier = modifier
+                .size(9.dp)
+                .clip(CircleShape)
+                .background(TvLive),
+        )
+
+        RecordingStatus.SCHEDULED -> Icon(
+            imageVector = Icons.Filled.Schedule,
+            contentDescription = "Scheduled to record",
+            tint = scheduledTint,
+            modifier = modifier.size(13.dp),
+        )
+
+        else -> Unit
+    }
 }
 
 /** Finds the active manual recording task for this channel, if one exists. */
