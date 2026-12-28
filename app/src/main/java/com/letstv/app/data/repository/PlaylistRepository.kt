@@ -816,42 +816,26 @@ class EpgRepository(
     fun guide(playlistId: String, from: Long, to: Long): Map<String, List<Program>> =
         AppStorage.loadGuideWindow(playlistId, from, to)
 
-    private val guideCacheLock = Any()
-    private var guideCacheRevision = -1L
-    private val guideCache = LinkedHashMap<String, Map<String, List<Program>>>()
-
     /**
-     * Whole stored guide for [playlistId], grouped by XMLTV channel id (TV guide). Parsed guides
-     * are kept in memory until the guide revision changes, so switching groups or reopening the
-     * same playlist does not re-read every programme file from disk.
+     * Stored guide for [playlistId] inside [from, to), kept only for the given guide channel ids.
+     * Lets the TV guide load a bounded window for the playlist's own channels even when the
+     * linked EPG sources hold hundreds of thousands of programmes for other channels.
      */
-    fun guideAll(playlistId: String): Map<String, List<Program>> {
-        val revision = _guideRevision.value
-        synchronized(guideCacheLock) {
-            if (guideCacheRevision == revision) {
-                guideCache[playlistId]?.let { return it }
-            } else {
-                guideCache.clear()
-                guideCacheRevision = revision
-            }
+    fun guideForChannels(
+        playlistId: String,
+        from: Long,
+        to: Long,
+        channelIds: Set<String>,
+    ): Map<String, List<Program>> =
+        if (channelIds.isEmpty()) {
+            emptyMap()
+        } else {
+            AppStorage.loadGuideWindow(playlistId, from, to, channelIds)
         }
-        val loaded = AppStorage.loadAllGuide(playlistId)
-        synchronized(guideCacheLock) {
-            if (guideCacheRevision != revision) {
-                guideCache.clear()
-                guideCacheRevision = revision
-            }
-            guideCache[playlistId] = loaded
-            if (guideCache.size > MAX_CACHED_GUIDES) {
-                guideCache.remove(guideCache.keys.first())
-            }
-        }
-        return loaded
-    }
 
-    private companion object {
-        const val MAX_CACHED_GUIDES = 3
-    }
+    /** Whole stored guide for [playlistId], grouped by XMLTV channel id. */
+    fun guideAll(playlistId: String): Map<String, List<Program>> =
+        AppStorage.loadAllGuide(playlistId)
 
     private fun stalkerPlaylistFor(source: EpgSource): Playlist? =
         AppStorage.loadPlaylists().firstOrNull { it.id in source.playlistIds }

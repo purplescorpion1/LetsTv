@@ -546,17 +546,22 @@ fun TvFullscreenPlayer(
     }
 
     LaunchedEffect(playback.playlistId, playback.channel?.id, epgRevision) {
-        now = System.currentTimeMillis()
+        val anchor = System.currentTimeMillis()
+        now = anchor
         val pid = playback.playlistId
         val channel = playback.channel
         programs = if (pid != null && channel != null) {
             val loaded = runCatching {
                 withContext(Dispatchers.IO) {
-                    AppModule.epg.guideAll(pid)[channel.guideKey].orEmpty().sortedBy { it.start }
+                    AppModule.epg.guideForChannels(
+                        playlistId = pid,
+                        from = anchor - 6 * 60 * 60_000L,
+                        to = anchor + 24 * 60 * 60_000L,
+                        channelIds = setOf(channel.guideKey),
+                    )[channel.guideKey].orEmpty().sortedBy { it.start }
                 }
             }.getOrDefault(emptyList())
             if (loaded.isEmpty()) {
-                val anchor = System.currentTimeMillis()
                 TvGuideMath.dummyPrograms(
                     guideKey = channel.guideKey,
                     origin = anchor - 6 * 60 * 60_000L,

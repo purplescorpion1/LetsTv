@@ -329,7 +329,12 @@ object AppStorage {
      * rebuilt in a single sequential pass, then is read normally.
      */
     @Synchronized
-    fun loadGuideWindow(playlistId: String, from: Long, to: Long): Map<String, List<Program>> {
+    fun loadGuideWindow(
+        playlistId: String,
+        from: Long,
+        to: Long,
+        channelIds: Set<String>? = null,
+    ): Map<String, List<Program>> {
         val out = HashMap<String, MutableList<Program>>()
         sourcesForPlaylist(playlistId).forEach { source ->
             val file = programsFile(source.id)
@@ -357,9 +362,24 @@ object AppStorage {
                     raf.seek(offset)
                     val bytes = ByteArray(size)
                     raf.readFully(bytes)
+                    val text = String(bytes, Charsets.UTF_8)
+                    if (channelIds != null) {
+                        // Every programme line we write starts with "channelId"; skip the JSON
+                        // parse for channels the caller does not care about (huge XMLTV guides).
+                        val marker = CHANNEL_ID_MARKER
+                        val markerIndex = text.indexOf(marker)
+                        if (markerIndex >= 0) {
+                            val valueStart = markerIndex + marker.length
+                            val valueEnd = text.indexOf('"', valueStart)
+                            if (valueEnd > valueStart && text[valueEnd - 1] != '\\') {
+                                if (text.substring(valueStart, valueEnd) !in channelIds) return@forEach
+                            }
+                        }
+                    }
                     val program = runCatching {
-                        JsonCodec.programFromJson(JSONObject(String(bytes, Charsets.UTF_8)))
+                        JsonCodec.programFromJson(JSONObject(text))
                     }.getOrNull() ?: return@forEach
+                    if (channelIds != null && program.channelId !in channelIds) return@forEach
                     if (program.stop > from && program.start < to) {
                         out.getOrPut(program.channelId) { ArrayList() }.add(program)
                     }
@@ -368,6 +388,8 @@ object AppStorage {
         }
         return out.mapValues { (_, list) -> list.sortedBy { it.start } }
     }
+
+    private const val CHANNEL_ID_MARKER = "\"channelId\":\""
 
     /**
      * Every stored programme from every source attached to [playlistId], grouped by XMLTV channel

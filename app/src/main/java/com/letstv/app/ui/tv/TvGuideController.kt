@@ -11,6 +11,8 @@ import com.letstv.app.data.model.PlaylistOrder
 import com.letstv.app.data.model.Program
 import com.letstv.app.di.AppModule
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 enum class TvPanel { NONE, GROUPS, MENU, PLAYLIST_SETTINGS }
@@ -110,9 +112,10 @@ class TvGuideController(
         return pid to group
     }
 
-    /** In-memory copy of the loaded playlist's channels and raw guide for fast group switches. */
+    /** In-memory copy of the loaded playlist's channels and guide window for fast group switches. */
     private var cachedGuidePlaylistId: String? = null
     private var cachedGuideRevision = -1L
+    private var cachedGuideWindowStart = -1L
     private var rawGuide: Map<String, List<Program>> = emptyMap()
 
     var playlistName by mutableStateOf("")
@@ -194,15 +197,20 @@ class TvGuideController(
         val previousPastBrowse = pastBrowse
         val anchorNow = System.currentTimeMillis()
         val epgRevisionNow = AppModule.epg.guideRevision.value
+        val windowStart = Math.floorDiv(anchorNow - GUIDE_WINDOW_PAST_MS, GUIDE_WINDOW_STEP_MS) *
+            GUIDE_WINDOW_STEP_MS
+        val windowEnd = windowStart + GUIDE_WINDOW_PAST_MS + GUIDE_WINDOW_FUTURE_MS
         val canReuse = reuseCache && !initial &&
-            cachedGuidePlaylistId == playlistId && cachedGuideRevision == epgRevisionNow
+            cachedGuidePlaylistId == playlistId &&
+            cachedGuideRevision == epgRevisionNow &&
+            cachedGuideWindowStart == windowStart
         val cachedChannels = allChannels
         val cachedGroupNames = groups
         val cachedGuide = rawGuide
         val loaded = withContext(Dispatchers.IO) {
             if (canReuse) {
                 // Group switch inside the same playlist: filter the in-memory channel list and
-                // reuse the parsed guide instead of re-reading every file from disk.
+                // reuse the loaded guide window instead of re-reading files from disk.
                 val playlist = AppModule.playlists.playlist(playlistId)
                 val filtered = AppModule.playlists.filterGroupChannels(playlistId, cachedChannels, groupKey)
                 Loaded(playlist, cachedChannels, filtered, cachedGroupNames, cachedGuide)
@@ -212,13 +220,23 @@ class TvGuideController(
                 val all = AppModule.playlists.orderedChannels(playlistId, stored)
                 val names = AppModule.playlists.groupsFromChannels(playlistId, stored)
                 val filtered = AppModule.playlists.filterGroupChannels(playlistId, stored, groupKey)
-                val fullGuide = AppModule.epg.guideAll(playlistId)
-                Loaded(playlist, all, filtered, names, fullGuide)
+                // Only the playlist's own guide ids inside a bounded window: a linked XMLTV
+                // source can hold hundreds of thousands of programmes and must never be loaded
+                // whole into memory.
+                val guideKeys = all.mapTo(HashSet(all.size)) { it.guideKey }
+                val windowGuide = AppModule.epg.guideForChannels(
+                    playlistId = playlistId,
+                    from = windowStart,
+                    to = windowEnd,
+                    channelIds = guideKeys,
+                )
+                Loaded(playlist, all, filtered, names, windowGuide)
             }
         }
         if (!canReuse) {
             cachedGuidePlaylistId = playlistId
             cachedGuideRevision = epgRevisionNow
+            cachedGuideWindowStart = windowStart
             rawGuide = loaded.guide
         }
         this.playlistId = playlistId
@@ -441,38 +459,59 @@ class TvGuideController(
 
     // ------------------------------------------------------------------ panels
 
-    suspend fun loadPanelEntries() {
-        val entries = withContext(Dispatchers.IO) {
-            AppModule.playlists.playlists().map { playlist ->
-                val list = AppModule.playlists.channels(playlist.id)
-                val groupNames = AppModule.playlists.groups(playlist.id)
-                val counts = list.groupingBy {
-                    it.groupTitle?.takeIf { title -> title.isNotBlank() } ?: "Ungrouped"
-                }.eachCount()
-                val groupEntries = buildList {
-                    add(
-                        TvGroupEntry(
-                            key = Playlist.GROUP_FAVORITES,
-                            label = Playlist.FAVORITES_LABEL,
-                            count = list.count { it.favorite },
-                        ),
-                    )
-                    add(TvGroupEntry(key = Playlist.GROUP_ALL, label = "All channels", count = list.size))
-                    groupNames.forEach { name ->
-                        add(TvGroupEntry(key = name, label = name, count = counts[name] ?: 0))
+    private var panelEntriesLoaded = false
+    private val panelLoadMutex = Mutex()
+
+    /**
+     * Loads the playlist/group rows for the side panel. The first call reads every playlist's
+     * channel list once; later calls reuse the cached rows until [invalidatePanelEntries] (or an
+     * explicit [force] reload after a sort/favorite/refresh change).
+     */
+    suspend fun loadPanelEntries(force: Boolean = true) {
+        if (!force && panelEntriesLoaded) return
+        panelLoadMutex.withLock {
+            if (!force && panelEntriesLoaded) return
+            val entries = withContext(Dispatchers.IO) {
+                AppModule.playlists.playlists().map { playlist ->
+                    val stored = AppModule.playlists.storedChannels(playlist.id)
+                    val groupNames = AppModule.playlists.groupsFromChannels(playlist.id, stored)
+                    val counts = stored.groupingBy {
+                        it.groupTitle?.takeIf { title -> title.isNotBlank() } ?: "Ungrouped"
+                    }.eachCount()
+                    val groupEntries = buildList {
+                        add(
+                            TvGroupEntry(
+                                key = Playlist.GROUP_FAVORITES,
+                                label = Playlist.FAVORITES_LABEL,
+                                count = stored.count { it.favorite },
+                            ),
+                        )
+                        add(TvGroupEntry(key = Playlist.GROUP_ALL, label = "All channels", count = stored.size))
+                        groupNames.forEach { name ->
+                            add(TvGroupEntry(key = name, label = name, count = counts[name] ?: 0))
+                        }
                     }
+                    TvPlaylistEntry(
+                        playlist = playlist,
+                        channelCount = stored.size,
+                        favoriteCount = stored.count { it.favorite },
+                        groups = groupEntries,
+                    )
                 }
-                TvPlaylistEntry(
-                    playlist = playlist,
-                    channelCount = list.size,
-                    favoriteCount = list.count { it.favorite },
-                    groups = groupEntries,
-                )
             }
+            panelEntries = entries
+            panelEntriesLoaded = true
+            panelRevision++
         }
-        panelEntries = entries
-        panelRevision++
     }
+
+    /** Drops the cached panel rows after the library changed (playlist saved, deleted, restored). */
+    fun invalidatePanelEntries() {
+        panelEntriesLoaded = false
+    }
+
+    /** Background warm-up so the first open of the "My list" panel is instant. */
+    suspend fun warmPanelEntries() = loadPanelEntries(force = false)
 
     fun groupRows(): List<TvGroupPanelRow> = buildList {
         panelEntries.forEach { entry ->
@@ -588,3 +627,8 @@ class TvGuideController(
         requestLoad(pid, groupKey, keepFocus = true)
     }
 }
+
+/** Guide window loaded around now: 12 hours back, 36 hours ahead, hour-aligned start. */
+private const val GUIDE_WINDOW_PAST_MS = 12 * 60 * 60_000L
+private const val GUIDE_WINDOW_FUTURE_MS = 36 * 60 * 60_000L
+private const val GUIDE_WINDOW_STEP_MS = 60 * 60_000L

@@ -146,7 +146,7 @@ fun TvVodScreen(
         if (items.isEmpty()) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Text(
-                    text = "No VOD content found. Channels pointing at .mp4/.mkv/.webm/.mov files or inside a VOD/Movies group appear here.",
+                    text = "No VOD content found. Channels with an .mp4 stream URL or a VOD tag in the playlist appear here.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = TvOnSurfaceVariant,
                     textAlign = TextAlign.Center,

@@ -163,10 +163,15 @@ fun TvGuideScreen(
         runCatching { guideFocus.requestFocus() }
     }
 
+    // Warm the side-panel rows in the background so the first open of "My list" is instant.
+    LaunchedEffect(Unit) {
+        runCatching { controller.warmPanelEntries() }
+    }
+
     LaunchedEffect(controller.panel) {
         val panel = controller.panel
         if (panel == TvPanel.GROUPS || panel == TvPanel.PLAYLIST_SETTINGS) {
-            controller.loadPanelEntries()
+            controller.loadPanelEntries(force = false)
             if (panel == TvPanel.GROUPS) controller.applyPendingGroupFocus() else controller.panelFocus = 0
         }
         if (panel != TvPanel.NONE) runCatching { guideFocus.requestFocus() }
@@ -1077,7 +1082,9 @@ private fun GuideContent(
                     .horizontalScroll(hScroll),
             ) {
                 Box(Modifier.width(gridWidth).fillMaxHeight()) {
-                    val tickMinutes = 0..((controller.timelineEnd - controller.timelineOrigin) / 60_000L).toInt() step 30
+                    val gridMinutes = ((controller.timelineEnd - controller.timelineOrigin) / 60_000L).toInt()
+                    val tickStep = TvGuideMath.tickStepMinutes(gridMinutes)
+                    val tickMinutes = 0..gridMinutes step tickStep
                     tickMinutes.forEach { minute ->
                         Text(
                             text = formatHourLabel(controller.timelineOrigin + minute * 60_000L),
@@ -1216,8 +1223,14 @@ private fun GuideGridRow(
                 }
 
                 programs.forEachIndexed { programIndex, program ->
-                    val startMinutes = (program.start - controller.timelineOrigin) / 60_000.0
-                    val endMinutes = (program.stop - controller.timelineOrigin) / 60_000.0
+                    val span = TvGuideMath.clippedProgramMinutes(
+                        origin = controller.timelineOrigin,
+                        timelineEnd = controller.timelineEnd,
+                        programStart = program.start,
+                        programStop = program.stop,
+                    ) ?: return@forEachIndexed
+                    val startMinutes = span.first.toDouble()
+                    val endMinutes = span.second.toDouble()
                     val left = PX_PER_MINUTE * startMinutes.toFloat() + 2.dp
                     val width = (PX_PER_MINUTE * (endMinutes - startMinutes).toFloat() - 4.dp)
                         .coerceAtLeast(26.dp)

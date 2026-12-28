@@ -146,4 +146,61 @@ class TvGuideMathTest {
             assertEquals(TvGuideMath.DUMMY_EPG_SOURCE, item.epgSourceId)
         }
     }
+
+    @Test
+    fun timelineBoundsClampsWildEpgTimestamps() {
+        val channel = Channel(
+            id = "c1",
+            playlistId = "p1",
+            name = "One",
+            url = "http://example.com/stream",
+            tvgId = "c1",
+        )
+        val guide = mapOf(
+            "c1" to listOf(
+                program(now - 4 * 60 * 60_000L, now + 2 * 60 * 60_000L, "Valid"),
+                program(70_000L, 4_000_000_000_000L, "Junk span"),
+            ),
+        )
+
+        val (origin, end) = TvGuideMath.timelineBounds(listOf(channel), guide, now)
+
+        assertTrue(origin <= now - 60 * 60_000L)
+        assertTrue(end >= now + 6 * 60 * 60_000L)
+        assertTrue((end - origin) <= 12 * 24 * 60 * 60_000L)
+    }
+
+    @Test
+    fun clippedProgramMinutesDropsProgrammesOutsideTimeline() {
+        val origin = now - 6 * 60 * 60_000L
+        val end = now + 6 * 60 * 60_000L
+        assertEquals(null, TvGuideMath.clippedProgramMinutes(origin, end, origin - 60_000L, origin))
+        assertEquals(null, TvGuideMath.clippedProgramMinutes(origin, end, end, end + 60_000L))
+        val clipped = TvGuideMath.clippedProgramMinutes(origin, end, origin - 60 * 60_000L, origin + 60 * 60_000L)
+        assertEquals(0f, clipped!!.first)
+        assertEquals(60f, clipped.second)
+    }
+
+    @Test
+    fun isVodChannelOnlyMatchesMp4UrlsOrVodTags() {
+        fun channel(url: String, group: String? = null, manifestType: String? = null) = Channel(
+            id = url,
+            playlistId = "p1",
+            name = "x",
+            url = url,
+            groupTitle = group,
+            manifestType = manifestType,
+        )
+
+        assertTrue(TvGuideMath.isVodChannel(channel("http://host/movie/123.mp4")))
+        assertTrue(TvGuideMath.isVodChannel(channel("http://host/movie/123.MP4?token=1")))
+        assertTrue(TvGuideMath.isVodChannel(channel("http://host/live.m3u8", group = "VOD")))
+        assertTrue(TvGuideMath.isVodChannel(channel("http://host/live.m3u8", group = "VOD | Movies")))
+        assertTrue(TvGuideMath.isVodChannel(channel("http://host/live.m3u8", manifestType = "vod")))
+
+        assertFalse(TvGuideMath.isVodChannel(channel("http://host/live.m3u8", group = "Movies")))
+        assertFalse(TvGuideMath.isVodChannel(channel("http://host/live.m3u8", group = "Sports")))
+        assertFalse(TvGuideMath.isVodChannel(channel("http://host/movie.mkv", group = "Films")))
+        assertFalse(TvGuideMath.isVodChannel(channel("http://host/live.m3u8", group = "Vodafone")))
+    }
 }

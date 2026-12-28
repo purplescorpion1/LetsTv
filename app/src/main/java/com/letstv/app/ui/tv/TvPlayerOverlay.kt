@@ -1003,8 +1003,9 @@ internal fun TvGuideOverlay(
                         .horizontalScroll(hScroll),
                 ) {
                     Box(Modifier.width(gridWidth).fillMaxHeight()) {
-                        val total = (controller.timelineEnd - controller.timelineOrigin) / 60_000L
-                        var minute = 0L
+                        val total = ((controller.timelineEnd - controller.timelineOrigin) / 60_000L).toInt()
+                        val tickStep = TvGuideMath.tickStepMinutes(total)
+                        var minute = 0
                         while (minute <= total) {
                             Text(
                                 text = com.letstv.app.ui.util.formatHourLabel(
@@ -1016,7 +1017,7 @@ internal fun TvGuideOverlay(
                                     .offset(x = OV_PX_PER_MINUTE * minute.toFloat() + 6.dp)
                                     .padding(top = 2.dp),
                             )
-                            minute += 30
+                            minute += tickStep
                         }
                         OverlayNowMarker(
                             now = controller.now,
@@ -1099,8 +1100,14 @@ internal fun TvGuideOverlay(
                                     }
                                 }
                                 programs.forEachIndexed { programIndex, program ->
-                                    val startMinutes = (program.start - controller.timelineOrigin) / 60_000.0
-                                    val endMinutes = (program.stop - controller.timelineOrigin) / 60_000.0
+                                    val span = TvGuideMath.clippedProgramMinutes(
+                                        origin = controller.timelineOrigin,
+                                        timelineEnd = controller.timelineEnd,
+                                        programStart = program.start,
+                                        programStop = program.stop,
+                                    ) ?: return@forEachIndexed
+                                    val startMinutes = span.first.toDouble()
+                                    val endMinutes = span.second.toDouble()
                                     val left = OV_PX_PER_MINUTE * startMinutes.toFloat() + 2.dp
                                     val width = (OV_PX_PER_MINUTE * (endMinutes - startMinutes).toFloat() - 4.dp)
                                         .coerceAtLeast(22.dp)

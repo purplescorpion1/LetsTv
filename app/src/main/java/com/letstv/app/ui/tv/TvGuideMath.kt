@@ -9,9 +9,10 @@ internal object TvGuideMath {
     private const val DEFAULT_PAST_MINUTES = 6 * 60
     private const val DEFAULT_FUTURE_MINUTES = 24 * 60
     private const val STEP_MS = 30 * 60_000L
+    private const val MAX_TIMELINE_PAST_MS = 48 * 60 * 60_000L
+    private const val MAX_TIMELINE_FUTURE_MS = 8 * 24 * 60 * 60_000L
+    private const val MAX_DUMMY_PROGRAMMES = 336
 
-    private val VOD_EXTENSIONS = listOf(".mp4", ".m4v", ".mkv", ".webm", ".mov", ".avi")
-    private val VOD_GROUP_HINTS = listOf("vod", "movie", "movies", "film", "films")
     private const val HOUR_MS = 60 * 60_000L
     const val DUMMY_EPG_SOURCE = "__no_epg__"
 
@@ -45,20 +46,28 @@ internal object TvGuideMath {
     }
 
     /**
-     * Timeline bounds for the guide: every programme of the visible channels, always keeping a
-     * margin around [now], snapped to half-hour boundaries so the ruler marks line up with blocks.
+     * Timeline bounds for the guide: programmes of the visible channels clipped to a sane window
+     * around [now], always keeping a margin around it, snapped to half-hour boundaries so the
+     * ruler marks line up with blocks. Bogus far-past/far-future EPG timestamps (common in IPTV
+     * XMLTV dumps) are ignored so the grid can never grow unbounded.
      */
     fun timelineBounds(
         channels: List<Channel>,
         guide: Map<String, List<Program>>,
         now: Long,
     ): Pair<Long, Long> {
+        val allowedStart = now - MAX_TIMELINE_PAST_MS
+        val allowedEnd = now + MAX_TIMELINE_FUTURE_MS
         var earliest = Long.MAX_VALUE
         var latest = Long.MIN_VALUE
         channels.forEach { channel ->
             guide[channel.guideKey].orEmpty().forEach { program ->
-                if (program.start < earliest) earliest = program.start
-                if (program.stop > latest) latest = program.stop
+                if (program.stop <= program.start) return@forEach
+                val start = maxOf(program.start, allowedStart)
+                val stop = minOf(program.stop, allowedEnd)
+                if (stop <= start) return@forEach
+                if (start < earliest) earliest = start
+                if (stop > latest) latest = stop
             }
         }
         if (earliest == Long.MAX_VALUE || latest == Long.MIN_VALUE) {
@@ -71,6 +80,27 @@ internal object TvGuideMath {
         val end = ceilDiv(latest, STEP_MS) * STEP_MS
         return origin to maxOf(end, origin + STEP_MS * 2)
     }
+
+    /**
+     * Clips a programme to the visible timeline and returns its start/end in minutes from
+     * [origin], or null when it lies entirely outside the timeline.
+     */
+    fun clippedProgramMinutes(
+        origin: Long,
+        timelineEnd: Long,
+        programStart: Long,
+        programStop: Long,
+    ): Pair<Float, Float>? {
+        if (programStop <= programStart || programStop <= origin || programStart >= timelineEnd) {
+            return null
+        }
+        val start = maxOf(programStart, origin)
+        val stop = minOf(programStop, timelineEnd)
+        return ((start - origin) / 60_000.0).toFloat() to ((stop - origin) / 60_000.0).toFloat()
+    }
+
+    /** Ruler label spacing: half-hour ticks normally, hourly ticks on multi-day timelines. */
+    fun tickStepMinutes(totalMinutes: Int): Int = if (totalMinutes > 48 * 60) 60 else 30
 
     /**
      * Left/Right EPG cursor movement: jump to the next/previous programme when that boundary is
@@ -124,7 +154,7 @@ internal object TvGuideMath {
         val firstHour = Math.floorDiv(origin, HOUR_MS) * HOUR_MS
         val out = ArrayList<Program>()
         var start = firstHour
-        while (start < end) {
+        while (start < end && out.size < MAX_DUMMY_PROGRAMMES) {
             out.add(
                 Program(
                     channelId = guideKey,
@@ -139,14 +169,20 @@ internal object TvGuideMath {
         return out
     }
 
-    /** A channel counts as VOD when it points at a movie file or its group names a VOD section. */
+    /**
+     * A channel counts as VOD only when its stream URL points at an `.mp4` file, or the playlist
+     * explicitly tags it as VOD: a `VOD` group-title token or an mp4/vod manifest type. No other
+     * group-title heuristics (Movies, Films and the like) are treated as VOD.
+     */
     fun isVodChannel(channel: Channel): Boolean {
         if (channel.manifestType?.lowercase() in setOf("mp4", "vod")) return true
         val path = channel.url.substringBefore('?').substringBefore('#').lowercase()
-        if (VOD_EXTENSIONS.any { path.endsWith(it) }) return true
+        if (path.endsWith(".mp4")) return true
         val group = channel.groupTitle.orEmpty().lowercase()
-        return VOD_GROUP_HINTS.any { group.contains(it) }
+        return group.split(NON_ALPHANUMERIC).any { it == "vod" }
     }
+
+    private val NON_ALPHANUMERIC = Regex("[^a-z0-9]+")
 
     private fun ceilDiv(value: Long, step: Long): Long = -Math.floorDiv(-value, step)
 }

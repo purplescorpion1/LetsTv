@@ -348,6 +348,7 @@ fun TvApp() {
     }
 
     fun libraryChanged() {
+        guide.invalidatePanelEntries()
         playlists = AppModule.playlists.playlists()
         if (playlists.isEmpty()) {
             playback.stop()
@@ -373,6 +374,7 @@ fun TvApp() {
                 onSaved = { id ->
                     val wasCurrent = guide.playlistId == id
                     editorPlaylist = null
+                    guide.invalidatePanelEntries()
                     reloadPlaylists()
                     screen = TvScreen.GUIDE
                     openPlaylist(
@@ -384,6 +386,7 @@ fun TvApp() {
                 onDeleted = { id ->
                     val wasCurrent = guide.playlistId == id
                     editorPlaylist = null
+                    guide.invalidatePanelEntries()
                     reloadPlaylists()
                     if (playlists.isEmpty()) {
                         playback.stop()
