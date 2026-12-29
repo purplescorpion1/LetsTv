@@ -71,8 +71,8 @@ Recordings fetch and decrypt streams directly over HTTP/RTSP inside a foreground
 | **Unsupported** | Widevine/PlayReady-only DASH or SmoothStreaming, non-fragmented single-file MP4 DASH, and non-H.264/H.265/AAC/MP2T RTSP (rejected with an error message). |
 
 ## Toolchain & Libraries
-- **Toolchain:** Gradle 9.9.4 · AGP 9.5.3 · Kotlin 2.5.0 · `compileSdk` 37.1 · `targetSdk` 37 · `minSdk` 31 (Android 12) · JVM bytecode 17
-- **Dependencies:** Jetpack Compose BOM `2026.12.00` · Activity Compose `1.13.1` · Lifecycle `2.11.1` · Navigation `2.10.2` · Core KTX `1.20.0` · Media3 / ExoPlayer `1.11.2` · NextLib Media3 Ext `1.11.1-0.19.0` · OkHttp `5.5.1` · Coroutines Android `1.11.0` · MediaRouter `1.9.1` · Play Services Cast `23.0.0`
+- **Toolchain:** Gradle 9.9.4 · AGP 9.5.3 · Kotlin 2.5.0 · `compileSdk` 37.1 · `targetSdk` 37 · `minSdk` 26 (Android 8.0) · JVM bytecode 17
+- **Dependencies:** Jetpack Compose BOM `2026.12.00` · Activity Compose `1.13.1` · Lifecycle `2.11.1` · Navigation `2.10.2` · Core KTX `1.20.0` · Media3 / ExoPlayer `1.11.2` · NextLib Media3 Ext `1.12.0-rc02-0.21.0` · OkHttp `5.5.1` · Coroutines Android `1.11.0` · MediaRouter `1.9.1` · Play Services Cast `23.0.0`
 
 ## Build & Tests
 Open in Android Studio with **Android SDK Platform 37.1**, or build/test from the CLI:
