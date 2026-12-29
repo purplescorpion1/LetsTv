@@ -1,9 +1,12 @@
 package com.letstv.app.ui.screen
 
+import android.Manifest
 import android.app.Activity
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.view.View
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -90,6 +93,7 @@ import androidx.media3.ui.PlayerView
 import com.letstv.app.data.cast.CastDeviceOption
 import com.letstv.app.data.cast.CastMediaRequest
 import com.letstv.app.data.cast.CastUiState
+import com.letstv.app.data.cast.LocalNetworkAccess
 import com.letstv.app.data.cast.detectProgressiveCastContentType
 import com.letstv.app.data.cast.isLiveCastStream
 import com.letstv.app.data.cast.manifestContentType
@@ -152,6 +156,14 @@ fun PlayerScreen(
     var selectedVideoQualityKey by remember { mutableStateOf<String?>(null) }
     var playbackSpeed by remember { mutableStateOf(1f) }
     var activeDialog by remember { mutableStateOf(PlayerDialog.NONE) }
+    // Android 17 gates SSDP and LAN HTTP behind a runtime permission. The dialog opens either way
+    // so the Chromecast list stays usable; DLNA discovery starts as soon as access is granted.
+    val localNetworkLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        castController.onLocalNetworkPermissionResult(granted)
+        activeDialog = PlayerDialog.CAST
+    }
     var streamInfo by remember { mutableStateOf(PlaybackStreamInfo()) }
     // The PlayerView controller is the single source of truth for chrome visibility: its built-in
     // 5 s timeout hides the transport bar, the visibility listener mirrors that into the Compose
@@ -632,7 +644,11 @@ fun PlayerScreen(
                 IconButton(
                     onClick = {
                         castController.clearError()
-                        activeDialog = PlayerDialog.CAST
+                        if (LocalNetworkAccess.required() && !LocalNetworkAccess.granted(context)) {
+                            localNetworkLauncher.launch(Manifest.permission.ACCESS_LOCAL_NETWORK)
+                        } else {
+                            activeDialog = PlayerDialog.CAST
+                        }
                     },
                 ) {
                     Icon(
@@ -1087,7 +1103,7 @@ private fun CastDialog(
             ) {
                 if (!state.available) {
                     Text(
-                        text = "Casting isn't available on this device. Google Play services are required.",
+                        text = "Casting isn't available on this device. Google Play services or a DLNA renderer on your Wi-Fi network are required.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(vertical = 8.dp),
@@ -1135,7 +1151,7 @@ private fun CastDialog(
                     }
                     if (state.devices.isEmpty()) {
                         Text(
-                            text = "No cast devices found yet. Make sure your phone is on the same Wi-Fi network as your Chromecast or Android TV.",
+                            text = "No cast devices found yet. Make sure your phone is on the same Wi-Fi network as your Chromecast, Android TV or DLNA TV.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(vertical = 8.dp),

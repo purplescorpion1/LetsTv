@@ -61,7 +61,10 @@ data class CastMediaRequest(
     }
 }
 
-/** A compatible Cast route as shown in the device chooser. */
+/** The casting protocol a chooser entry belongs to. */
+enum class CastProtocol { CHROMECAST, DLNA }
+
+/** A compatible Cast or DLNA route as shown in the device chooser. */
 data class CastDeviceOption(
     val id: String,
     val name: String,
@@ -69,6 +72,7 @@ data class CastDeviceOption(
     val enabled: Boolean,
     val connecting: Boolean,
     val selected: Boolean,
+    val protocol: CastProtocol = CastProtocol.CHROMECAST,
 )
 
 /**

@@ -10,6 +10,11 @@
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
+    <!-- UPnP/DLNA discovery and LAN playback to DLNA televisions (SSDP + AVTransport). -->
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <!-- Android 17 (API 37): local network access for SSDP and LAN HTTP; requested at runtime. -->
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
+
     <!-- Android TV: leanback is optional so the same APK still installs on phones/tablets. -->
     <uses-feature
         android:name="android.software.leanback"

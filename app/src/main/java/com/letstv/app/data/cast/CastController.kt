@@ -17,8 +17,10 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
@@ -114,7 +116,33 @@ class CastController(
             },
         ),
     )
-    val state: StateFlow<CastUiState> = _state.asStateFlow()
+
+    /** Channel planning shared by Chromecast and DLNA so both accept the same stream types. */
+    private val sourceResolver = CastSourceResolver(
+        origin = origin,
+        log = { message -> Log.i(TAG, message) },
+    )
+
+    /** DLNA/UPnP MediaRenderer discovery and AVTransport playback, run beside Google Cast. */
+    private val dlna = DlnaController(
+        context = appContext,
+        httpClient = httpClient,
+        origin = origin,
+        resolver = sourceResolver,
+        onActiveChanged = { active ->
+            CastVolumeGuard.castActive =
+                active || sessionManager?.currentCastSession?.isConnected == true
+        },
+    )
+
+    /**
+     * The chooser sees one device list and one session state: Google Cast routes from
+     * [MediaRouter] and DLNA renderers from [DlnaController] merged together. Chromecast fields
+     * win whenever a Cast session is active; DLNA fields fill the state otherwise.
+     */
+    val state: StateFlow<CastUiState> = combine(_state, dlna.state) { cast, dlnaState ->
+        cast.mergeDlna(dlnaState)
+    }.stateIn(scope, SharingStarted.Eagerly, _state.value.mergeDlna(dlna.state.value))
 
     /**
      * Receiver-side playback state. `onStatusUpdated` fires whenever the receiver reports a new
@@ -282,7 +310,9 @@ class CastController(
             pendingLoad = null
             activeRequest = null
             hasConfirmedPlayback = false
-            origin.stop()
+            // A DLNA cast may already be starting on this same origin when the Cast session ends
+            // after a protocol switch; only shut the origin down when no DLNA session needs it.
+            if (!dlna.isActiveOrBusy()) origin.stop()
             callbackClient?.unregisterCallback(mediaCallback)
             callbackClient = null
             val endedId = session.castDevice?.deviceId
@@ -290,7 +320,7 @@ class CastController(
             Log.i(TAG, "session ended: device=${deviceName(session)} error=$errorCode")
             if (wasConnected) {
                 connectedDeviceId = null
-                CastVolumeGuard.castActive = false
+                CastVolumeGuard.castActive = dlna.state.value.connectedName != null
                 if (pendingRequest == null) {
                     _state.update {
                         it.copy(
@@ -371,6 +401,7 @@ class CastController(
 
     /** Registers the Cast route callback so discovery starts while the player chrome is open. */
     fun startDiscovery() {
+        dlna.startDiscovery()
         val sel = selector ?: return
         if (!discoveryRegistered) {
             mediaRouter.addCallback(sel, routerCallback, MediaRouter.CALLBACK_FLAG_REQUEST_DISCOVERY)
@@ -380,6 +411,7 @@ class CastController(
     }
 
     fun stopDiscovery() {
+        dlna.stopDiscovery()
         if (!discoveryRegistered) return
         discoveryRegistered = false
         guardCast { mediaRouter.removeCallback(routerCallback) }
@@ -387,6 +419,7 @@ class CastController(
 
     /** Re-arms a Cast route scan without leaving the chooser. */
     fun searchForDevices() {
+        dlna.searchForDevices()
         val sel = selector ?: return
         if (discoveryRegistered) {
             mediaRouter.removeCallback(routerCallback)
@@ -396,8 +429,21 @@ class CastController(
         refreshRoutes()
     }
 
+    /** Result of the Android 17 Nearby devices (local network) permission prompt. */
+    fun onLocalNetworkPermissionResult(granted: Boolean) {
+        if (granted) {
+            dlna.searchForDevices()
+        } else {
+            dlna.reportPermissionMissing()
+        }
+    }
+
     /** Connects to the chosen route and queues [request] for load once the session starts. */
     fun castTo(deviceId: String, request: CastMediaRequest) {
+        if (deviceId.startsWith(DlnaController.DEVICE_ID_PREFIX)) {
+            castDlnaTo(deviceId.removePrefix(DlnaController.DEVICE_ID_PREFIX), request)
+            return
+        }
         if (selector == null) {
             _state.update { it.copy(error = "Casting isn't available on this device") }
             return
@@ -411,6 +457,9 @@ class CastController(
             _state.update { it.copy(error = "${routeDisplayName(route)} isn't reachable right now") }
             return
         }
+        // Switching from a DLNA television to a Cast device ends the DLNA session (and frees its
+        // relay origin, which planning below starts again for the Cast receiver).
+        dlna.stop()
         if (route.isSelected && sessionManager?.currentCastSession?.isConnected == true) {
             // Already on this device: just reload the current channel there.
             scope.launch {
@@ -452,98 +501,29 @@ class CastController(
      * instead of going black on the television.
      */
     private suspend fun planRequest(request: CastMediaRequest): PlannedRequest {
-        origin.start()
-        var effectiveRequest = request
-        val clearKeyUrl = effectiveRequest.clearKeyLicenseUrl
-        if (effectiveRequest.clearKeys.isEmpty() && !clearKeyUrl.isNullOrBlank()) {
-            val contentType = castContentTypeOrNull(effectiveRequest.mimeType, effectiveRequest.url)
-            val kind = when (contentType) {
-                "application/dash+xml" -> CastOriginKind.DASH
-                "application/x-mpegURL" -> CastOriginKind.HLS
-                else -> null
-            }
-            if (kind != null) {
-                val resolved = origin.resolveClearKeys(
-                    kind = kind,
-                    url = effectiveRequest.url,
-                    manifestHeaders = effectiveRequest.manifestHeaders,
-                    segmentHeaders = effectiveRequest.segmentHeaders,
-                    clearKeyLicenseUrl = clearKeyUrl,
-                    licenseHeaders = effectiveRequest.licenseHeaders,
-                )
-                if (resolved.isNotEmpty()) {
-                    effectiveRequest = effectiveRequest.copy(clearKeys = resolved)
-                }
+        val planned = sourceResolver.plan(request)
+        return PlannedRequest(planned.request, planned.plan)
+    }
+
+    /**
+     * Switches the television to the DLNA path. An active Google Cast session is ended first so
+     * the receiver and the renderer never compete for the stream or the phone's relay origin.
+     */
+    private fun castDlnaTo(rendererId: String, request: CastMediaRequest) {
+        val session = sessionManager?.currentCastSession
+        if (session?.isConnected == true || pendingRequest != null) {
+            pendingRequest = null
+            pendingLoad = null
+            activeRequest = null
+            hasConfirmedPlayback = false
+            cancelRetry()
+            cancelReadyTimeout()
+            guardCast { sessionManager?.endCurrentSession(true) }
+            _state.update {
+                it.copy(connectedDeviceName = null, connectingDeviceName = null, playing = false)
             }
         }
-        val plan = CastSourcePlanner.plan(
-            mimeType = effectiveRequest.mimeType,
-            url = effectiveRequest.url,
-            manifestHeaders = effectiveRequest.manifestHeaders,
-            segmentHeaders = effectiveRequest.segmentHeaders,
-            origin = origin,
-            clearKeys = effectiveRequest.clearKeys,
-            sampleAesKiv = effectiveRequest.sampleAesKiv,
-        )
-        if (plan is CastSourcePlan.Rejected) {
-            return PlannedRequest(effectiveRequest, plan)
-        }
-        if (plan is CastSourcePlan.Relayed) {
-            val inspection = origin.inspect(
-                kind = plan.kind,
-                url = effectiveRequest.url,
-                manifestHeaders = effectiveRequest.manifestHeaders,
-                segmentHeaders = effectiveRequest.segmentHeaders,
-                clearKeys = effectiveRequest.clearKeys,
-                relayedUrl = plan.url,
-                sampleAesKiv = effectiveRequest.sampleAesKiv,
-            )
-            if (inspection.drmProtected) {
-                Log.w(TAG, "origin: ${effectiveRequest.url} is ${inspection.drmLabel ?: "DRM"}-protected")
-                return PlannedRequest(
-                    effectiveRequest,
-                    CastSourcePlan.Rejected(
-                        "This channel is ${inspection.drmLabel ?: "DRM"}-protected. " +
-                            "The default Cast receiver cannot decrypt it, so it stays on the phone.",
-                    ),
-                )
-            }
-            val finalKind = inspection.resolvedKind ?: plan.kind
-            val finalUrl = if (finalKind != plan.kind) {
-                origin.publish(
-                    finalKind,
-                    effectiveRequest.url,
-                    effectiveRequest.manifestHeaders,
-                    effectiveRequest.segmentHeaders,
-                    effectiveRequest.clearKeys,
-                    effectiveRequest.sampleAesKiv,
-                ) ?: plan.url
-            } else {
-                plan.url
-            }
-            if (finalKind == CastOriginKind.MPEGTS && finalKind != plan.kind && finalUrl != plan.url) {
-                origin.inspect(
-                    kind = CastOriginKind.MPEGTS,
-                    url = effectiveRequest.url,
-                    manifestHeaders = effectiveRequest.manifestHeaders,
-                    segmentHeaders = effectiveRequest.segmentHeaders,
-                    clearKeys = effectiveRequest.clearKeys,
-                    relayedUrl = finalUrl,
-                    sampleAesKiv = effectiveRequest.sampleAesKiv,
-                )
-            }
-            val liveRequest = if (finalKind == CastOriginKind.MPEGTS) {
-                effectiveRequest.copy(live = true)
-            } else {
-                effectiveRequest
-            }
-            Log.i(TAG, "origin: ${effectiveRequest.url} -> $finalUrl")
-            return PlannedRequest(
-                relayedRequest(liveRequest, finalUrl, finalKind),
-                CastSourcePlan.Relayed(finalUrl, finalKind),
-            )
-        }
-        return PlannedRequest(effectiveRequest, plan)
+        dlna.castTo(rendererId, request)
     }
 
     /** A request that has been routed to the receiver, or refused with a reason. */
@@ -577,6 +557,11 @@ class CastController(
      * already active or connecting, so the channel on screen wins over the one queued earlier.
      */
     fun loadCurrentChannelIfCasting(request: CastMediaRequest) {
+        val dlnaState = dlna.state.value
+        if (dlnaState.connectedId != null || dlnaState.connectingId != null) {
+            dlna.load(request)
+            return
+        }
         val session = sessionManager?.currentCastSession
         if (session?.isConnected == true) {
             val client = session.remoteMediaClient
@@ -606,6 +591,11 @@ class CastController(
 
     /** Ends the current session; the receiver stops and the phone resumes live playback. */
     fun stopCasting() {
+        val castSession = sessionManager?.currentCastSession
+        val castWasActive = castSession?.isConnected == true ||
+            pendingRequest != null ||
+            _state.value.connectingDeviceName != null
+        dlna.stop()
         pendingRequest = null
         pendingLoad = null
         activeRequest = null
@@ -614,7 +604,7 @@ class CastController(
         cancelReadyTimeout()
         val manager = sessionManager
         _state.update { it.copy(connectingDeviceName = null, error = null, playing = false) }
-        if (manager == null) {
+        if (manager == null || !castWasActive) {
             if (connectedDeviceId == null) CastVolumeGuard.castActive = false
             return
         }
@@ -627,6 +617,33 @@ class CastController(
 
     fun clearError() {
         _state.update { it.copy(error = null) }
+        dlna.clearError()
+    }
+
+    /** One chooser list and one session snapshot from the Cast and DLNA backends. */
+    private fun CastUiState.mergeDlna(dlnaState: DlnaState): CastUiState {
+        val dlnaDevices = dlnaState.devices.map { renderer ->
+            CastDeviceOption(
+                id = DlnaController.DEVICE_ID_PREFIX + renderer.id,
+                name = renderer.friendlyName,
+                description = renderer.description,
+                enabled = true,
+                connecting = dlnaState.connectingId == renderer.id,
+                selected = dlnaState.connectedId == renderer.id,
+                protocol = CastProtocol.DLNA,
+            )
+        }
+        // While a DLNA session is the active path, a late Cast callback error (for example from a
+        // session that was ended to switch protocols) must not mask the DLNA state.
+        val dlnaActive = dlnaState.connectedId != null || dlnaState.connectingId != null
+        return copy(
+            available = available || dlnaState.available,
+            devices = (devices + dlnaDevices).sortedBy { it.name.lowercase() },
+            connectedDeviceName = connectedDeviceName ?: dlnaState.connectedName,
+            connectingDeviceName = connectingDeviceName ?: dlnaState.connectingName,
+            playing = playing || dlnaState.playing,
+            error = if (dlnaActive) dlnaState.error else (error ?: dlnaState.error),
+        )
     }
 
     private fun refreshRoutes() {

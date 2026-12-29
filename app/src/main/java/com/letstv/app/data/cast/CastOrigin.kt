@@ -60,6 +60,7 @@ class CastOrigin(
     private val onReleaseLocalStream: (suspend () -> Unit)? = null,
 ) {
 
+    @Volatile
     private var server: CastOriginServer? = null
 
     @Volatile
@@ -69,6 +70,7 @@ class CastOrigin(
     val running: Boolean get() = server != null
 
     /** Starts the origin on the LAN address the receiver can reach. */
+    @Synchronized
     fun start(): Boolean {
         if (server != null) return true
         val address = bindAddress ?: lanAddress()
@@ -84,6 +86,7 @@ class CastOrigin(
         return true
     }
 
+    @Synchronized
     fun stop() {
         server?.stop()
         server = null
@@ -113,6 +116,33 @@ class CastOrigin(
             CastOriginKind.MPEGTS -> "$base/ts/${instance.registerTs(source)}"
             CastOriginKind.BYTES -> "$base/blob/${instance.registerBlob(url, segmentHeaders)}"
         }
+    }
+
+    /**
+     * Relays a progressive resource (MP4, WebM, MP3, ...) byte for byte with the channel's request
+     * headers, answering Range requests for televisions that seek. [contentType] overrides the
+     * upstream response type when the broadcaster sends a generic one.
+     */
+    fun publishBytes(
+        url: String,
+        segmentHeaders: Map<String, String>,
+        contentType: String?,
+    ): String? {
+        val instance = server ?: return null
+        val base = baseUrl ?: return null
+        return "$base/blob/${instance.registerBlob(url, segmentHeaders, contentTypeOverride = contentType)}"
+    }
+
+    /**
+     * Publishes a progressive MPEG-TS relay that a DLNA renderer can pull directly. The serving
+     * endpoint takes the source through [com.letstv.app.data.recording.HlsRecorder] or
+     * [com.letstv.app.data.recording.SmoothStreamingRecorder] and streams the resulting transport
+     * stream on the LAN address.
+     */
+    fun publishDlnaTs(source: DlnaRelaySource, contentType: String): String? {
+        val instance = server ?: return null
+        val base = baseUrl ?: return null
+        return "$base/dlna/ts/${instance.registerDlnaRelay(DlnaRelaySpec(source, contentType))}"
     }
 
     suspend fun resolveClearKeys(

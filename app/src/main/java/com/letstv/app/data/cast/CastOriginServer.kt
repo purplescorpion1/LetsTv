@@ -5,7 +5,11 @@ import com.letstv.app.data.player.HlsAttributes
 import com.letstv.app.data.player.SampleAesKeyMaterial
 import com.letstv.app.data.player.SampleAesKeys
 import com.letstv.app.data.player.SampleAesSession
+import com.letstv.app.data.recording.HlsRecorder
+import com.letstv.app.data.recording.RecordingOutput
+import com.letstv.app.data.recording.SmoothStreamingRecorder
 import java.io.BufferedOutputStream
+import kotlinx.coroutines.runBlocking
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -96,11 +100,14 @@ class CastOriginServer(
         val protection: CencDecryptor.Protection?,
         /** Per-segment key/IV when decrypting HLS `SAMPLE-AES` TS or ADTS media. */
         val sampleAes: SampleAesSegment? = null,
+        /** Overrides the upstream Content-Type for DLNA progressive relays. */
+        val contentTypeOverride: String? = null,
     )
 
     private val dashSources = IdRegistry<Source>(64)
     private val hlsSources = IdRegistry<Source>(256)
     private val tsSessions = ConcurrentHashMap<String, TsStreamSession>()
+    private val dlnaRelays = IdRegistry<DlnaRelaySpec>(32)
     private val blobs = IdRegistry<BlobTarget>(32_768)
     private val blobCache = ByteCache<CastOriginCachedResponse>(maxBytes = 96L * 1024 * 1024)
     private val manifestCache = TimedCache<String, FetchedManifest>(ttlMs = 1_500L)
@@ -159,9 +166,13 @@ class CastOriginServer(
         sampleAesKeyCache.clear()
         dashOrigins.clear()
         dashSequences.clear()
+        dlnaRelays.clear()
         tsSessions.values.forEach { it.close() }
         tsSessions.clear()
     }
+
+    /** Registers a DLNA progressive-TS relay and returns the id the renderer addresses it by. */
+    internal fun registerDlnaRelay(spec: DlnaRelaySpec): String = newId().also { dlnaRelays[it] = spec }
 
     /** Registers a DASH manifest and returns the id the receiver addresses it by. */
     fun registerDash(source: Source): String = newId().also { dashSources[it] = source }
@@ -200,6 +211,7 @@ class CastOriginServer(
         protection: CencDecryptor.Protection? = null,
         clearKeys: List<ClearKey> = emptyList(),
         sampleAes: SampleAesSegment? = null,
+        contentTypeOverride: String? = null,
     ): String = newId().also {
         blobs[it] = BlobTarget(
             Source(url, emptyMap(), headers, clearKeys),
@@ -207,6 +219,7 @@ class CastOriginServer(
             kind,
             protection,
             sampleAes,
+            contentTypeOverride,
         )
     }
 
@@ -267,6 +280,8 @@ class CastOriginServer(
             segments.size >= 2 && segments[0] == "dash" -> serveDash(socket, segments, headers, headOnly)
             segments.size >= 2 && segments[0] == "hls" -> serveHls(socket, segments[1], headers, headOnly)
             segments.size >= 2 && segments[0] == "ts" -> serveTs(socket, segments, headers, headOnly)
+            segments.size >= 3 && segments[0] == "dlna" && segments[1] == "ts" ->
+                serveDlnaRelay(socket, segments[2], headers, headOnly)
             else -> {
                 log("origin: $method $path -> 404")
                 respond(socket, 404, "text/plain", "unknown resource".toByteArray(), headers, headOnly = headOnly)
@@ -297,7 +312,8 @@ class CastOriginServer(
             target.sampleAes != null ||
             target.decodeTime != null
         val upstreamRange = if (transformsBytes) null else range
-        val cacheKey = target.source.url + "|" + (upstreamRange ?: "")
+        val cacheKey = target.source.url + "|" + (upstreamRange ?: "") + "|" +
+            (target.contentTypeOverride ?: "")
         val cached = blobCache.get(cacheKey)
         if (cached != null) {
             val transformed = applyDecodeTime(cached.body, target)
@@ -321,7 +337,9 @@ class CastOriginServer(
         }.get().build()
         try {
             executeWithSingleRetry(request).use { response ->
-                val contentType = response.header("Content-Type") ?: "application/octet-stream"
+                val contentType = target.contentTypeOverride
+                    ?: response.header("Content-Type")
+                    ?: "application/octet-stream"
                 val contentRange = response.header("Content-Range")
                 val upstreamLength = response.body?.contentLength() ?: -1L
                 if (headOnly && !transformsBytes) {
@@ -937,6 +955,97 @@ class CastOriginServer(
             return
         }
         respond(socket, 404, "text/plain", "unknown resource".toByteArray(), requestHeaders, headOnly = headOnly)
+    }
+
+    /**
+     * Streams a DLNA progressive MPEG-TS relay: the source is pulled through the same recorder
+     * pipeline the recording service uses (HLS decode/decrypt/remux, or SmoothStreaming remux) and
+     * written straight to the renderer's socket. The renderer sees one plain `video/mp2t` HTTP
+     * stream it can play without understanding HLS, fMP4, or the channel's request headers.
+     */
+    private fun serveDlnaRelay(
+        socket: Socket,
+        id: String,
+        requestHeaders: Map<String, String>,
+        headOnly: Boolean,
+    ) {
+        val spec = dlnaRelays[id] ?: run {
+            log("origin: dlna relay $id -> 404")
+            respond(socket, 404, "text/plain", "unknown resource".toByteArray(), requestHeaders, headOnly = headOnly)
+            return
+        }
+        if (headOnly) {
+            val head = buildString {
+                append("HTTP/1.1 200 OK\r\n")
+                append("Content-Type: ").append(spec.contentType).append("\r\n")
+                append("Cache-Control: no-store\r\n")
+                append("Connection: close\r\n\r\n")
+            }
+            runCatching {
+                val out = socket.getOutputStream()
+                out.write(head.toByteArray(Charsets.ISO_8859_1))
+                out.flush()
+            }
+            return
+        }
+        val buffered = BufferedOutputStream(socket.getOutputStream(), 64 * 1024)
+        val headerSent = AtomicBoolean(false)
+        fun sendStreamHeaders() {
+            if (!headerSent.compareAndSet(false, true)) return
+            val head = buildString {
+                append("HTTP/1.1 200 OK\r\n")
+                append("Content-Type: ").append(spec.contentType).append("\r\n")
+                append("Cache-Control: no-store\r\n")
+                append("Connection: close\r\n")
+                append("Access-Control-Allow-Origin: *\r\n\r\n")
+            }
+            buffered.write(head.toByteArray(Charsets.ISO_8859_1))
+            buffered.flush()
+        }
+        fun openOutput(extension: String): RecordingOutput {
+            sendStreamHeaders()
+            return RecordingOutput(
+                fileName = "dlna.$extension",
+                uri = "dlna:$id",
+                extension = extension,
+                isAppend = false,
+                stream = buffered,
+            )
+        }
+        val shouldStop: () -> Boolean = {
+            !running.get() || socket.isClosed || Thread.currentThread().isInterrupted
+        }
+        try {
+            runBlocking {
+                when (val source = spec.source) {
+                    is DlnaRelaySource.Hls -> HlsRecorder(
+                        client = client,
+                        rootUrl = source.url,
+                        manifestHeaders = emptyMap(),
+                        segmentHeaders = emptyMap(),
+                        material = null,
+                        openOutput = ::openOutput,
+                    ).record(shouldStop = shouldStop, onProgress = {})
+                    is DlnaRelaySource.Smooth -> SmoothStreamingRecorder(
+                        client = client,
+                        rootUrl = source.url,
+                        manifestHeaders = source.manifestHeaders,
+                        segmentHeaders = source.segmentHeaders,
+                        openOutput = ::openOutput,
+                    ).record(shouldStop = shouldStop, onProgress = {})
+                }
+            }
+        } catch (failure: Exception) {
+            log("origin: dlna relay $id ended (${failure.message})")
+        } finally {
+            if (!headerSent.get()) {
+                runCatching {
+                    respond(socket, 502, "text/plain", "stream unavailable".toByteArray(), requestHeaders)
+                }
+            } else {
+                runCatching { buffered.flush() }
+            }
+        }
     }
 
     private fun isPlaylistUri(uri: String): Boolean {
