@@ -2,8 +2,10 @@ package com.letstv.app.ui.screen
 
 import android.Manifest
 import android.app.Activity
+import android.content.Context
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
+import android.media.AudioManager
 import android.view.View
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -57,6 +59,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -120,6 +123,7 @@ import com.letstv.app.ui.components.LiveBadge
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
@@ -170,6 +174,36 @@ fun PlayerScreen(
     // overlay, and a tap on the video toggles both back on. Two separate timers would drift apart.
     var controlsVisible by remember { mutableStateOf(true) }
     val playerView = remember { mutableStateOf<PlayerView?>(null) }
+
+    // One-finger vertical drag on the hidden-overlay player: left half drives media volume,
+    // right half drives window brightness. The HUD stays up while the finger is down and fades
+    // shortly after it lifts.
+    val audioManager = remember(context) {
+        context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    }
+    var adjustHud by remember { mutableStateOf<AdjustHud?>(null) }
+    var adjustHudHideSerial by remember { mutableIntStateOf(0) }
+    var adjustHudActive by remember { mutableStateOf(false) }
+    LaunchedEffect(adjustHudHideSerial) {
+        if (adjustHudHideSerial > 0) {
+            delay(750)
+            if (!adjustHudActive) adjustHud = null
+        }
+    }
+
+    fun beginAdjust() {
+        adjustHudActive = true
+    }
+
+    fun updateAdjust(zone: AdjustZone, fraction: Float) {
+        val applied = applyAdjustFraction(context, audioManager, zone, fraction)
+        adjustHud = AdjustHud(zone, applied)
+    }
+
+    fun endAdjust() {
+        adjustHudActive = false
+        adjustHudHideSerial++
+    }
 
     val selectedSubtitle = availableTracks.subtitleOptions.firstOrNull { it.isSelected }
     val subtitleButtonLabel = when {
@@ -369,6 +403,7 @@ fun PlayerScreen(
         onDispose {
             view.keepScreenOn = previousKeepScreenOn
             controller?.show(WindowInsetsCompat.Type.systemBars())
+            clearBrightnessOverride(window)
             activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         }
     }
@@ -534,10 +569,12 @@ fun PlayerScreen(
         )
 
         // PlayerView's native click target can be swallowed by the SurfaceView/Compose interop
-        // bridge, so the hidden state gets an explicit, transparent tap target. It is removed while
-        // the controller is visible so the native play, seek, and fullscreen controls stay usable.
-        // While hidden, a single-finger tap brings the overlay back and a two-finger vertical swipe
-        // zaps: down = next channel, up = previous channel (wrapping at both ends of the playlist).
+        // bridge, so the hidden state gets an explicit, transparent gesture surface. It is removed
+        // while the controller is visible so the native play, seek, and fullscreen controls stay
+        // usable. While hidden, a single-finger tap brings the overlay back; a slow one-finger
+        // vertical drag adjusts volume on the left half and brightness on the right half, with the
+        // bar HUD drawn over the video; a two-finger vertical swipe zaps: down = next channel,
+        // up = previous channel (wrapping at both ends of the playlist).
         if (!controlsVisible) {
             Box(
                 modifier = Modifier
@@ -546,17 +583,24 @@ fun PlayerScreen(
                         val swipeThreshold = 72.dp.toPx()
                         val touchSlop = viewConfiguration.touchSlop
                         awaitEachGesture {
+                            val widthPx = size.width.toFloat()
+                            val rangePx = maxOf(1f, size.height * PlayerAdjustMath.DRAG_RANGE_FRACTION)
                             val down = awaitFirstDown(requireUnconsumed = false)
                             down.consume()
+                            val zone = PlayerAdjustMath.zoneFor(down.position.x, widthPx)
+                            val startFraction = readAdjustFraction(context, audioManager, zone)
                             var maxPointers = 1
                             var singleMoved = false
                             var twoFingerStartY: Float? = null
                             var swipeFired = false
+                            var adjusting = false
                             while (true) {
                                 val event = awaitPointerEvent()
                                 val pressed = event.changes.filter { it.pressed }
                                 if (pressed.isEmpty()) {
-                                    if (!swipeFired && maxPointers == 1 && !singleMoved) {
+                                    if (adjusting) {
+                                        endAdjust()
+                                    } else if (!swipeFired && maxPointers == 1 && !singleMoved) {
                                         revealControls()
                                     }
                                     event.changes.forEach { it.consume() }
@@ -566,6 +610,12 @@ fun PlayerScreen(
                                 if (count > maxPointers) maxPointers = count
                                 if (count >= 2) {
                                     singleMoved = true
+                                    if (adjusting) {
+                                        // A second finger hands the gesture to channel zapping;
+                                        // leave the level where the finger left it and drop the HUD.
+                                        adjusting = false
+                                        endAdjust()
+                                    }
                                     var ySum = 0f
                                     pressed.forEach { ySum += it.position.y }
                                     val centroidY = ySum / count
@@ -583,12 +633,27 @@ fun PlayerScreen(
                                 } else {
                                     // Back to one finger: restart any later two-finger baseline.
                                     twoFingerStartY = null
-                                    if (maxPointers == 1) {
+                                    if (maxPointers == 1 && !swipeFired) {
                                         val change = pressed.first()
                                         val dx = change.position.x - down.position.x
                                         val dy = change.position.y - down.position.y
-                                        if (dx * dx + dy * dy > touchSlop * touchSlop) {
+                                        if (!adjusting && !singleMoved &&
+                                            dx * dx + dy * dy > touchSlop * touchSlop
+                                        ) {
                                             singleMoved = true
+                                            // Only a vertical drag adjusts; horizontal swipes stay inert.
+                                            if (abs(dy) > abs(dx)) {
+                                                adjusting = true
+                                                beginAdjust()
+                                            }
+                                        }
+                                        if (adjusting) {
+                                            val fraction = PlayerAdjustMath.draggedFraction(
+                                                start = startFraction,
+                                                dragUpPx = -dy,
+                                                rangePx = rangePx,
+                                            )
+                                            updateAdjust(zone, fraction)
                                         }
                                     }
                                 }
@@ -596,6 +661,10 @@ fun PlayerScreen(
                         }
                     },
             )
+        }
+
+        adjustHud?.let { hud ->
+            PlayerAdjustHudOverlay(hud)
         }
 
         if (buffering && error == null && controlsVisible) {
@@ -746,8 +815,11 @@ fun PlayerScreen(
         // their own popup window instead, which sits above the video and takes its own touches;
         // outside the row, touches still reach the transport controls underneath.
         if (controlsVisible) {
+            // Media3's seek bar slot (exo_styled_progress_layout_height 48dp) sits 52dp above the
+            // window bottom and the bottom bar owns the 60dp below it. Anchoring the row's bottom
+            // 8dp above that slot clears the seek bar and the time text underneath it.
             val controlOffset = with(LocalDensity.current) {
-                IntOffset(x = -10.dp.roundToPx(), y = -74.dp.roundToPx())
+                IntOffset(x = -10.dp.roundToPx(), y = -108.dp.roundToPx())
             }
             Popup(
                 alignment = Alignment.BottomEnd,
