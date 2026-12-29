@@ -19,6 +19,8 @@ import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import okhttp3.OkHttpClient
 import okhttp3.Request
 
@@ -107,7 +109,9 @@ class CastOriginServer(
     private val dashSources = IdRegistry<Source>(64)
     private val hlsSources = IdRegistry<Source>(256)
     private val tsSessions = ConcurrentHashMap<String, TsStreamSession>()
+    private val muxedSessions = ConcurrentHashMap<String, MuxedHlsSession>()
     private val dlnaRelays = IdRegistry<DlnaRelaySpec>(32)
+    private val dlnaRelayStates = ConcurrentHashMap<String, DlnaRelayState>()
     private val blobs = IdRegistry<BlobTarget>(32_768)
     private val blobCache = ByteCache<CastOriginCachedResponse>(maxBytes = 96L * 1024 * 1024)
     private val manifestCache = TimedCache<String, FetchedManifest>(ttlMs = 1_500L)
@@ -167,12 +171,27 @@ class CastOriginServer(
         dashOrigins.clear()
         dashSequences.clear()
         dlnaRelays.clear()
+        dlnaRelayStates.clear()
         tsSessions.values.forEach { it.close() }
         tsSessions.clear()
+        muxedSessions.values.forEach { it.close() }
+        muxedSessions.clear()
     }
 
     /** Registers a DLNA progressive-TS relay and returns the id the renderer addresses it by. */
-    internal fun registerDlnaRelay(spec: DlnaRelaySpec): String = newId().also { dlnaRelays[it] = spec }
+    internal fun registerDlnaRelay(spec: DlnaRelaySpec): String = newId().also {
+        dlnaRelays[it] = spec
+        dlnaRelayStates[it] = DlnaRelayState()
+    }
+
+    /**
+     * Whether a DLNA relay aborted with no active replacement connection remaining. Renderers
+     * such as Samsung TVs open a short probe GET (`Broken pipe`) right before opening their
+     * actual playback GET, so an active connection or recent close within the grace window is
+     * never reported as a relay failure.
+     */
+    internal fun isDlnaRelayFailed(id: String): Boolean =
+        dlnaRelayStates[id]?.isFailed() == true
 
     /** Registers a DASH manifest and returns the id the receiver addresses it by. */
     fun registerDash(source: Source): String = newId().also { dashSources[it] = source }
@@ -182,7 +201,7 @@ class CastOriginServer(
 
     /**
      * Registers a continuous MPEG-TS source and returns the id the receiver addresses it by.
-     * Any older active TS reader is closed immediately so single-connection portals never collide.
+     * Any older active TS/muxed reader is closed immediately so single-connection portals never collide.
      */
     fun registerTs(source: Source): String {
         closeAllTsSessions()
@@ -191,11 +210,23 @@ class CastOriginServer(
         return id
     }
 
+    /**
+     * Registers a unified muxed MPEG-TS HLS session backed by the app's remuxers and returns its id.
+     */
+    fun registerMuxed(kind: CastOriginKind, source: Source): String {
+        closeAllTsSessions()
+        val id = newId()
+        muxedSessions[id] = MuxedHlsSession(id, kind, source, client, log)
+        return id
+    }
+
     internal fun tsSession(id: String): TsStreamSession? = tsSessions[id]
 
     fun closeAllTsSessions() {
         tsSessions.values.forEach { it.close() }
         tsSessions.clear()
+        muxedSessions.values.forEach { it.close() }
+        muxedSessions.clear()
     }
 
     /**
@@ -276,12 +307,18 @@ class CastOriginServer(
         val segments = path.trim('/').split('/').filter { it.isNotEmpty() }
         val headOnly = method == "HEAD"
         when {
-            segments.size >= 2 && segments[0] == "blob" -> serveBlob(socket, segments[1], headers, headOnly)
-            segments.size >= 2 && segments[0] == "dash" -> serveDash(socket, segments, headers, headOnly)
-            segments.size >= 2 && segments[0] == "hls" -> serveHls(socket, segments[1], headers, headOnly)
-            segments.size >= 2 && segments[0] == "ts" -> serveTs(socket, segments, headers, headOnly)
+            segments.size >= 2 && segments[0] == "blob" ->
+                serveBlob(socket, segments[1].substringBefore('.'), headers, headOnly)
+            segments.size >= 2 && segments[0] == "dash" ->
+                serveDash(socket, segments, headers, headOnly)
+            segments.size >= 2 && segments[0] == "hls" ->
+                serveHls(socket, segments[1].substringBefore('.'), headers, headOnly)
+            segments.size >= 2 && segments[0] == "ts" ->
+                serveTs(socket, segments, headers, headOnly)
+            segments.size >= 2 && segments[0] == "mux" ->
+                serveMux(socket, segments, headers, headOnly)
             segments.size >= 3 && segments[0] == "dlna" && segments[1] == "ts" ->
-                serveDlnaRelay(socket, segments[2], headers, headOnly)
+                serveDlnaRelay(socket, segments[2].substringBefore('.'), headers, headOnly)
             else -> {
                 log("origin: $method $path -> 404")
                 respond(socket, 404, "text/plain", "unknown resource".toByteArray(), headers, headOnly = headOnly)
@@ -337,16 +374,15 @@ class CastOriginServer(
         }.get().build()
         try {
             executeWithSingleRetry(request).use { response ->
-                val contentType = target.contentTypeOverride
-                    ?: response.header("Content-Type")
-                    ?: "application/octet-stream"
+                val rawContentType = target.contentTypeOverride ?: response.header("Content-Type")
                 val contentRange = response.header("Content-Range")
                 val upstreamLength = response.body?.contentLength() ?: -1L
                 if (headOnly && !transformsBytes) {
+                    val headType = rawContentType ?: "application/octet-stream"
                     respondStreamHeaders(
                         socket = socket,
                         status = response.code,
-                        contentType = contentType,
+                        contentType = headType,
                         contentLength = upstreamLength.takeIf { it >= 0L },
                         contentRange = contentRange,
                         requestHeaders = headers,
@@ -359,8 +395,9 @@ class CastOriginServer(
                 if (canStreamRaw) {
                     streamRawResponse(
                         socket = socket,
+                        id = id,
                         status = response.code,
-                        contentType = contentType,
+                        rawContentType = rawContentType,
                         contentLength = upstreamLength.takeIf { it >= 0L },
                         contentRange = contentRange,
                         requestHeaders = headers,
@@ -369,6 +406,7 @@ class CastOriginServer(
                     return
                 }
                 val body = response.body?.bytes() ?: ByteArray(0)
+                val contentType = resolveBlobContentType(rawContentType, body, response.isSuccessful)
                 if (response.isSuccessful && body.size <= MAX_CACHED_BLOB) {
                     blobCache.put(
                         cacheKey,
@@ -376,7 +414,7 @@ class CastOriginServer(
                     )
                 }
                 if (!response.isSuccessful) {
-                    log("origin: upstream blob ${response.code} for ${target.source.url}")
+                    log("origin: blob $id -> ${response.code} upstream for ${target.source.url}")
                 }
                 val transformed = if (response.isSuccessful) applyDecodeTime(body, target) else body
                 respondPossiblyRanged(
@@ -407,13 +445,28 @@ class CastOriginServer(
 
     private fun streamRawResponse(
         socket: Socket,
+        id: String,
         status: Int,
-        contentType: String,
+        rawContentType: String?,
         contentLength: Long?,
         contentRange: String?,
         requestHeaders: Map<String, String>,
         body: okhttp3.ResponseBody?,
     ) {
+        val input = body?.byteStream()
+        var prefix = ByteArray(0)
+        var prefixLen = 0
+        if (input != null && isGenericContentType(rawContentType)) {
+            val probe = ByteArray(1024)
+            while (prefixLen < probe.size) {
+                val read = input.read(probe, prefixLen, probe.size - prefixLen)
+                if (read <= 0) break
+                prefixLen += read
+            }
+            if (prefixLen > 0) prefix = probe.copyOf(prefixLen)
+        }
+        val contentType = resolveBlobContentType(rawContentType, prefix, isSuccess = true)
+        log("origin: blob $id -> $status $contentType (streamed)")
         val allowHeaders = requestHeaders["access-control-request-headers"]
             ?.takeIf { it.isNotBlank() }
             ?: DEFAULT_CORS_ALLOW_HEADERS
@@ -429,8 +482,9 @@ class CastOriginServer(
         }
         BufferedOutputStream(socket.getOutputStream()).use { out ->
             out.write(head.toByteArray(Charsets.ISO_8859_1))
+            if (prefixLen > 0) out.write(prefix, 0, prefixLen)
             out.flush()
-            val input = body?.byteStream() ?: return
+            if (input == null) return
             val buffer = ByteArray(16_384)
             while (true) {
                 val read = input.read(buffer)
@@ -439,6 +493,21 @@ class CastOriginServer(
             }
             out.flush()
         }
+    }
+
+    private fun isGenericContentType(raw: String?): Boolean {
+        val mime = raw?.substringBefore(';')?.trim()?.lowercase().orEmpty()
+        return mime.isEmpty() ||
+            mime == "application/octet-stream" ||
+            mime == "binary/octet-stream" ||
+            mime == "application/binary" ||
+            mime == "text/plain"
+    }
+
+    private fun resolveBlobContentType(raw: String?, bytes: ByteArray, isSuccess: Boolean): String {
+        if (!isSuccess) return raw ?: "application/octet-stream"
+        if (!isGenericContentType(raw)) return raw!!
+        return detectProgressiveCastContentType(raw, bytes) ?: raw ?: "application/octet-stream"
     }
 
     private fun respondStreamHeaders(
@@ -557,7 +626,7 @@ class CastOriginServer(
         requestHeaders: Map<String, String>,
         headOnly: Boolean,
     ) {
-        val id = segments[1]
+        val id = segments[1].substringBefore('.')
         val source = dashSources[id] ?: return respond(
             socket,
             404,
@@ -585,11 +654,12 @@ class CastOriginServer(
         val videos = DashPlanner.selectCastVideos(manifest)
         val defaultVideo = videos.firstOrNull()
         val audio = DashPlanner.selectAudio(manifest)
-        val rendition = segments.getOrNull(2)
+        val rawRendition = segments.getOrNull(2)?.substringBefore('.')
+        val rendition = if (segments.size == 3 && rawRendition == "master") null else rawRendition
         val requestedVideo = if (rendition == "v") {
-            val requestedId = segments.getOrNull(3)?.let {
-                runCatching { URLDecoder.decode(it, "UTF-8") }.getOrDefault(it)
-            }
+            val requestedId = segments.getOrNull(3)
+                ?.removeSuffix(".m3u8")
+                ?.let { runCatching { URLDecoder.decode(it, "UTF-8") }.getOrDefault(it) }
             if (requestedId != null) {
                 manifest.videoRepresentations.firstOrNull { it.id == requestedId } ?: defaultVideo
             } else {
@@ -650,7 +720,7 @@ class CastOriginServer(
                     "NAME=\"${audio.language ?: "Audio"}\"," +
                     (audio.language?.let { "LANGUAGE=\"$it\"," } ?: "") +
                     "DEFAULT=YES,AUTOSELECT=YES," +
-                    "URI=\"/dash/$id/a\"\n",
+                    "URI=\"/dash/$id/a.m3u8\"\n",
             )
         }
         if (videos.isEmpty()) {
@@ -658,7 +728,7 @@ class CastOriginServer(
             val codecs = audio?.codecs.orEmpty()
             builder.append("#EXT-X-STREAM-INF:BANDWIDTH=$bandwidth,AUDIO=\"a1\"")
             if (codecs.isNotBlank()) builder.append(",CODECS=\"$codecs\"")
-            builder.append('\n').append("/dash/$id/a\n")
+            builder.append('\n').append("/dash/$id/a.m3u8\n")
             return builder.toString()
         }
         videos.forEachIndexed { index, video ->
@@ -671,10 +741,10 @@ class CastOriginServer(
             if (codecs.isNotBlank()) builder.append(",CODECS=\"$codecs\"")
             builder.append('\n')
             if (index == 0) {
-                builder.append("/dash/$id/v\n")
+                builder.append("/dash/$id/v.m3u8\n")
             } else {
                 val encodedId = URLEncoder.encode(video.id, "UTF-8")
-                builder.append("/dash/$id/v/$encodedId\n")
+                builder.append("/dash/$id/v/$encodedId.m3u8\n")
             }
         }
         return builder.toString()
@@ -726,7 +796,7 @@ class CastOriginServer(
                 kind = BlobKind.INIT,
                 clearKeys = source.clearKeys,
             )
-            builder.append("#EXT-X-MAP:URI=\"/blob/$initId\"\n")
+            builder.append("#EXT-X-MAP:URI=\"/blob/$initId.mp4\"\n")
         }
         segments.forEach { segment ->
             val offsetMs = ((manifest.periodStartMs + segment.startTimeMs) - originMs).coerceAtLeast(0L)
@@ -739,7 +809,7 @@ class CastOriginServer(
             )
             val seconds = segment.durationMs / 1000.0
             builder.append("#EXTINF:").append(String.format(java.util.Locale.US, "%.3f", seconds)).append(",\n")
-            builder.append("/blob/").append(segmentId).append('\n')
+            builder.append("/blob/").append(segmentId).append(".m4s\n")
         }
         if (!manifest.dynamic) {
             builder.append("#EXT-X-ENDLIST\n")
@@ -805,13 +875,13 @@ class CastOriginServer(
                 headOnly = headOnly,
             )
         }
-        val protection = if (source.clearKeys.isNotEmpty()) {
-            HlsPlaylistRewriter.firstMapUri(fetched.body, fetched.finalUrl)?.let { mapUrl ->
-                mediaProtection(mapUrl, source, CencDecryptor.Scheme.CENC)
-            }
+        val mapUrl = HlsPlaylistRewriter.firstMapUri(fetched.body, fetched.finalUrl)
+        val protection = if (source.clearKeys.isNotEmpty() && mapUrl != null) {
+            mediaProtection(mapUrl, source, CencDecryptor.Scheme.CENC)
         } else {
             null
         }
+        val hasMap = mapUrl != null
         val sampleAesMaterial = if (source.clearKeys.isNotEmpty() || source.sampleAesKiv != null) {
             SampleAesKeyMaterial(source.clearKeys, source.sampleAesKiv)
         } else {
@@ -825,7 +895,7 @@ class CastOriginServer(
             resolveSampleAesKey = { attrs, baseUrl ->
                 resolveHlsSampleAesKey(attrs, baseUrl, source.manifestHeaders, sampleAesMaterial)
             },
-        ) { uri, isInit, isPlaylist, sampleAes ->
+        ) { uri, isInit, isPlaylist, isSegment, sampleAes ->
             if (isPlaylist || isPlaylistUri(uri)) {
                 "/hls/" + registerHls(
                     CastOriginServer.Source(
@@ -835,9 +905,9 @@ class CastOriginServer(
                         source.clearKeys,
                         source.sampleAesKiv,
                     ),
-                )
+                ) + ".m3u8"
             } else {
-                "/blob/" + registerBlob(
+                val blobId = registerBlob(
                     url = uri,
                     headers = source.segmentHeaders,
                     kind = if (isInit) BlobKind.INIT else BlobKind.MEDIA,
@@ -845,10 +915,24 @@ class CastOriginServer(
                     clearKeys = source.clearKeys,
                     sampleAes = if (isInit || protection != null) null else sampleAes,
                 )
+                val suffix = when {
+                    isInit -> ".mp4"
+                    isSegment -> hlsSegmentSuffix(uri, preferMp4 = hasMap || protection != null)
+                    else -> ""
+                }
+                "/blob/$blobId$suffix"
             }
         }
         log("origin: hls $id -> 200")
         respond(socket, 200, "application/vnd.apple.mpegurl", rewritten.toByteArray(), requestHeaders, headOnly = headOnly)
+    }
+
+    private fun hlsSegmentSuffix(uri: String, preferMp4: Boolean): String {
+        val path = uri.substringBefore('?').substringBefore('#').lowercase()
+        for (ext in SEGMENT_SUFFIXES) {
+            if (path.endsWith(ext)) return ext
+        }
+        return if (preferMp4) ".m4s" else ".ts"
     }
 
     private fun resolveHlsSampleAesKey(
@@ -894,9 +978,55 @@ class CastOriginServer(
         requestHeaders: Map<String, String>,
         headOnly: Boolean,
     ) {
-        val id = segments[1]
-        val session = tsSessions[id] ?: run {
-            log("origin: ts $id -> 404 (unknown session)")
+        val id = segments[1].substringBefore('.')
+        val session = tsSessions[id]
+        serveWindowedHls(
+            kindLabel = "ts",
+            id = id,
+            segments = segments,
+            requestHeaders = requestHeaders,
+            headOnly = headOnly,
+            socket = socket,
+            playlistProvider = { session?.playlist() },
+            segmentProvider = { seq -> session?.segment(seq) },
+            knownSession = session != null,
+        )
+    }
+
+    private fun serveMux(
+        socket: Socket,
+        segments: List<String>,
+        requestHeaders: Map<String, String>,
+        headOnly: Boolean,
+    ) {
+        val id = segments[1].substringBefore('.')
+        val session = muxedSessions[id]
+        serveWindowedHls(
+            kindLabel = "mux",
+            id = id,
+            segments = segments,
+            requestHeaders = requestHeaders,
+            headOnly = headOnly,
+            socket = socket,
+            playlistProvider = { session?.playlist() },
+            segmentProvider = { seq -> session?.segment(seq) },
+            knownSession = session != null,
+        )
+    }
+
+    private fun serveWindowedHls(
+        kindLabel: String,
+        id: String,
+        segments: List<String>,
+        requestHeaders: Map<String, String>,
+        headOnly: Boolean,
+        socket: Socket,
+        playlistProvider: () -> String?,
+        segmentProvider: (Long) -> TsSegment?,
+        knownSession: Boolean,
+    ) {
+        if (!knownSession) {
+            log("origin: $kindLabel $id -> 404 (unknown session)")
             return respond(
                 socket,
                 404,
@@ -907,8 +1037,8 @@ class CastOriginServer(
             )
         }
         if (segments.size == 2) {
-            val playlist = session.playlist() ?: run {
-                log("origin: ts $id -> 502 (no playable TS segments)")
+            val playlist = playlistProvider() ?: run {
+                log("origin: $kindLabel $id -> 502 (no playable TS segments)")
                 return respond(
                     socket,
                     502,
@@ -918,7 +1048,7 @@ class CastOriginServer(
                     headOnly = headOnly,
                 )
             }
-            log("origin: ts $id -> 200")
+            log("origin: $kindLabel $id -> 200")
             respond(
                 socket,
                 200,
@@ -931,7 +1061,7 @@ class CastOriginServer(
         }
         if (segments.size == 4 && segments[2] == "seg") {
             val seq = segments[3].substringBefore('.').toLongOrNull()
-            val seg = seq?.let { session.segment(it) }
+            val seg = seq?.let(segmentProvider)
             if (seg == null) {
                 return respond(
                     socket,
@@ -988,8 +1118,46 @@ class CastOriginServer(
             }
             return
         }
-        val buffered = BufferedOutputStream(socket.getOutputStream(), 64 * 1024)
+        val state = dlnaRelayStates.computeIfAbsent(id) { DlnaRelayState() }
+        state.onConnectionOpened()
+        val rawOut = BufferedOutputStream(socket.getOutputStream(), 64 * 1024)
+        val writeFailed = AtomicBoolean(false)
         val headerSent = AtomicBoolean(false)
+        val countingBody = AtomicBoolean(false)
+        val monitoredOut = object : java.io.OutputStream() {
+            override fun write(b: Int) {
+                try {
+                    rawOut.write(b)
+                    if (countingBody.get()) state.totalBytesSent.incrementAndGet()
+                } catch (io: java.io.IOException) {
+                    writeFailed.set(true)
+                    throw io
+                }
+            }
+
+            override fun write(b: ByteArray, off: Int, len: Int) {
+                try {
+                    rawOut.write(b, off, len)
+                    if (countingBody.get() && len > 0) state.totalBytesSent.addAndGet(len.toLong())
+                } catch (io: java.io.IOException) {
+                    writeFailed.set(true)
+                    throw io
+                }
+            }
+
+            override fun flush() {
+                try {
+                    rawOut.flush()
+                } catch (io: java.io.IOException) {
+                    writeFailed.set(true)
+                    throw io
+                }
+            }
+
+            override fun close() {
+                runCatching { rawOut.close() }
+            }
+        }
         fun sendStreamHeaders() {
             if (!headerSent.compareAndSet(false, true)) return
             val head = buildString {
@@ -999,8 +1167,9 @@ class CastOriginServer(
                 append("Connection: close\r\n")
                 append("Access-Control-Allow-Origin: *\r\n\r\n")
             }
-            buffered.write(head.toByteArray(Charsets.ISO_8859_1))
-            buffered.flush()
+            monitoredOut.write(head.toByteArray(Charsets.ISO_8859_1))
+            monitoredOut.flush()
+            countingBody.set(true)
         }
         fun openOutput(extension: String): RecordingOutput {
             sendStreamHeaders()
@@ -1009,14 +1178,15 @@ class CastOriginServer(
                 uri = "dlna:$id",
                 extension = extension,
                 isAppend = false,
-                stream = buffered,
+                stream = monitoredOut,
             )
         }
         val shouldStop: () -> Boolean = {
-            !running.get() || socket.isClosed || Thread.currentThread().isInterrupted
+            !running.get() || writeFailed.get() || socket.isClosed || Thread.currentThread().isInterrupted
         }
+        var connectionFailed = false
         try {
-            runBlocking {
+            val written = runBlocking {
                 when (val source = spec.source) {
                     is DlnaRelaySource.Hls -> HlsRecorder(
                         client = client,
@@ -1035,15 +1205,24 @@ class CastOriginServer(
                     ).record(shouldStop = shouldStop, onProgress = {})
                 }
             }
+            if (running.get() && (writeFailed.get() || written == 0L)) {
+                connectionFailed = true
+            }
         } catch (failure: Exception) {
+            if (running.get()) connectionFailed = true
             log("origin: dlna relay $id ended (${failure.message})")
         } finally {
+            val upstreamRejected = !headerSent.get() && !writeFailed.get()
+            state.onConnectionClosed(
+                failed = connectionFailed || !headerSent.get(),
+                upstreamRejected = upstreamRejected,
+            )
             if (!headerSent.get()) {
                 runCatching {
                     respond(socket, 502, "text/plain", "stream unavailable".toByteArray(), requestHeaders)
                 }
             } else {
-                runCatching { buffered.flush() }
+                runCatching { monitoredOut.flush() }
             }
         }
     }
@@ -1218,11 +1397,46 @@ class CastOriginServer(
         }
     }
 
+    private class DlnaRelayState {
+        val activeConnections = AtomicInteger(0)
+        val totalConnections = AtomicInteger(0)
+        val totalBytesSent = AtomicLong(0L)
+        val lastFailureEndedAtMs = AtomicLong(0L)
+
+        @Volatile
+        var lastUpstreamRejected = false
+
+        fun onConnectionOpened() {
+            activeConnections.incrementAndGet()
+            totalConnections.incrementAndGet()
+            lastFailureEndedAtMs.set(0L)
+            lastUpstreamRejected = false
+        }
+
+        fun onConnectionClosed(failed: Boolean, upstreamRejected: Boolean) {
+            val remaining = activeConnections.decrementAndGet().coerceAtLeast(0)
+            if (remaining == 0) {
+                if (upstreamRejected) lastUpstreamRejected = true
+                if (failed) lastFailureEndedAtMs.set(System.currentTimeMillis())
+            }
+        }
+
+        fun isFailed(nowMs: Long = System.currentTimeMillis()): Boolean {
+            if (activeConnections.get() > 0) return false
+            if (lastUpstreamRejected) return true
+            val failedAt = lastFailureEndedAtMs.get()
+            if (failedAt == 0L) return false
+            return nowMs - failedAt >= DLNA_PROBE_RECONNECT_GRACE_MS
+        }
+    }
+
     private companion object {
         const val MAX_CACHED_BLOB = 32 * 1024 * 1024
         const val MAX_MANIFEST_BYTES = 8 * 1024 * 1024
+        const val DLNA_PROBE_RECONNECT_GRACE_MS = 3_000L
         const val DEFAULT_CORS_ALLOW_HEADERS =
             "Range, Origin, Accept, Content-Type, Access-Control-Request-Private-Network"
+        val SEGMENT_SUFFIXES = listOf(".ts", ".m4s", ".mp4", ".m4a", ".m4v", ".aac", ".mp3", ".webm")
     }
 }
 
@@ -1260,7 +1474,7 @@ object HlsPlaylistRewriter {
         stripSampleAesKeys = stripSampleAesKeys,
         stripSessionSampleAes = false,
         resolveSampleAesKey = { _, _ -> null },
-    ) { uri, isInit, isPlaylist, _ -> resolve(uri, isInit, isPlaylist) }
+    ) { uri, isInit, isPlaylist, _, _ -> resolve(uri, isInit, isPlaylist) }
 
     internal fun rewrite(
         playlist: String,
@@ -1268,7 +1482,7 @@ object HlsPlaylistRewriter {
         stripSampleAesKeys: Boolean = false,
         stripSessionSampleAes: Boolean = false,
         resolveSampleAesKey: (attrs: Map<String, String>, baseUrl: String) -> CastOriginServer.SampleAesSegment? = { _, _ -> null },
-        resolve: (uri: String, isInit: Boolean, isPlaylist: Boolean, sampleAes: CastOriginServer.SampleAesSegment?) -> String,
+        resolve: (uri: String, isInit: Boolean, isPlaylist: Boolean, isSegment: Boolean, sampleAes: CastOriginServer.SampleAesSegment?) -> String,
     ): String {
         val output = StringBuilder()
         val lines = playlist.lineSequence().map { it.trimEnd('\r') }.toList()
@@ -1328,7 +1542,7 @@ object HlsPlaylistRewriter {
             if (absolute == null) {
                 output.append(line).append('\n')
             } else if (isPlaylist) {
-                output.append(resolve(absolute, false, true, null)).append('\n')
+                output.append(resolve(absolute, false, true, false, null)).append('\n')
             } else {
                 val active = activeSampleAes
                 val perSegment = if (active != null) {
@@ -1337,7 +1551,7 @@ object HlsPlaylistRewriter {
                 } else {
                     null
                 }
-                output.append(resolve(absolute, false, false, perSegment)).append('\n')
+                output.append(resolve(absolute, false, false, true, perSegment)).append('\n')
                 segmentIndex++
             }
         }
@@ -1347,7 +1561,7 @@ object HlsPlaylistRewriter {
     private fun rewriteTags(
         line: String,
         baseUrl: String,
-        resolve: (String, Boolean, Boolean, CastOriginServer.SampleAesSegment?) -> String,
+        resolve: (String, Boolean, Boolean, Boolean, CastOriginServer.SampleAesSegment?) -> String,
         isInit: Boolean,
         isPlaylist: Boolean,
     ): String =
@@ -1360,7 +1574,7 @@ object HlsPlaylistRewriter {
                 if (absolute == null) {
                     match.value
                 } else {
-                    "URI=\"${resolve(absolute, isInit, isPlaylist, null)}\""
+                    "URI=\"${resolve(absolute, isInit, isPlaylist, false, null)}\""
                 }
             }
         }

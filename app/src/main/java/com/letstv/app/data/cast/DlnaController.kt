@@ -80,6 +80,8 @@ internal class DlnaController(
         private const val START_TIMEOUT_MS = 7_000L
         private const val POLL_START_MS = 600L
         private const val POLL_ACTIVE_MS = 1_500L
+        private const val EARLY_FAILOVER_WINDOW_MS = 20_000L
+        private const val MAX_POLL_ERRORS = 4
         private const val PLAY_ATTEMPTS = 3
         private const val PLAY_RETRY_DELAY_MS = 350L
         private const val DISCOVERY_ROUND_MS = 2_500L
@@ -350,40 +352,81 @@ internal class DlnaController(
                         fail(gen, "Couldn't prepare this channel for ${renderer.friendlyName}")
                         return
                     }
-                    var lastFailure: String? = null
-                    playables.forEachIndexed { index, playable ->
-                        if (gen != generation) return
-                        Log.i(TAG, "deliver ${playable.label} (${playable.mimeType}) to ${renderer.friendlyName}: ${playable.url}")
-                        val failure = startPlayback(gen, renderer, playable, planned.request)
-                        if (failure == null) {
-                            _state.update {
-                                it.copy(
-                                    connectingId = null,
-                                    connectingName = null,
-                                    connectedId = renderer.id,
-                                    connectedName = renderer.friendlyName,
-                                    playing = true,
-                                    error = null,
-                                )
+                    val (activeIndex, lastFailure) = startFirstPlayable(
+                        gen,
+                        renderer,
+                        playables,
+                        request,
+                        startIndex = 0,
+                    )
+                    val resolvedIndex = if (activeIndex != null) {
+                        activeIndex
+                    } else {
+                        val muxed = buildMuxedFallbackPlayable(preparation.delivery, sink)
+                        if (muxed != null) {
+                            val extended = playables + muxed
+                            val (muxIndex, muxFailure) = startFirstPlayable(
+                                gen,
+                                renderer,
+                                extended,
+                                request,
+                                startIndex = playables.size,
+                            )
+                            if (muxIndex != null) {
+                                _state.update {
+                                    it.copy(
+                                        connectingId = null,
+                                        connectingName = null,
+                                        connectedId = renderer.id,
+                                        connectedName = renderer.friendlyName,
+                                        playing = true,
+                                        error = null,
+                                    )
+                                }
+                                onActiveChanged(true)
+                                monitorJob = scope.launch {
+                                    monitorSession(
+                                        gen,
+                                        renderer,
+                                        extended.toMutableList(),
+                                        muxIndex,
+                                        preparation.delivery,
+                                        request,
+                                        sink,
+                                        muxedAttempted = true,
+                                    )
+                                }
+                                return
                             }
-                            onActiveChanged(true)
-                            monitorJob = scope.launch { monitorSession(gen, renderer) }
+                            fail(gen, lastFailure ?: muxFailure ?: "The TV didn't start playing this channel")
                             return
                         }
-                        lastFailure = lastFailure ?: failure
-                        Log.i(TAG, "${playable.label} did not start on ${renderer.friendlyName}: $failure")
-                        runCatching {
-                            soap.call(
-                                renderer.avTransportControlUrl,
-                                renderer.avTransportServiceType,
-                                "Stop",
-                                listOf("InstanceID" to "0"),
-                            )
-                        }
-                        if (index == playables.lastIndex) return@forEachIndexed
-                        delay(400L)
+                        fail(gen, lastFailure ?: "The TV didn't start playing this channel")
+                        return
                     }
-                    fail(gen, lastFailure ?: "The TV didn't start playing this channel")
+                    _state.update {
+                        it.copy(
+                            connectingId = null,
+                            connectingName = null,
+                            connectedId = renderer.id,
+                            connectedName = renderer.friendlyName,
+                            playing = true,
+                            error = null,
+                        )
+                    }
+                    onActiveChanged(true)
+                    monitorJob = scope.launch {
+                        monitorSession(
+                            gen,
+                            renderer,
+                            playables.toMutableList(),
+                            resolvedIndex,
+                            preparation.delivery,
+                            request,
+                            sink,
+                            muxedAttempted = false,
+                        )
+                    }
                 }
             }
         } catch (cancelled: CancellationException) {
@@ -469,18 +512,149 @@ internal class DlnaController(
         return "The TV didn't start playing this channel${lastState?.let { " ($it)" } ?: ""}"
     }
 
-    private suspend fun monitorSession(gen: Int, renderer: DlnaRenderer) {
+    private fun buildMuxedFallbackPlayable(
+        delivery: DlnaDelivery,
+        sink: List<DlnaProtocolEntry>,
+    ): DlnaPlayable? {
+        if (delivery !is DlnaDelivery.Adaptive || delivery.hlsUrl.contains("/mux/")) {
+            return null
+        }
+        val muxUrl = origin.publishMuxed(
+            kind = CastOriginKind.HLS,
+            url = delivery.hlsUrl,
+            manifestHeaders = emptyMap(),
+            segmentHeaders = emptyMap(),
+        ) ?: return null
+        return DlnaPlayable(
+            url = muxUrl,
+            mimeType = DlnaProtocol.hlsSpelling(sink) ?: DlnaProtocol.DEFAULT_HLS_MIME,
+            seekable = false,
+            audioOnly = delivery.audioOnly,
+            label = "muxed-hls",
+        )
+    }
+
+    private suspend fun startFirstPlayable(
+        gen: Int,
+        renderer: DlnaRenderer,
+        playables: List<DlnaPlayable>,
+        request: CastMediaRequest,
+        startIndex: Int,
+    ): Pair<Int?, String?> {
+        var lastFailure: String? = null
+        for (index in startIndex until playables.size) {
+            if (gen != generation) return null to "Cancelled"
+            val playable = playables[index]
+            Log.i(TAG, "deliver ${playable.label} (${playable.mimeType}) to ${renderer.friendlyName}: ${playable.url}")
+            val failure = startPlayback(gen, renderer, playable, request)
+            if (failure == null) {
+                return index to null
+            }
+            lastFailure = lastFailure ?: failure
+            Log.i(TAG, "${playable.label} did not start on ${renderer.friendlyName}: $failure")
+            sendStopToRenderer(renderer)
+            if (index < playables.lastIndex) delay(400L)
+        }
+        return null to lastFailure
+    }
+
+    private suspend fun sendStopToRenderer(renderer: DlnaRenderer) {
+        runCatching {
+            soap.call(
+                renderer.avTransportControlUrl,
+                renderer.avTransportServiceType,
+                "Stop",
+                listOf("InstanceID" to "0"),
+            )
+        }
+    }
+
+    private suspend fun monitorSession(
+        gen: Int,
+        renderer: DlnaRenderer,
+        playables: MutableList<DlnaPlayable>,
+        initialIndex: Int,
+        delivery: DlnaDelivery,
+        request: CastMediaRequest,
+        sink: List<DlnaProtocolEntry>,
+        muxedAttempted: Boolean,
+    ) {
+        var activeIndex = initialIndex
+        var startedAtMs = System.currentTimeMillis()
         var stoppedPolls = 0
+        var errorPolls = 0
+        var triedMux = muxedAttempted
+
+        suspend fun failoverOrEnd(endMessage: String): Boolean {
+            if (gen != generation) return false
+            var nextStart = activeIndex + 1
+            if (nextStart >= playables.size && !triedMux) {
+                triedMux = true
+                buildMuxedFallbackPlayable(delivery, sink)?.let { playables.add(it) }
+            }
+            while (nextStart < playables.size && gen == generation) {
+                Log.i(
+                    TAG,
+                    "${playables[activeIndex].label} dropped early on ${renderer.friendlyName}; " +
+                        "failing over to ${playables[nextStart].label}",
+                )
+                sendStopToRenderer(renderer)
+                delay(400L)
+                val (restartedIndex, _) = startFirstPlayable(gen, renderer, playables, request, nextStart)
+                if (restartedIndex != null) {
+                    activeIndex = restartedIndex
+                    startedAtMs = System.currentTimeMillis()
+                    stoppedPolls = 0
+                    errorPolls = 0
+                    if (!_state.value.playing) _state.update { it.copy(playing = true, error = null) }
+                    return true
+                }
+                if (!triedMux) {
+                    triedMux = true
+                    val nextQueueStart = playables.size
+                    val muxed = buildMuxedFallbackPlayable(delivery, sink)
+                    if (muxed != null) {
+                        playables.add(muxed)
+                        nextStart = nextQueueStart
+                        continue
+                    }
+                }
+                break
+            }
+            if (gen == generation) endDisconnected(renderer, endMessage)
+            return false
+        }
+
         while (gen == generation) {
             delay(POLL_ACTIVE_MS)
             if (gen != generation) break
+            val inEarlyWindow = System.currentTimeMillis() - startedAtMs <= EARLY_FAILOVER_WINDOW_MS
+            val activePlayable = playables.getOrNull(activeIndex)
+            if (inEarlyWindow && activePlayable != null && origin.isDlnaRelayFailed(activePlayable.url)) {
+                if (!failoverOrEnd("The TV couldn't play this channel")) break
+                continue
+            }
             val info = soap.call(
                 renderer.avTransportControlUrl,
                 renderer.avTransportServiceType,
                 "GetTransportInfo",
                 listOf("InstanceID" to "0"),
             )
-            val transportState = info.values["CurrentTransportState"]?.uppercase() ?: continue
+            val transportState = info.values["CurrentTransportState"]?.uppercase()
+            if (!info.ok || transportState == null) {
+                errorPolls++
+                if (errorPolls >= MAX_POLL_ERRORS) {
+                    val disconnectReason = "Lost connection to ${renderer.friendlyName}"
+                    if (inEarlyWindow) {
+                        if (!failoverOrEnd(disconnectReason)) break
+                    } else {
+                        if (gen == generation) endDisconnected(renderer, disconnectReason)
+                        break
+                    }
+                }
+                continue
+            }
+            errorPolls = 0
             when (transportState) {
                 "PLAYING" -> {
                     stoppedPolls = 0
@@ -496,9 +670,15 @@ internal class DlnaController(
 
                 "STOPPED", "NO_MEDIA_PRESENT" -> {
                     stoppedPolls++
-                    if (stoppedPolls >= 2) {
-                        if (gen == generation) endDisconnected(renderer, "The TV stopped playing this channel")
-                        break
+                    val canTryFallback = inEarlyWindow && (activeIndex + 1 < playables.size || !triedMux)
+                    val threshold = if (canTryFallback) 1 else 2
+                    if (stoppedPolls >= threshold) {
+                        if (inEarlyWindow) {
+                            if (!failoverOrEnd("The TV stopped playing this channel")) break
+                        } else {
+                            if (gen == generation) endDisconnected(renderer, "The TV stopped playing this channel")
+                            break
+                        }
                     }
                 }
             }

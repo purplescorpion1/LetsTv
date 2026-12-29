@@ -37,6 +37,7 @@ internal class HlsRecorder(
     licenseUrl: String? = null,
     licenseKey: String? = null,
     licenseHeaders: Map<String, String> = emptyMap(),
+    private val initialLiveSegments: Int = 1,
 ) {
     private val http = RecordingHttp(client)
     private val decoder = HlsSegmentDecoder(
@@ -56,6 +57,9 @@ internal class HlsRecorder(
     private var container: Container? = null
     private var lastMapUrl: String? = null
     private var audioPlan: AudioPlan? = null
+
+    @Volatile
+    private var outputFailed = false
 
     private enum class Container { TS, TS_MUXED, FMP4, FMP4_MUXED, ADTS }
     private enum class Sniffed { TS, ADTS, UNKNOWN }
@@ -84,6 +88,8 @@ internal class HlsRecorder(
     private fun progress(): Long = initialBytes + (output?.bytesWritten ?: 0L)
 
     suspend fun record(shouldStop: () -> Boolean, onProgress: (Long) -> Unit): Long {
+        outputFailed = false
+        val effectiveStop: () -> Boolean = { outputFailed || shouldStop() }
         val root = fetchTextWithRetry(rootUrl, manifestHeaders)
         val videoPlaylistUrl: String
         var audioRendition: HlsAudioRendition? = null
@@ -109,7 +115,7 @@ internal class HlsRecorder(
             coroutineScope {
                 var audioJob: Job? = null
                 try {
-                    while (true) {
+                    while (!effectiveStop()) {
                         val media: HlsMediaPlaylist
                         if (firstPoll) {
                             media = initialMedia
@@ -127,7 +133,7 @@ internal class HlsRecorder(
                             }
                         }
                         val segments = if (firstPoll) {
-                            if (media.endList) media.segments else media.segments.takeLast(1)
+                            if (media.endList) media.segments else media.segments.takeLast(initialLiveSegments.coerceAtLeast(1))
                         } else {
                             media.segments.filter { it.sequence > lastSequence }
                         }
@@ -136,7 +142,7 @@ internal class HlsRecorder(
                             break
                         }
                         for (seg in segments) {
-                            if (shouldStop()) break
+                            if (effectiveStop()) break
                             val decoded = decoder.decode(seg)
                             if (decoded == null) {
                                 skipped++
@@ -147,10 +153,17 @@ internal class HlsRecorder(
                             }
                             skipped = 0
                             val audio = audioRendition
-                            if (handleSegment(seg, decoded, audio) && audio != null) {
-                                audioJob = launch { runAudioRendition(shouldStop) }
+                            val startAudio = try {
+                                handleSegment(seg, decoded, audio)
+                            } catch (io: IOException) {
+                                outputFailed = true
+                                throw io
+                            }
+                            if (startAudio && audio != null) {
+                                audioJob = launch { runAudioRendition(effectiveStop) }
                             }
                             lastSequence = maxOf(lastSequence, seg.sequence)
+                            output?.flush()
                             onProgress(progress())
                         }
                         if (firstPoll) firstPoll = false
@@ -158,12 +171,12 @@ internal class HlsRecorder(
                             videoEndedNaturally = true
                             break
                         }
-                        if (shouldStop()) break
+                        if (effectiveStop()) break
                         delay(pollDelay(media.targetDurationSeconds))
                     }
                 } finally {
                     audioJob?.let { job ->
-                        if (videoEndedNaturally) {
+                        if (videoEndedNaturally && !outputFailed) {
                             val finished = withTimeoutOrNull(15_000L) { job.join() }
                             if (finished == null) runCatching { job.cancelAndJoin() }
                         } else {
@@ -447,12 +460,18 @@ internal class HlsRecorder(
                         return
                     } ?: continue
                     val fmp4Config = plan.fmp4Config
-                    if (fmp4Config != null) {
-                        writeFmp4Fragments(decoded.bytes, fmp4Config, plan.fallbackMs)
-                        plan.fallbackMs += (seg.durationSeconds * 1000.0).toLong()
-                    } else if (combined != null) {
-                        writeAudioPlan(combined, plan, decoded.bytes)
+                    try {
+                        if (fmp4Config != null) {
+                            writeFmp4Fragments(decoded.bytes, fmp4Config, plan.fallbackMs)
+                            plan.fallbackMs += (seg.durationSeconds * 1000.0).toLong()
+                        } else if (combined != null) {
+                            writeAudioPlan(combined, plan, decoded.bytes)
+                        }
+                    } catch (_: IOException) {
+                        outputFailed = true
+                        return
                     }
+                    output?.flush()
                     plan.lastSequence = maxOf(plan.lastSequence, seg.sequence)
                     continue
                 }

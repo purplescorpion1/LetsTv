@@ -93,5 +93,13 @@ class CastMediaTest {
             "video/webm",
             detectProgressiveCastContentType(null, byteArrayOf(0x1A, 0x45, 0xDF.toByte(), 0xA3.toByte())),
         )
+        assertEquals(
+            "video/mp4",
+            detectProgressiveCastContentType("application/octet-stream", byteArrayOf(0, 0, 0, 16, 'm'.code.toByte(), 'o'.code.toByte(), 'o'.code.toByte(), 'f'.code.toByte())),
+        )
+        assertEquals(
+            "audio/aac",
+            detectProgressiveCastContentType("application/octet-stream", byteArrayOf(0xFF.toByte(), 0xF1.toByte(), 0x50, 0x80.toByte())),
+        )
     }
 }

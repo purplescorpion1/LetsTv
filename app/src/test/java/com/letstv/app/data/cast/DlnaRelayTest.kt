@@ -169,6 +169,77 @@ class DlnaRelayTest {
         assertTrue(progressive.url.contains("/blob/"))
     }
 
+    @Test
+    fun failedRelayMarksRelayAsFailedForEarlyFailover() {
+        val relayUrl = origin.publishDlnaTs(
+            DlnaRelaySource.Hls(upstreamUrl("/missing/does-not-exist")),
+            "video/mp2t",
+        )!!
+        assertTrue(relayUrl.endsWith(".ts"))
+        val relayClient = client.newBuilder().readTimeout(10, TimeUnit.SECONDS).build()
+        relayClient.newCall(Request.Builder().url(relayUrl).get().build()).execute().use { response ->
+            assertEquals(502, response.code)
+        }
+        assertTrue(origin.isDlnaRelayFailed(relayUrl))
+    }
+
+    @Test
+    fun samsungStyleProbeAbortBeforeReconnectDoesNotMarkRelayFailed() {
+        val slowUpstream = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val seq = java.util.concurrent.atomic.AtomicLong(1)
+        slowUpstream.createContext("/") { ex ->
+            when (ex.requestURI.path) {
+                "/live.m3u8" -> {
+                    val s = seq.getAndIncrement()
+                    val body = """
+                        #EXTM3U
+                        #EXT-X-VERSION:3
+                        #EXT-X-MEDIA-SEQUENCE:$s
+                        #EXT-X-TARGETDURATION:1
+                        #EXTINF:1.000,
+                        segment-$s.ts
+                    """.trimIndent().toByteArray()
+                    ex.responseHeaders.add("Content-Type", "application/vnd.apple.mpegurl")
+                    ex.sendResponseHeaders(200, body.size.toLong())
+                    ex.responseBody.use { it.write(body) }
+                }
+                else -> if (ex.requestURI.path.endsWith(".ts")) {
+                    val body = sampleTs()
+                    ex.responseHeaders.add("Content-Type", "video/mp2t")
+                    ex.sendResponseHeaders(200, body.size.toLong())
+                    ex.responseBody.use { it.write(body) }
+                } else {
+                    ex.sendResponseHeaders(404, -1)
+                }
+            }
+        }
+        slowUpstream.start()
+        try {
+            val relayUrl = origin.publishDlnaTs(
+                DlnaRelaySource.Hls("http://127.0.0.1:${slowUpstream.address.port}/live.m3u8"),
+                "video/vnd.dlna.mpeg-tts",
+            )!!
+            val relayClient = client.newBuilder().readTimeout(10, TimeUnit.SECONDS).build()
+
+            // Connection 1 (TV probe) connects, reads header + initial bytes, then closes early.
+            relayClient.newCall(Request.Builder().url(relayUrl).get().build()).execute().use { probe ->
+                assertEquals(200, probe.code)
+                probe.body.source().readByte()
+            }
+            // Immediately after probe closes (within grace window), relay must NOT look failed.
+            assertTrue(!origin.isDlnaRelayFailed(relayUrl))
+
+            // Connection 2 (actual playback) opens and stays open: relay remains healthy.
+            relayClient.newCall(Request.Builder().url(relayUrl).get().build()).execute().use { playback ->
+                assertEquals(200, playback.code)
+                playback.body.source().readByte()
+                assertTrue(!origin.isDlnaRelayFailed(relayUrl))
+            }
+        } finally {
+            slowUpstream.stop(0)
+        }
+    }
+
     private fun sampleTs(): ByteArray {
         val out = ByteArrayOutputStream()
         out.write(patPacket(pmtPid = 0x1000, cc = 0))

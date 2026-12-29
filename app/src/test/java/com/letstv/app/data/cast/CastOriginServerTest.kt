@@ -451,4 +451,303 @@ class CastOriginServerTest {
         }
         return bytes
     }
+
+    @Test
+    fun extensionlessHlsAndGenericOctetStreamSegmentsResolveExtensionsAndTsContentType() {
+        val tsServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val tsPacket = ByteArray(188 * 2) { 0xFF.toByte() }.also {
+            it[0] = 0x47
+            it[188] = 0x47
+        }
+        tsServer.createContext("/") { ex ->
+            when (ex.requestURI.path) {
+                "/master" -> {
+                    val m = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000\n/child\n".toByteArray()
+                    ex.responseHeaders.add("Content-Type", "application/vnd.apple.mpegurl")
+                    ex.sendResponseHeaders(200, m.size.toLong())
+                    ex.responseBody.use { it.write(m) }
+                }
+                "/child" -> {
+                    val p = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\n/seg/chunk\n#EXT-X-ENDLIST\n".toByteArray()
+                    ex.responseHeaders.add("Content-Type", "application/vnd.apple.mpegurl")
+                    ex.sendResponseHeaders(200, p.size.toLong())
+                    ex.responseBody.use { it.write(p) }
+                }
+                "/seg/chunk" -> {
+                    ex.responseHeaders.add("Content-Type", "application/octet-stream")
+                    // Chunked response (unknown Content-Length) exercises streamRawResponse sniffing.
+                    ex.sendResponseHeaders(200, 0)
+                    ex.responseBody.use { it.write(tsPacket) }
+                }
+                else -> ex.sendResponseHeaders(404, -1)
+            }
+        }
+        tsServer.start()
+        try {
+            val hlsId = origin.registerHls(
+                CastOriginServer.Source("http://127.0.0.1:${tsServer.address.port}/master", emptyMap(), emptyMap()),
+            )
+            val base = "http://127.0.0.1:${origin.port}"
+            val (masterCode, masterBody) = get("$base/hls/$hlsId.m3u8")
+            assertEquals(200, masterCode)
+            val childPath = masterBody.lineSequence().map { it.trim() }.first { it.startsWith("/hls/") }
+            assertTrue(childPath.endsWith(".m3u8"))
+
+            val (childCode, childBody) = get("$base$childPath")
+            assertEquals(200, childCode)
+            val segPath = childBody.lineSequence().map { it.trim() }.first { it.startsWith("/blob/") }
+            assertTrue(segPath.endsWith(".ts"))
+
+            client.newCall(Request.Builder().url("$base$segPath").get().build()).execute().use { segResp ->
+                assertEquals(200, segResp.code)
+                assertEquals("video/mp2t", segResp.header("Content-Type"))
+                val bytes = segResp.body.bytes()
+                assertTrue(bytes.size == tsPacket.size)
+            }
+        } finally {
+            tsServer.stop(0)
+        }
+    }
+
+    @Test
+    fun crossOriginRedirectedHlsWithoutWildcardCorsUsesOriginOnFirstPlan() = kotlinx.coroutines.runBlocking {
+        val targetHost = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        targetHost.createContext("/") { ex ->
+            val pl = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nseg.ts\n".toByteArray()
+            ex.responseHeaders.add("Content-Type", "application/vnd.apple.mpegurl")
+            ex.sendResponseHeaders(200, pl.size.toLong())
+            ex.responseBody.use { it.write(pl) }
+        }
+        targetHost.start()
+
+        val redirector = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        redirector.createContext("/") { ex ->
+            // Redirect to a different host header ("localhost" vs "127.0.0.1") with no ACAO header.
+            ex.responseHeaders.add("Location", "http://localhost:${targetHost.address.port}/master.m3u8")
+            ex.sendResponseHeaders(302, -1)
+            ex.close()
+        }
+        redirector.start()
+
+        val castOrigin = CastOrigin(client, { }, "127.0.0.1")
+        assertTrue(castOrigin.start())
+        try {
+            val resolver = CastSourceResolver(castOrigin) { }
+            val request = CastMediaRequest(
+                url = "http://127.0.0.1:${redirector.address.port}/channel.m3u8",
+                mimeType = "application/x-mpegURL",
+                title = "Cross Origin Channel",
+                subtitle = null,
+                live = true,
+            )
+            val planned = resolver.plan(request)
+            assertTrue(planned.plan is CastSourcePlan.Relayed)
+            assertTrue(planned.request.url.startsWith(castOrigin.baseUrl!!))
+            assertTrue(planned.request.url.endsWith(".m3u8"))
+            assertEquals(request.url, planned.sourceRequest.url)
+        } finally {
+            castOrigin.stop()
+            redirector.stop(0)
+            targetHost.stop(0)
+        }
+    }
+
+    @Test
+    fun muxedHlsSessionRemuxesHlsIntoCleanMpegTsSegments() {
+        val tsData = buildSampleVideoTs()
+        val mediaServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        mediaServer.createContext("/") { ex ->
+            when (ex.requestURI.path) {
+                "/master.m3u8" -> {
+                    val m = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000\n/video.m3u8\n".toByteArray()
+                    ex.responseHeaders.add("Content-Type", "application/vnd.apple.mpegurl")
+                    ex.sendResponseHeaders(200, m.size.toLong())
+                    ex.responseBody.use { it.write(m) }
+                }
+                "/video.m3u8" -> {
+                    val v = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\n/seg0.ts\n#EXT-X-ENDLIST\n".toByteArray()
+                    ex.responseHeaders.add("Content-Type", "application/vnd.apple.mpegurl")
+                    ex.sendResponseHeaders(200, v.size.toLong())
+                    ex.responseBody.use { it.write(v) }
+                }
+                "/seg0.ts" -> {
+                    ex.responseHeaders.add("Content-Type", "video/mp2t")
+                    ex.sendResponseHeaders(200, tsData.size.toLong())
+                    ex.responseBody.use { it.write(tsData) }
+                }
+                else -> ex.sendResponseHeaders(404, -1)
+            }
+        }
+        mediaServer.start()
+        try {
+            val muxId = origin.registerMuxed(
+                CastOriginKind.HLS,
+                CastOriginServer.Source(
+                    url = "http://127.0.0.1:${mediaServer.address.port}/master.m3u8",
+                    manifestHeaders = emptyMap(),
+                    segmentHeaders = emptyMap(),
+                ),
+            )
+            val base = "http://127.0.0.1:${origin.port}"
+            val (plStatus, plBody) = get("$base/mux/$muxId.m3u8")
+            assertEquals(200, plStatus)
+            assertTrue(plBody.startsWith("#EXTM3U"))
+            val segLine = plBody.lineSequence().map { it.trim() }.first { it.startsWith("/mux/$muxId/seg/") }
+            assertTrue(segLine.endsWith(".ts"))
+
+            client.newCall(Request.Builder().url("$base$segLine").get().build()).execute().use { segResp ->
+                assertEquals(200, segResp.code)
+                assertEquals("video/mp2t", segResp.header("Content-Type"))
+                val bytes = segResp.body.bytes()
+                assertTrue(bytes.isNotEmpty())
+                assertEquals(0x47.toByte(), bytes[0])
+            }
+        } finally {
+            mediaServer.stop(0)
+        }
+    }
+
+    @Test
+    fun muxedHlsSessionWorksOnRelayedDynamicDashUrl() {
+        val logs = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val loggedOrigin = CastOriginServer(client) { logs.add(it) }
+        assertTrue(loggedOrigin.start(InetAddress.getByName("127.0.0.1")))
+
+        val sps = byteArrayOf(0x67, 0x64, 0x00, 0x1F)
+        val pps = byteArrayOf(0x68, 0xEE.toByte(), 0x3C, 0x80.toByte())
+        val aacConfig = byteArrayOf(0x11, 0x90.toByte())
+        fun fullBox(type: String, version: Int, flags: Int, payload: ByteArray): ByteArray =
+            box(
+                type,
+                byteArrayOf(
+                    version.toByte(),
+                    ((flags ushr 16) and 0xFF).toByte(),
+                    ((flags ushr 8) and 0xFF).toByte(),
+                    (flags and 0xFF).toByte(),
+                ) + payload,
+            )
+        fun shortBytes(v: Int): ByteArray = byteArrayOf(((v ushr 8) and 0xFF).toByte(), (v and 0xFF).toByte())
+        fun fmp4VideoInit(): ByteArray {
+            val avcC = box(
+                "avcC",
+                byteArrayOf(0x01, 0x64, 0x00, 0x1F, 0xFF.toByte(), 0xE1.toByte()) +
+                    shortBytes(sps.size) + sps + byteArrayOf(0x01) + shortBytes(pps.size) + pps,
+            )
+            val entry = box("avc1", ByteArray(78) + avcC)
+            val stbl = box("stbl", fullBox("stsd", 0, 0, intBytes(1) + entry))
+            val minf = box("minf", stbl)
+            val tkhd = fullBox("tkhd", 0, 0, intBytes(0) + intBytes(0) + intBytes(1) + ByteArray(8))
+            val mdhd = fullBox("mdhd", 0, 0, intBytes(0) + intBytes(0) + intBytes(1000) + intBytes(0))
+            val hdlr = fullBox("hdlr", 0, 0, intBytes(0) + "vide".toByteArray(Charsets.US_ASCII) + ByteArray(12))
+            return box("moov", box("trak", tkhd + box("mdia", mdhd + hdlr + minf)))
+        }
+        fun fmp4AudioInit(): ByteArray {
+            val sampleEntry = ByteArray(28).apply {
+                this[17] = 2
+                val sr = 48000 shl 16
+                this[24] = ((sr ushr 24) and 0xFF).toByte()
+                this[25] = ((sr ushr 16) and 0xFF).toByte()
+                this[26] = ((sr ushr 8) and 0xFF).toByte()
+                this[27] = (sr and 0xFF).toByte()
+            }
+            val dsi = byteArrayOf(0x05, aacConfig.size.toByte()) + aacConfig
+            val dec = byteArrayOf(0x40, 0x15, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0)
+            val dcd = byteArrayOf(0x04, (dec.size + dsi.size).toByte()) + dec + dsi
+            val esBody = byteArrayOf(0, 0, 0) + dcd
+            val es = byteArrayOf(0x03, esBody.size.toByte()) + esBody
+            val esds = fullBox("esds", 0, 0, ByteArray(4) + es)
+            val entry = box("mp4a", sampleEntry + esds)
+            val stbl = box("stbl", fullBox("stsd", 0, 0, intBytes(1) + entry))
+            val minf = box("minf", stbl)
+            val tkhd = fullBox("tkhd", 0, 0, intBytes(0) + intBytes(0) + intBytes(2) + ByteArray(8))
+            val mdhd = fullBox("mdhd", 0, 0, intBytes(0) + intBytes(0) + intBytes(1000) + intBytes(0))
+            val hdlr = fullBox("hdlr", 0, 0, intBytes(0) + "soun".toByteArray(Charsets.US_ASCII) + ByteArray(12))
+            return box("moov", box("trak", tkhd + box("mdia", mdhd + hdlr + minf)))
+        }
+        fun fmp4SampleSeg(trackId: Int, decodeMs: Long, payload: ByteArray): ByteArray {
+            val mdat = box("mdat", payload)
+            fun moofWith(dataOffset: Int): ByteArray {
+                val tfhd = fullBox("tfhd", 0, 0x020000, intBytes(trackId))
+                val tfdt = fullBox("tfdt", 1, 0, longBytes(decodeMs))
+                val flags = 0x000001 or 0x000100 or 0x000200 or 0x000400
+                val trunPayload = intBytes(1) + intBytes(dataOffset) + intBytes(2000) + intBytes(payload.size) + intBytes(0)
+                val trun = fullBox("trun", 0, flags, trunPayload)
+                return box("moof", fullBox("mfhd", 0, 0, intBytes(1)) + box("traf", tfhd + tfdt + trun))
+            }
+            val zero = moofWith(0)
+            return moofWith(zero.size + 8) + mdat
+        }
+        val avcNal = intBytes(4) + byteArrayOf(0x65, 0x88.toByte(), 0x84.toByte(), 0x21)
+        val aacPayload = byteArrayOf(0x21, 0x10, 0x04, 0x60)
+
+        val dashServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        dashServer.createContext("/") { ex ->
+            val path = ex.requestURI.path
+            val bytes = when {
+                path.endsWith(".mpd") -> manifest().toByteArray()
+                path.contains("v=pv5") && path.endsWith("segment.init") -> fmp4VideoInit()
+                path.contains("a=pa3") && path.endsWith("segment.init") -> fmp4AudioInit()
+                path.contains("v=pv5") && path.endsWith(".m4s") -> {
+                    val num = path.substringAfterLast('/').substringBefore('.').toLongOrNull() ?: 1L
+                    fmp4SampleSeg(1, num * 2000L, avcNal)
+                }
+                path.contains("a=pa3") && path.endsWith(".m4s") -> {
+                    val num = path.substringAfterLast('/').substringBefore('.').toLongOrNull() ?: 1L
+                    fmp4SampleSeg(2, num * 2000L, aacPayload)
+                }
+                else -> ByteArray(0)
+            }
+            ex.responseHeaders.add("Content-Type", if (path.endsWith(".mpd")) "application/dash+xml" else "video/mp4")
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        dashServer.start()
+        try {
+            val dashSource = CastOriginServer.Source(
+                "http://127.0.0.1:${dashServer.address.port}/live.mpd",
+                emptyMap(),
+                emptyMap(),
+            )
+            val dashId = loggedOrigin.registerDash(dashSource)
+            val base = "http://127.0.0.1:${loggedOrigin.port}"
+            val muxId = loggedOrigin.registerMuxed(
+                CastOriginKind.HLS,
+                CastOriginServer.Source("$base/dash/$dashId.m3u8", emptyMap(), emptyMap()),
+            )
+            val (plStatus, plBody) = get("$base/mux/$muxId.m3u8")
+            assertEquals("Unexpected status body=$plBody\nlogs:\n${logs.joinToString("\n")}", 200, plStatus)
+            assertTrue(plBody.contains("/mux/$muxId/seg/"))
+        } finally {
+            loggedOrigin.stop()
+            dashServer.stop(0)
+        }
+    }
+
+    private fun buildSampleVideoTs(): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        val pat = ByteArray(188) { 0xFF.toByte() }.apply {
+            this[0] = 0x47; this[1] = 0x40; this[2] = 0x00; this[3] = 0x10
+            this[4] = 0x00; this[5] = 0x00; this[6] = 0xB0.toByte(); this[7] = 13
+            this[8] = 0x00; this[9] = 0x01; this[10] = 0xC1.toByte(); this[11] = 0x00; this[12] = 0x00
+            this[13] = 0x00; this[14] = 0x01; this[15] = 0xF0.toByte(); this[16] = 0x00
+        }
+        val pmt = ByteArray(188) { 0xFF.toByte() }.apply {
+            this[0] = 0x47; this[1] = 0x50; this[2] = 0x00; this[3] = 0x10
+            this[4] = 0x00; this[5] = 0x02; this[6] = 0xB0.toByte(); this[7] = 18
+            this[8] = 0x00; this[9] = 0x01; this[10] = 0xC1.toByte(); this[11] = 0x00; this[12] = 0x00
+            this[13] = 0xE1.toByte(); this[14] = 0x00; this[15] = 0xF0.toByte(); this[16] = 0x00
+            this[17] = 0x1B; this[18] = 0xE1.toByte(); this[19] = 0x00; this[20] = 0xF0.toByte(); this[21] = 0x00
+        }
+        val pes = ByteArray(188) { 0x00 }.apply {
+            this[0] = 0x47; this[1] = 0x41; this[2] = 0x00; this[3] = 0x10
+            this[4] = 0x00; this[5] = 0x00; this[6] = 0x01; this[7] = 0xE0.toByte()
+            this[8] = 0x00; this[9] = 0x00; this[10] = 0x80.toByte(); this[11] = 0x80.toByte(); this[12] = 0x05
+            this[13] = 0x21; this[14] = 0x00; this[15] = 0x01; this[16] = 0x00; this[17] = 0x01
+            this[18] = 0x00; this[19] = 0x00; this[20] = 0x00; this[21] = 0x01; this[22] = 0x67
+        }
+        out.write(pat)
+        out.write(pmt)
+        out.write(pes)
+        return out.toByteArray()
+    }
 }

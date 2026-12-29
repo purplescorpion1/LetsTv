@@ -1,9 +1,18 @@
 package com.letstv.app.data.cast
 
+import com.letstv.app.data.model.Channel
+import com.letstv.app.data.player.ClearKey
+import com.letstv.app.data.player.SampleAesKeyMaterial
+import com.letstv.app.data.recording.DashRecorder
+import com.letstv.app.data.recording.HlsRecorder
+import com.letstv.app.data.recording.RecordingOutput
+import com.letstv.app.data.recording.SmoothStreamingRecorder
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.io.OutputStream
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.runBlocking
 import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -457,6 +466,157 @@ internal class MpegTsSegmenter(
 }
 
 /**
+ * Thread-safe sliding live HLS window backed by packetized [TsSegment] slices.
+ * Shared by [TsStreamSession] (raw HTTP TS streams) and [MuxedHlsSession] (remuxed
+ * HLS/DASH/SmoothStreaming fallback streams).
+ */
+internal class LiveHlsSegmentWindow(
+    private val segmentPathPrefix: String,
+    private val maxBufferedSegments: Int = DEFAULT_MAX_BUFFERED_SEGMENTS,
+    private val windowSegments: Int = DEFAULT_PLAYLIST_WINDOW_SEGMENTS,
+    private val idleTimeoutMs: Long = DEFAULT_IDLE_TIMEOUT_MS,
+) {
+    private val lock = Object()
+    private val segments = ArrayDeque<TsSegment>(maxBufferedSegments)
+    private val segmentMap = HashMap<Long, TsSegment>()
+
+    @Volatile
+    var closed: Boolean = false
+        private set
+
+    @Volatile
+    var ended: Boolean = false
+        private set
+
+    @Volatile
+    var producedAnySegment: Boolean = false
+        private set
+
+    @Volatile
+    private var initialStatus: TsStreamSession.InitialStatus? = null
+
+    @Volatile
+    var lastAccessMs: Long = System.currentTimeMillis()
+        private set
+
+    fun touch() {
+        lastAccessMs = System.currentTimeMillis()
+    }
+
+    fun isIdleExpired(nowMs: Long = System.currentTimeMillis()): Boolean =
+        nowMs - lastAccessMs > idleTimeoutMs
+
+    fun resetForRestart() {
+        synchronized(lock) {
+            closed = false
+            ended = false
+            producedAnySegment = false
+            initialStatus = null
+            segments.clear()
+            segmentMap.clear()
+        }
+        touch()
+    }
+
+    fun markInitialStatus(status: TsStreamSession.InitialStatus) {
+        synchronized(lock) {
+            if (initialStatus == null) {
+                initialStatus = status
+                lock.notifyAll()
+            }
+        }
+    }
+
+    fun publish(seg: TsSegment) {
+        producedAnySegment = true
+        synchronized(lock) {
+            if (initialStatus == null) initialStatus = TsStreamSession.InitialStatus.READY
+            segments.addLast(seg)
+            segmentMap[seg.sequence] = seg
+            while (segments.size > maxBufferedSegments) {
+                val dropped = segments.removeFirst()
+                segmentMap.remove(dropped.sequence)
+            }
+            lock.notifyAll()
+        }
+    }
+
+    fun markEnded() {
+        synchronized(lock) {
+            ended = true
+            if (initialStatus == null) initialStatus = TsStreamSession.InitialStatus.UNREACHABLE
+            lock.notifyAll()
+        }
+    }
+
+    fun markClosed() {
+        closed = true
+        synchronized(lock) {
+            lock.notifyAll()
+        }
+    }
+
+    fun awaitInitialStatus(timeoutMs: Long = 5_000L): TsStreamSession.InitialStatus {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        synchronized(lock) {
+            while (initialStatus == null && !closed) {
+                val remaining = deadline - System.currentTimeMillis()
+                if (remaining <= 0L) break
+                runCatching { lock.wait(remaining) }
+            }
+            return initialStatus ?: TsStreamSession.InitialStatus.READY
+        }
+    }
+
+    /** Renders the current HLS playlist, blocking briefly on first load until a segment is ready. */
+    fun playlist(timeoutMs: Long = 12_000L): String? {
+        touch()
+        val deadline = System.currentTimeMillis() + timeoutMs
+        synchronized(lock) {
+            while (segments.isEmpty() && !ended && !closed) {
+                val remaining = deadline - System.currentTimeMillis()
+                if (remaining <= 0L) break
+                runCatching { lock.wait(remaining) }
+            }
+            if (segments.isEmpty()) return null
+            val window = if (segments.size > windowSegments) {
+                segments.toList().takeLast(windowSegments)
+            } else {
+                segments.toList()
+            }
+            val targetDuration = window.maxOf { kotlin.math.ceil(it.durationSec).toInt() }.coerceAtLeast(1)
+            return buildString {
+                append("#EXTM3U\n")
+                append("#EXT-X-VERSION:3\n")
+                append("#EXT-X-TARGETDURATION:").append(targetDuration).append('\n')
+                append("#EXT-X-MEDIA-SEQUENCE:").append(window.first().sequence).append('\n')
+                window.forEach { seg ->
+                    if (seg.discontinuity) append("#EXT-X-DISCONTINUITY\n")
+                    append("#EXTINF:")
+                        .append(String.format(Locale.US, "%.3f", seg.durationSec))
+                        .append(",\n")
+                    append(segmentPathPrefix).append('/').append(seg.sequence).append(".ts\n")
+                }
+                if (ended) append("#EXT-X-ENDLIST\n")
+            }
+        }
+    }
+
+    fun segment(sequence: Long): TsSegment? {
+        touch()
+        synchronized(lock) {
+            return segmentMap[sequence]
+        }
+    }
+
+    companion object {
+        const val DEFAULT_PLAYLIST_WINDOW_SEGMENTS = 6
+        const val DEFAULT_MAX_BUFFERED_SEGMENTS = 12
+        const val DEFAULT_IDLE_TIMEOUT_MS = 30_000L
+    }
+}
+
+/**
  * Owns one active upstream `video/mp2t` connection and exposes a sliding live HLS window of
  * segmented `.ts` slices to [CastOriginServer].
  */
@@ -474,45 +634,28 @@ internal class TsStreamSession(
     }
 
     private val lock = Object()
-    private val segments = ArrayDeque<TsSegment>(MAX_BUFFERED_SEGMENTS)
-    private val segmentMap = HashMap<Long, TsSegment>()
+    private val window = LiveHlsSegmentWindow("/ts/$id/seg")
 
     @Volatile
     private var startedReader = false
 
     @Volatile
-    private var closed = false
-
-    @Volatile
-    private var ended = false
-
-    @Volatile
-    private var initialStatus: InitialStatus? = null
-
-    @Volatile
     private var upstreamHttpCode: Int = 0
-
-    @Volatile
-    private var lastAccessMs: Long = System.currentTimeMillis()
 
     @Volatile
     private var activeCall: Call? = null
 
     private var workerThread: Thread? = null
 
-    fun touch() {
-        lastAccessMs = System.currentTimeMillis()
-    }
+    fun touch() = window.touch()
 
     fun startIfNeeded() {
         synchronized(lock) {
-            if (startedReader || closed) return
+            if (startedReader || window.closed) return
             startedReader = true
-            ended = false
-            initialStatus = null
             upstreamHttpCode = 0
         }
-        touch()
+        window.resetForRestart()
         val streamClient = client.newBuilder()
             .callTimeout(0L, TimeUnit.SECONDS)
             .readTimeout(20L, TimeUnit.SECONDS)
@@ -527,15 +670,7 @@ internal class TsStreamSession(
     /** Waits until the upstream connection reports its initial status (or times out). */
     fun awaitInitialStatus(timeoutMs: Long = 5_000L): InitialStatus {
         startIfNeeded()
-        val deadline = System.currentTimeMillis() + timeoutMs
-        synchronized(lock) {
-            while (initialStatus == null && !closed) {
-                val remaining = deadline - System.currentTimeMillis()
-                if (remaining <= 0L) break
-                runCatching { lock.wait(remaining) }
-            }
-            return initialStatus ?: InitialStatus.READY
-        }
+        return window.awaitInitialStatus(timeoutMs)
     }
 
     /** Resets state and retries after releasing a single-connection local stream. */
@@ -544,88 +679,34 @@ internal class TsStreamSession(
         runCatching { workerThread?.join(500L) }
         synchronized(lock) {
             startedReader = false
-            closed = false
-            ended = false
-            initialStatus = null
             upstreamHttpCode = 0
-            segments.clear()
-            segmentMap.clear()
         }
+        window.resetForRestart()
         startIfNeeded()
     }
 
     /** Renders the current HLS playlist, blocking briefly on first load until a segment is ready. */
     fun playlist(timeoutMs: Long = 12_000L): String? {
         startIfNeeded()
-        touch()
-        val deadline = System.currentTimeMillis() + timeoutMs
-        synchronized(lock) {
-            while (segments.isEmpty() && !ended && !closed) {
-                val remaining = deadline - System.currentTimeMillis()
-                if (remaining <= 0L) break
-                runCatching { lock.wait(remaining) }
-            }
-            if (segments.isEmpty()) return null
-            val window = if (segments.size > PLAYLIST_WINDOW_SEGMENTS) {
-                segments.toList().takeLast(PLAYLIST_WINDOW_SEGMENTS)
-            } else {
-                segments.toList()
-            }
-            val targetDuration = window.maxOf { kotlin.math.ceil(it.durationSec).toInt() }.coerceAtLeast(1)
-            return buildString {
-                append("#EXTM3U\n")
-                append("#EXT-X-VERSION:3\n")
-                append("#EXT-X-TARGETDURATION:").append(targetDuration).append('\n')
-                append("#EXT-X-MEDIA-SEQUENCE:").append(window.first().sequence).append('\n')
-                window.forEach { seg ->
-                    if (seg.discontinuity) append("#EXT-X-DISCONTINUITY\n")
-                    append("#EXTINF:")
-                        .append(String.format(Locale.US, "%.3f", seg.durationSec))
-                        .append(",\n")
-                    append("/ts/").append(id).append("/seg/").append(seg.sequence).append(".ts\n")
-                }
-                if (ended) append("#EXT-X-ENDLIST\n")
-            }
-        }
+        return window.playlist(timeoutMs)
     }
 
-    fun segment(sequence: Long): TsSegment? {
-        touch()
-        synchronized(lock) {
-            return segmentMap[sequence]
-        }
-    }
+    fun segment(sequence: Long): TsSegment? = window.segment(sequence)
 
     fun close() {
-        closed = true
+        window.markClosed()
         activeCall?.cancel()
-        synchronized(lock) {
-            lock.notifyAll()
-        }
     }
 
     private fun runReader(streamClient: OkHttpClient) {
         val segmenter = MpegTsSegmenter()
         var reconnects = 0
-        var producedAnySegment = false
 
-        fun publish(seg: TsSegment) {
-            producedAnySegment = true
-            synchronized(lock) {
-                if (initialStatus == null) initialStatus = InitialStatus.READY
-                segments.addLast(seg)
-                segmentMap[seg.sequence] = seg
-                while (segments.size > MAX_BUFFERED_SEGMENTS) {
-                    val dropped = segments.removeFirst()
-                    segmentMap.remove(dropped.sequence)
-                }
-                lock.notifyAll()
-            }
-        }
+        fun publish(seg: TsSegment) = window.publish(seg)
 
         try {
-            while (!closed) {
-                if (System.currentTimeMillis() - lastAccessMs > IDLE_TIMEOUT_MS) {
+            while (!window.closed) {
+                if (window.isIdleExpired()) {
                     log("origin: ts $id idle timeout; closing upstream")
                     break
                 }
@@ -644,35 +725,23 @@ internal class TsStreamSession(
                         upstreamHttpCode = code
                         if (!response.isSuccessful) {
                             log("origin: ts $id upstream HTTP $code for ${source.url}")
-                            synchronized(lock) {
-                                if (initialStatus == null) {
-                                    initialStatus = if (code in CONFLICT_HTTP_CODES) {
-                                        InitialStatus.CONFLICT
-                                    } else {
-                                        InitialStatus.UNREACHABLE
-                                    }
-                                    lock.notifyAll()
-                                }
-                            }
+                            window.markInitialStatus(
+                                if (code in CONFLICT_HTTP_CODES) InitialStatus.CONFLICT else InitialStatus.UNREACHABLE,
+                            )
                             return
                         }
                         val stream = response.body?.byteStream() ?: break
                         val buffer = ByteArray(32 * 1024)
                         var receivedAnyBytes = false
-                        while (!closed) {
-                            if (System.currentTimeMillis() - lastAccessMs > IDLE_TIMEOUT_MS) {
+                        while (!window.closed) {
+                            if (window.isIdleExpired()) {
                                 log("origin: ts $id idle timeout; closing upstream")
                                 return
                             }
                             val read = stream.read(buffer)
                             if (read < 0) {
-                                if (!receivedAnyBytes && !producedAnySegment) {
-                                    synchronized(lock) {
-                                        if (initialStatus == null) {
-                                            initialStatus = InitialStatus.CONFLICT
-                                            lock.notifyAll()
-                                        }
-                                    }
+                                if (!receivedAnyBytes && !window.producedAnySegment) {
+                                    window.markInitialStatus(InitialStatus.CONFLICT)
                                     return
                                 }
                                 cleanEof = receivedAnyBytes
@@ -681,27 +750,17 @@ internal class TsStreamSession(
                             if (read > 0) {
                                 if (!receivedAnyBytes) {
                                     receivedAnyBytes = true
-                                    synchronized(lock) {
-                                        if (initialStatus == null) {
-                                            initialStatus = InitialStatus.READY
-                                            lock.notifyAll()
-                                        }
-                                    }
+                                    window.markInitialStatus(InitialStatus.READY)
                                 }
                                 segmenter.feed(buffer, read, ::publish)
                             }
                         }
                     }
                 } catch (io: IOException) {
-                    if (closed) break
+                    if (window.closed) break
                     log("origin: ts $id read interrupted (${io.message})")
-                    if (!producedAnySegment) {
-                        synchronized(lock) {
-                            if (initialStatus == null) {
-                                initialStatus = InitialStatus.CONFLICT
-                                lock.notifyAll()
-                            }
-                        }
+                    if (!window.producedAnySegment) {
+                        window.markInitialStatus(InitialStatus.CONFLICT)
                         return
                     }
                 }
@@ -710,26 +769,182 @@ internal class TsStreamSession(
                     segmenter.finish(::publish)
                     break
                 }
-                if (closed || !producedAnySegment || reconnects >= MAX_RECONNECTS) break
+                if (window.closed || !window.producedAnySegment || reconnects >= MAX_RECONNECTS) break
                 reconnects++
                 segmenter.markDiscontinuity(::publish)
                 runCatching { Thread.sleep(300L) }
             }
         } finally {
-            synchronized(lock) {
-                ended = true
-                if (initialStatus == null) initialStatus = InitialStatus.UNREACHABLE
-                lock.notifyAll()
-            }
+            window.markEnded()
             activeCall = null
         }
     }
 
     private companion object {
-        const val PLAYLIST_WINDOW_SEGMENTS = 6
-        const val MAX_BUFFERED_SEGMENTS = 12
-        const val IDLE_TIMEOUT_MS = 30_000L
         const val MAX_RECONNECTS = 3
         val CONFLICT_HTTP_CODES = setOf(401, 403, 429, 458, 503)
+    }
+}
+
+/**
+ * Pulls an adaptive stream (HLS, DASH, or SmoothStreaming) through the app's own decrypting
+ * remuxers ([HlsRecorder] / [DashRecorder] / [SmoothStreamingRecorder]) and exposes the resulting
+ * unified single-program MPEG-TS stream as a live HLS v3 playlist of keyframe-aligned `.ts` slices.
+ *
+ * This acts as the compatibility fallback for receivers (such as budget Android TV WebViews running
+ * the Default Media Receiver or DLNA renderers rejecting split-audio/fMP4 HLS) that stall when fed
+ * fragmented MP4, multi-rendition HLS, or SSAI discontinuities directly.
+ */
+internal class MuxedHlsSession(
+    val id: String,
+    private val kind: CastOriginKind,
+    private val source: CastOriginServer.Source,
+    private val client: OkHttpClient,
+    private val log: (String) -> Unit,
+) {
+
+    private val lock = Object()
+    private val window = LiveHlsSegmentWindow("/mux/$id/seg", idleTimeoutMs = IDLE_TIMEOUT_MS)
+
+    @Volatile
+    private var startedWorker = false
+
+    private var workerThread: Thread? = null
+
+    fun touch() = window.touch()
+
+    fun startIfNeeded() {
+        synchronized(lock) {
+            if (startedWorker || window.closed) return
+            startedWorker = true
+        }
+        window.touch()
+        val thread = Thread({ runRemuxer() }, "lets-tv-mux-$id").apply {
+            isDaemon = true
+        }
+        workerThread = thread
+        thread.start()
+    }
+
+    fun playlist(timeoutMs: Long = 15_000L): String? {
+        startIfNeeded()
+        return window.playlist(timeoutMs)
+    }
+
+    fun segment(sequence: Long): TsSegment? = window.segment(sequence)
+
+    fun close() {
+        window.markClosed()
+        workerThread?.interrupt()
+    }
+
+    private fun runRemuxer() {
+        val segmenter = MpegTsSegmenter()
+        val shouldStop: () -> Boolean = {
+            window.closed || window.isIdleExpired() || Thread.currentThread().isInterrupted
+        }
+        var nonTsStream = false
+        val sink = object : OutputStream() {
+            override fun write(b: Int) {
+                write(byteArrayOf(b.toByte()), 0, 1)
+            }
+
+            override fun write(b: ByteArray, off: Int, len: Int) {
+                if (len <= 0) return
+                if (shouldStop()) throw IOException("mux session closed")
+                if (nonTsStream) throw IOException("source is not MPEG-TS")
+                val slice = if (off == 0 && len == b.size) b else b.copyOfRange(off, off + len)
+                segmenter.feed(slice, slice.size) { seg -> window.publish(seg) }
+            }
+        }
+        fun openOutput(extension: String): RecordingOutput {
+            if (!extension.equals("ts", ignoreCase = true)) {
+                nonTsStream = true
+                throw IOException("muxed fallback requires video/audio TS remux (got .$extension)")
+            }
+            return RecordingOutput(
+                fileName = "mux.$extension",
+                uri = "mux:$id",
+                extension = extension,
+                isAppend = false,
+                stream = sink,
+            )
+        }
+
+        val material = if (source.clearKeys.isNotEmpty() || source.sampleAesKiv != null) {
+            SampleAesKeyMaterial(source.clearKeys, source.sampleAesKiv)
+        } else {
+            null
+        }
+        val licenseKeyText = formatClearKeyProperty(source.clearKeys)
+        try {
+            val streamClient = client.newBuilder()
+                .callTimeout(0L, TimeUnit.SECONDS)
+                .readTimeout(20L, TimeUnit.SECONDS)
+                .build()
+            runBlocking {
+                when (kind) {
+                    CastOriginKind.DASH -> {
+                        val channel = Channel(
+                            id = "cast-$id",
+                            playlistId = "cast",
+                            name = "Cast",
+                            url = source.url,
+                            manifestHeaders = source.manifestHeaders,
+                            streamHeaders = source.segmentHeaders,
+                            manifestType = "mpd",
+                            licenseType = if (source.clearKeys.isNotEmpty()) "clearkey" else null,
+                            licenseKey = licenseKeyText,
+                        )
+                        DashRecorder(
+                            client = streamClient,
+                            rootUrl = source.url,
+                            manifestHeaders = source.manifestHeaders,
+                            segmentHeaders = source.segmentHeaders,
+                            channel = channel,
+                            openOutput = ::openOutput,
+                        ).record(shouldStop = shouldStop, onProgress = {})
+                    }
+
+                    CastOriginKind.HLS, CastOriginKind.BYTES, CastOriginKind.MPEGTS -> {
+                        HlsRecorder(
+                            client = streamClient,
+                            rootUrl = source.url,
+                            manifestHeaders = source.manifestHeaders,
+                            segmentHeaders = source.segmentHeaders,
+                            material = material,
+                            openOutput = ::openOutput,
+                            licenseKey = licenseKeyText,
+                            initialLiveSegments = 2,
+                        ).record(shouldStop = shouldStop, onProgress = {})
+                    }
+                }
+            }
+            if (!window.closed && !nonTsStream) {
+                segmenter.finish { seg -> window.publish(seg) }
+            }
+            if (!window.closed && !window.producedAnySegment) {
+                log("origin: mux $id finished with 0 segments (ended=${window.ended})")
+            }
+        } catch (failure: Exception) {
+            if (!window.closed) {
+                log("origin: mux $id ended (${failure.message})")
+            }
+        } finally {
+            window.markEnded()
+        }
+    }
+
+    private companion object {
+        const val IDLE_TIMEOUT_MS = 45_000L
+
+        fun formatClearKeyProperty(keys: List<ClearKey>): String? {
+            if (keys.isEmpty()) return null
+            return keys.joinToString(",") { pair ->
+                "${pair.kid.toHex()}:${pair.key.toHex()}"
+            }
+        }
+
+        fun ByteArray.toHex(): String = joinToString("") { "%02x".format(it) }
     }
 }

@@ -60,32 +60,50 @@ internal suspend fun prepareDlnaDelivery(
             null
         }
 
-    return when (contentType) {
-        "application/x-mpegURL" -> {
-            val relayed = origin.publish(
-                CastOriginKind.HLS,
-                request.url,
-                request.manifestHeaders,
-                request.segmentHeaders,
-                request.clearKeys,
-                request.sampleAesKiv,
+    suspend fun prepareHlsOrInspect(): DlnaPreparation {
+        val relayed = origin.publish(
+            CastOriginKind.HLS,
+            request.url,
+            request.manifestHeaders,
+            request.segmentHeaders,
+            request.clearKeys,
+            request.sampleAesKiv,
+        )
+        if (relayed != null) {
+            val inspection = origin.inspect(
+                kind = CastOriginKind.HLS,
+                url = request.url,
+                manifestHeaders = request.manifestHeaders,
+                segmentHeaders = request.segmentHeaders,
+                clearKeys = request.clearKeys,
+                relayedUrl = relayed,
+                sampleAesKiv = request.sampleAesKiv,
             )
-            if (relayed != null) {
-                val inspection = origin.inspect(
-                    kind = CastOriginKind.HLS,
-                    url = request.url,
-                    manifestHeaders = request.manifestHeaders,
-                    segmentHeaders = request.segmentHeaders,
-                    clearKeys = request.clearKeys,
-                    relayedUrl = relayed,
-                    sampleAesKiv = request.sampleAesKiv,
+            blockedByDrm(inspection)?.let { return it }
+            val resolvedKind = inspection.resolvedKind
+            if (resolvedKind == CastOriginKind.MPEGTS) {
+                val tsUrl = origin.publish(
+                    CastOriginKind.MPEGTS,
+                    request.url,
+                    request.manifestHeaders,
+                    request.segmentHeaders,
+                    request.clearKeys,
+                    request.sampleAesKiv,
                 )
-                blockedByDrm(inspection)?.let { return it }
-                DlnaPreparation.Ready(DlnaDelivery.Adaptive(relayed, audioOnly))
-            } else {
-                DlnaPreparation.Ready(DlnaDelivery.Adaptive(request.url, audioOnly))
+                return DlnaPreparation.Ready(DlnaDelivery.Adaptive(tsUrl ?: relayed, audioOnly))
             }
+            if (resolvedKind == CastOriginKind.BYTES) {
+                val mime = castContentTypeOrNull(request.mimeType, request.url) ?: "video/mp4"
+                val blobUrl = origin.publishBytes(request.url, request.segmentHeaders, mime)
+                return DlnaPreparation.Ready(DlnaDelivery.Progressive(blobUrl ?: request.url, mime, audioOnly))
+            }
+            return DlnaPreparation.Ready(DlnaDelivery.Adaptive(relayed, audioOnly))
         }
+        return DlnaPreparation.Ready(DlnaDelivery.Adaptive(request.url, audioOnly))
+    }
+
+    return when (contentType) {
+        "application/x-mpegURL" -> prepareHlsOrInspect()
 
         "application/dash+xml" -> {
             val relayed = origin.publish(
@@ -137,17 +155,9 @@ internal suspend fun prepareDlnaDelivery(
         else -> {
             val mime = contentType ?: DEFAULT_CAST_CONTENT_TYPE
             if (mime == DEFAULT_CAST_CONTENT_TYPE) {
-                // Neither the playlist nor the probe said what the stream is: republish it as HLS
-                // the way the Cast path guesses, so the origin can sniff and rewrite it.
-                val relayed = origin.publish(
-                    CastOriginKind.HLS,
-                    request.url,
-                    request.manifestHeaders,
-                    request.segmentHeaders,
-                    request.clearKeys,
-                    request.sampleAesKiv,
-                )
-                DlnaPreparation.Ready(DlnaDelivery.Adaptive(relayed ?: request.url, audioOnly))
+                // Neither the playlist nor the probe said what the stream is: inspect and republish
+                // as HLS or MPEG-TS so extensionless portals and encrypted streams resolve cleanly.
+                prepareHlsOrInspect()
             } else {
                 val relayed = origin.publishBytes(request.url, request.segmentHeaders, mime)
                 DlnaPreparation.Ready(DlnaDelivery.Progressive(relayed ?: request.url, mime, audioOnly))

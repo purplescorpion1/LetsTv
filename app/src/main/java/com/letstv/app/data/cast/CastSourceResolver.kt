@@ -17,6 +17,7 @@ internal class CastSourceResolver(
     data class Planned(
         val request: CastMediaRequest,
         val plan: CastSourcePlan,
+        val sourceRequest: CastMediaRequest = request,
     ) {
         val rejection: String? get() = (plan as? CastSourcePlan.Rejected)?.reason
     }
@@ -46,7 +47,7 @@ internal class CastSourceResolver(
                 }
             }
         }
-        val plan = CastSourcePlanner.plan(
+        var plan = CastSourcePlanner.plan(
             mimeType = effectiveRequest.mimeType,
             url = effectiveRequest.url,
             manifestHeaders = effectiveRequest.manifestHeaders,
@@ -57,6 +58,23 @@ internal class CastSourceResolver(
         )
         if (plan is CastSourcePlan.Rejected) {
             return Planned(effectiveRequest, plan)
+        }
+        if (plan is CastSourcePlan.Direct) {
+            val recommended = origin.recommendRelayForDirect(effectiveRequest.url, effectiveRequest.mimeType)
+            if (recommended != null) {
+                val relayedUrl = origin.publish(
+                    kind = recommended,
+                    url = effectiveRequest.url,
+                    manifestHeaders = effectiveRequest.manifestHeaders,
+                    segmentHeaders = effectiveRequest.segmentHeaders,
+                    clearKeys = effectiveRequest.clearKeys,
+                    sampleAesKiv = effectiveRequest.sampleAesKiv,
+                )
+                if (relayedUrl != null) {
+                    log("origin: direct probe recommends ${recommended.name} relay for ${effectiveRequest.url}")
+                    plan = CastSourcePlan.Relayed(relayedUrl, recommended)
+                }
+            }
         }
         if (plan is CastSourcePlan.Relayed) {
             val inspection = origin.inspect(
@@ -109,11 +127,12 @@ internal class CastSourceResolver(
             }
             log("origin: ${effectiveRequest.url} -> $finalUrl")
             return Planned(
-                relayedRequest(liveRequest, finalUrl, finalKind),
-                CastSourcePlan.Relayed(finalUrl, finalKind),
+                request = relayedRequest(liveRequest, finalUrl, finalKind),
+                plan = CastSourcePlan.Relayed(finalUrl, finalKind),
+                sourceRequest = effectiveRequest,
             )
         }
-        return Planned(effectiveRequest, plan)
+        return Planned(effectiveRequest, plan, effectiveRequest)
     }
 
     private fun relayedRequest(

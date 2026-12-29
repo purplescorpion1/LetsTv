@@ -62,6 +62,13 @@ class CastController(
          * anyway. The report is the proof that the receiver's media namespace is live.
          */
         const val READY_TIMEOUT_MS = 2_000L
+
+        /**
+         * How long a receiver may stay in LOADING / BUFFERING before playback is assumed stalled
+         * and promoted to the unified muxed MPEG-TS HLS fallback.
+         */
+        const val LOADING_STALL_TIMEOUT_MS = 10_000L
+        const val MUXED_STALL_TIMEOUT_MS = 16_000L
     }
 
     private val appContext = context.applicationContext
@@ -84,7 +91,7 @@ class CastController(
     )
 
     private val existingSession = sessionManager?.currentCastSession
-    private var pendingRequest: CastMediaRequest? = null
+    private var pendingRequest: QueuedCastLoad? = null
     private var connectedDeviceId: String? = existingSession
         ?.takeIf { it.isConnected }
         ?.castDevice
@@ -99,12 +106,20 @@ class CastController(
     private var retryRunnable: Runnable? = null
 
     /** A load waiting for the receiver's first status report. */
-    private var pendingLoad: CastMediaRequest? = null
+    private var pendingLoad: QueuedCastLoad? = null
     private var readyTimeout: Runnable? = null
+
+    /** Stall watchdog if a receiver stays stuck in LOADING / BUFFERING without playing. */
+    private var stallTimeout: Runnable? = null
+    private var stallArmedForAttempt = -1
 
     /** The request currently loaded on the receiver, plus whether playback ever started. */
     private var activeRequest: CastMediaRequest? = null
+    private var activeSourceRequest: CastMediaRequest? = null
     private var hasConfirmedPlayback = false
+
+    /** URLs where direct loading already failed on this session run; skip repeating load #1. */
+    private val directFailedUrls = java.util.Collections.synchronizedSet(LinkedHashSet<String>())
 
     private val _state = MutableStateFlow(
         CastUiState(
@@ -156,6 +171,7 @@ class CastController(
             val playing = playerState == MediaStatus.PLAYER_STATE_PLAYING
             if (playing) {
                 hasConfirmedPlayback = true
+                cancelStallTimeout()
             }
             Log.i(
                 TAG,
@@ -168,20 +184,29 @@ class CastController(
                 // The receiver reported its first status: it is settled now, so the load goes out.
                 pendingLoad = null
                 cancelReadyTimeout()
-                sendLoad(client, queued)
+                sendLoad(client, queued.request, queued.sourceRequest)
                 return
+            }
+            val current = activeRequest
+            val currentSource = activeSourceRequest ?: current
+            if (!hasConfirmedPlayback && current != null && currentSource != null &&
+                (playerState == MediaStatus.PLAYER_STATE_LOADING ||
+                    playerState == MediaStatus.PLAYER_STATE_BUFFERING)
+            ) {
+                armStallTimeout(client, current, currentSource)
             }
             if (playerState == MediaStatus.PLAYER_STATE_IDLE &&
                 status?.idleReason == MediaStatus.IDLE_REASON_ERROR
             ) {
-                val current = activeRequest
-                if (current != null && !isRelayed(current) && !hasConfirmedPlayback &&
-                    loadAttempt <= RETRY_DELAYS_MS.size
+                cancelStallTimeout()
+                if (current != null && currentSource != null && !hasConfirmedPlayback &&
+                    loadAttempt <= RETRY_DELAYS_MS.size + 1
                 ) {
-                    val relayed = originVariant(current)
-                    if (relayed.url != current.url) {
-                        Log.i(TAG, "direct stream errored on receiver; retrying through origin")
-                        sendLoad(client, relayed)
+                    if (!isRelayed(current)) directFailedUrls.add(current.url)
+                    val fallback = nextFallbackRequest(current, currentSource)
+                    if (fallback != null && fallback.url != current.url) {
+                        Log.i(TAG, "stream errored on receiver; retrying through ${fallback.url}")
+                        sendLoad(client, fallback, currentSource)
                         return
                     }
                 }
@@ -273,7 +298,7 @@ class CastController(
 
                 else -> {
                     _state.update { it.copy(connectedDeviceName = name, connectingDeviceName = null) }
-                    loadOnClient(client, request)
+                    loadOnClient(client, request.request, request.sourceRequest)
                 }
             }
             refreshRoutes()
@@ -284,6 +309,7 @@ class CastController(
             pendingLoad = null
             cancelRetry()
             cancelReadyTimeout()
+            cancelStallTimeout()
             CastVolumeGuard.castActive =
                 sessionManager?.currentCastSession?.isConnected == true
             Log.w(TAG, "session start failed: error=$errorCode")
@@ -307,8 +333,10 @@ class CastController(
         override fun onSessionEnded(session: CastSession, errorCode: Int) {
             cancelRetry()
             cancelReadyTimeout()
+            cancelStallTimeout()
             pendingLoad = null
             activeRequest = null
+            activeSourceRequest = null
             hasConfirmedPlayback = false
             // A DLNA cast may already be starting on this same origin when the Cast session ends
             // after a protocol switch; only shut the origin down when no DLNA session needs it.
@@ -470,7 +498,7 @@ class CastController(
                     return@launch
                 }
                 sessionManager.currentCastSession?.remoteMediaClient?.let { client ->
-                    loadOnClient(client, planned.request)
+                    loadOnClient(client, planned.request, planned.sourceRequest)
                 }
             }
             return
@@ -487,7 +515,7 @@ class CastController(
                 }
                 return@launch
             }
-            startSession(route, planned.request)
+            startSession(route, planned.request, planned.sourceRequest)
         }
     }
 
@@ -502,7 +530,14 @@ class CastController(
      */
     private suspend fun planRequest(request: CastMediaRequest): PlannedRequest {
         val planned = sourceResolver.plan(request)
-        return PlannedRequest(planned.request, planned.plan)
+        if (planned.plan is CastSourcePlan.Direct && directFailedUrls.contains(planned.request.url)) {
+            val relayed = originVariant(planned.sourceRequest)
+            if (relayed.url != planned.request.url) {
+                Log.i(TAG, "skipping known failing direct URL; using origin ${relayed.url}")
+                return PlannedRequest(relayed, CastSourcePlan.Relayed(relayed.url, CastOriginKind.HLS), planned.sourceRequest)
+            }
+        }
+        return PlannedRequest(planned.request, planned.plan, planned.sourceRequest)
     }
 
     /**
@@ -515,9 +550,11 @@ class CastController(
             pendingRequest = null
             pendingLoad = null
             activeRequest = null
+            activeSourceRequest = null
             hasConfirmedPlayback = false
             cancelRetry()
             cancelReadyTimeout()
+            cancelStallTimeout()
             guardCast { sessionManager?.endCurrentSession(true) }
             _state.update {
                 it.copy(connectedDeviceName = null, connectingDeviceName = null, playing = false)
@@ -530,14 +567,24 @@ class CastController(
     private data class PlannedRequest(
         val request: CastMediaRequest,
         val plan: CastSourcePlan,
+        val sourceRequest: CastMediaRequest = request,
     ) {
         val rejection: String? get() = (plan as? CastSourcePlan.Rejected)?.reason
     }
 
+    private data class QueuedCastLoad(
+        val request: CastMediaRequest,
+        val sourceRequest: CastMediaRequest,
+    )
+
     /** Selects the route with [request] queued for the load that follows the session start. */
-    private fun startSession(route: MediaRouter.RouteInfo, request: CastMediaRequest) {
+    private fun startSession(
+        route: MediaRouter.RouteInfo,
+        request: CastMediaRequest,
+        sourceRequest: CastMediaRequest,
+    ) {
         cancelRetry()
-        pendingRequest = request
+        pendingRequest = QueuedCastLoad(request, sourceRequest)
         guardCast {
             mediaRouter.selectRoute(route)
         }.onFailure { failure ->
@@ -577,14 +624,16 @@ class CastController(
                     _state.update { it.copy(error = rejection) }
                     return@launch
                 }
-                loadOnClient(client, planned.request)
+                loadOnClient(client, planned.request, planned.sourceRequest)
             }
             return
         }
         if (pendingRequest != null) {
             scope.launch {
                 val planned = planRequest(request)
-                if (planned.rejection == null) pendingRequest = planned.request
+                if (planned.rejection == null) {
+                    pendingRequest = QueuedCastLoad(planned.request, planned.sourceRequest)
+                }
             }
         }
     }
@@ -599,9 +648,11 @@ class CastController(
         pendingRequest = null
         pendingLoad = null
         activeRequest = null
+        activeSourceRequest = null
         hasConfirmedPlayback = false
         cancelRetry()
         cancelReadyTimeout()
+        cancelStallTimeout()
         val manager = sessionManager
         _state.update { it.copy(connectingDeviceName = null, error = null, playing = false) }
         if (manager == null || !castWasActive) {
@@ -680,16 +731,21 @@ class CastController(
      * the load that was on its way. The status report is the proof that the receiver's media
      * namespace is live, so the load goes out after it instead of racing it.
      */
-    private fun loadOnClient(client: RemoteMediaClient, request: CastMediaRequest) {
+    private fun loadOnClient(
+        client: RemoteMediaClient,
+        request: CastMediaRequest,
+        sourceRequest: CastMediaRequest = request,
+    ) {
         attachMediaCallback(client)
         cancelRetry()
         cancelReadyTimeout()
+        cancelStallTimeout()
         loadAttempt = 0
         hasConfirmedPlayback = false
-        pendingLoad = request
+        pendingLoad = QueuedCastLoad(request, sourceRequest)
         if (client.mediaStatus != null) {
             pendingLoad = null
-            sendLoad(client, request)
+            sendLoad(client, request, sourceRequest)
             return
         }
         val timeout = Runnable {
@@ -698,7 +754,7 @@ class CastController(
             readyTimeout = null
             if (queued != null) {
                 Log.i(TAG, "receiver stayed quiet; sending the load anyway")
-                sendLoad(client, queued)
+                sendLoad(client, queued.request, queued.sourceRequest)
             }
         }
         readyTimeout = timeout
@@ -710,9 +766,15 @@ class CastController(
      * 2001 (`INVALID_REQUEST`) and no message, so the status code is the only signal the phone
      * gets; it is logged and surfaced instead of being dropped.
      */
-    private fun sendLoad(client: RemoteMediaClient, request: CastMediaRequest) {
+    private fun sendLoad(
+        client: RemoteMediaClient,
+        request: CastMediaRequest,
+        sourceRequest: CastMediaRequest = request,
+    ) {
+        cancelStallTimeout()
         loadAttempt += 1
         activeRequest = request
+        activeSourceRequest = sourceRequest
         val loadRequest = MediaLoadRequestData.Builder()
             .setMediaInfo(buildCastMediaInfo(request))
             .setAutoplay(true)
@@ -738,8 +800,11 @@ class CastController(
             Log.i(TAG, "load #$loadAttempt result statusCode=$code message=$message")
             if (code == 0) {
                 _state.update { it.copy(error = null) }
+                if (!hasConfirmedPlayback) {
+                    armStallTimeout(client, request, sourceRequest)
+                }
             } else {
-                onLoadRejected(client, request, code, message)
+                onLoadRejected(client, request, sourceRequest, code, message)
             }
         }
     }
@@ -753,9 +818,11 @@ class CastController(
     private fun onLoadRejected(
         client: RemoteMediaClient,
         request: CastMediaRequest,
+        sourceRequest: CastMediaRequest,
         code: Int,
         message: String?,
     ) {
+        if (!isRelayed(request)) directFailedUrls.add(request.url)
         val retryIndex = loadAttempt - 1
         if (retryIndex < RETRY_DELAYS_MS.size) {
             val delay = RETRY_DELAYS_MS[retryIndex]
@@ -763,12 +830,11 @@ class CastController(
             _state.update {
                 it.copy(error = "The cast device refused the channel (error $code). Retrying…")
             }
-            // The second attempt goes through the phone's origin when the first one went straight
-            // to the broadcaster: the receiver may not have been able to fetch the stream at all.
-            val next = originVariant(request)
+            // Promote direct -> origin relay -> muxed MPEG-TS HLS fallback across retries.
+            val next = nextFallbackRequest(request, sourceRequest) ?: request
             val retry = Runnable {
                 if (callbackClient === client) {
-                    sendLoad(client, next)
+                    sendLoad(client, next, sourceRequest)
                 } else {
                     Log.w(TAG, "retry skipped: the cast session changed")
                 }
@@ -787,9 +853,64 @@ class CastController(
         }
     }
 
+    private fun armStallTimeout(
+        client: RemoteMediaClient,
+        request: CastMediaRequest,
+        sourceRequest: CastMediaRequest,
+    ) {
+        val attempt = loadAttempt
+        if (stallArmedForAttempt == attempt && stallTimeout != null) return
+        cancelStallTimeout()
+        stallArmedForAttempt = attempt
+        val delayMs = if (isMuxed(request)) MUXED_STALL_TIMEOUT_MS else LOADING_STALL_TIMEOUT_MS
+        val watchdog = Runnable {
+            stallTimeout = null
+            if (callbackClient !== client || hasConfirmedPlayback || activeRequest !== request) {
+                return@Runnable
+            }
+            if (!isMuxed(request)) {
+                val fallback = muxedVariant(sourceRequest)
+                if (fallback != null && fallback.url != request.url) {
+                    Log.i(
+                        TAG,
+                        "receiver stalled before playback on ${request.url}; switching to muxed fallback ${fallback.url}",
+                    )
+                    sendLoad(client, fallback, sourceRequest)
+                    return@Runnable
+                }
+            }
+            Log.w(TAG, "receiver stayed stalled on ${request.url}; giving up")
+            _state.update {
+                it.copy(playing = false, error = "The cast device didn't start playing this channel")
+            }
+        }
+        stallTimeout = watchdog
+        mainHandler.postDelayed(watchdog, delayMs)
+    }
+
     private fun isRelayed(request: CastMediaRequest): Boolean {
         val base = origin.baseUrl ?: return false
         return request.url.startsWith(base)
+    }
+
+    private fun isMuxed(request: CastMediaRequest): Boolean {
+        val base = origin.baseUrl ?: return false
+        return request.url.startsWith("$base/mux/")
+    }
+
+    private fun nextFallbackRequest(
+        current: CastMediaRequest,
+        sourceRequest: CastMediaRequest,
+    ): CastMediaRequest? {
+        if (!isRelayed(current)) {
+            val relayed = originVariant(sourceRequest)
+            if (relayed.url != current.url) return relayed
+        }
+        if (!isMuxed(current)) {
+            val muxed = muxedVariant(sourceRequest)
+            if (muxed != null && muxed.url != current.url) return muxed
+        }
+        return null
     }
 
     private fun relayedRequest(
@@ -841,6 +962,32 @@ class CastController(
         return request
     }
 
+    /**
+     * Republishes an adaptive stream through the app's unified MPEG-TS remuxer (`/mux/<id>.m3u8`),
+     * giving legacy/budget Web receivers one clean single-program HLS v3 stream with no fMP4,
+     * separate audio renditions, ClearKey/SAMPLE-AES tags, or SSAI discontinuities.
+     */
+    private fun muxedVariant(sourceRequest: CastMediaRequest): CastMediaRequest? {
+        if (!origin.start()) return null
+        val detected = castContentTypeOrNull(sourceRequest.mimeType, sourceRequest.url)
+        val path = sourceRequest.url.substringBefore('?').substringBefore('#').lowercase()
+        val kind = when {
+            detected == "application/dash+xml" || path.endsWith(".mpd") -> CastOriginKind.DASH
+            detected == null || detected == DEFAULT_CAST_CONTENT_TYPE ||
+                path.endsWith(".m3u8") || path.endsWith(".m3u") -> CastOriginKind.HLS
+            else -> return null
+        }
+        val muxUrl = origin.publishMuxed(
+            kind = kind,
+            url = sourceRequest.url,
+            manifestHeaders = sourceRequest.manifestHeaders,
+            segmentHeaders = sourceRequest.segmentHeaders,
+            clearKeys = sourceRequest.clearKeys,
+            sampleAesKiv = sourceRequest.sampleAesKiv,
+        ) ?: return null
+        return relayedRequest(sourceRequest, muxUrl, CastOriginKind.HLS).copy(live = true)
+    }
+
     private fun attachMediaCallback(client: RemoteMediaClient) {
         if (callbackClient === client) return
         callbackClient?.unregisterCallback(mediaCallback)
@@ -856,6 +1003,12 @@ class CastController(
     private fun cancelReadyTimeout() {
         readyTimeout?.let(mainHandler::removeCallbacks)
         readyTimeout = null
+    }
+
+    private fun cancelStallTimeout() {
+        stallTimeout?.let(mainHandler::removeCallbacks)
+        stallTimeout = null
+        stallArmedForAttempt = -1
     }
 
     private fun deviceName(session: CastSession): String =

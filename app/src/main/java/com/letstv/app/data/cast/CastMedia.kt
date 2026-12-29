@@ -189,10 +189,22 @@ fun detectProgressiveCastContentType(contentType: String?, prefix: ByteArray): S
             ?.let { return it }
     }
     if (prefix.size >= 8 &&
-        prefix[4] == 'f'.code.toByte() &&
-        prefix[5] == 't'.code.toByte() &&
-        prefix[6] == 'y'.code.toByte() &&
-        prefix[7] == 'p'.code.toByte()
+        ((prefix[4] == 'f'.code.toByte() &&
+            prefix[5] == 't'.code.toByte() &&
+            prefix[6] == 'y'.code.toByte() &&
+            prefix[7] == 'p'.code.toByte()) ||
+            (prefix[4] == 's'.code.toByte() &&
+                prefix[5] == 't'.code.toByte() &&
+                prefix[6] == 'y'.code.toByte() &&
+                prefix[7] == 'p'.code.toByte()) ||
+            (prefix[4] == 's'.code.toByte() &&
+                prefix[5] == 'i'.code.toByte() &&
+                prefix[6] == 'd'.code.toByte() &&
+                prefix[7] == 'x'.code.toByte()) ||
+            (prefix[4] == 'm'.code.toByte() &&
+                prefix[5] == 'o'.code.toByte() &&
+                prefix[6] == 'o'.code.toByte() &&
+                prefix[7] == 'f'.code.toByte()))
     ) {
         return "video/mp4"
     }
@@ -203,6 +215,14 @@ fun detectProgressiveCastContentType(contentType: String?, prefix: ByteArray): S
         prefix[3] == 0xA3.toByte()
     ) {
         return "video/webm"
+    }
+    // ADTS AAC frames (including optional leading ID3v2 header).
+    val adtsOffset = com.letstv.app.data.player.SampleAesAdtsDecryptor.skipId3(prefix, 0)
+    if (adtsOffset + 1 < prefix.size &&
+        (prefix[adtsOffset].toInt() and 0xFF) == 0xFF &&
+        (prefix[adtsOffset + 1].toInt() and 0xF6) == 0xF0
+    ) {
+        return "audio/aac"
     }
     // MPEG-TS packets are 188 bytes starting with sync byte 0x47. Check both aligned byte 0 and
     // a 3-packet sync scan in case the response joined mid-packet or had leading padding.

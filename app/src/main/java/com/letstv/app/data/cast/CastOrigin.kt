@@ -111,11 +111,30 @@ class CastOrigin(
         val base = baseUrl ?: return null
         val source = CastOriginServer.Source(url, manifestHeaders, segmentHeaders, clearKeys, sampleAesKiv)
         return when (kind) {
-            CastOriginKind.DASH -> "$base/dash/${instance.registerDash(source)}"
-            CastOriginKind.HLS -> "$base/hls/${instance.registerHls(source)}"
-            CastOriginKind.MPEGTS -> "$base/ts/${instance.registerTs(source)}"
+            CastOriginKind.DASH -> "$base/dash/${instance.registerDash(source)}.m3u8"
+            CastOriginKind.HLS -> "$base/hls/${instance.registerHls(source)}.m3u8"
+            CastOriginKind.MPEGTS -> "$base/ts/${instance.registerTs(source)}.m3u8"
             CastOriginKind.BYTES -> "$base/blob/${instance.registerBlob(url, segmentHeaders)}"
         }
+    }
+
+    /**
+     * Publishes an adaptive stream through the app's unified MPEG-TS remuxer ([MuxedHlsSession]) as
+     * a single-program HLS v3 playlist of keyframe-aligned `.ts` slices. Used as a compatibility
+     * fallback when a receiver stalls on fMP4, split-audio renditions, or SSAI discontinuities.
+     */
+    fun publishMuxed(
+        kind: CastOriginKind,
+        url: String,
+        manifestHeaders: Map<String, String>,
+        segmentHeaders: Map<String, String>,
+        clearKeys: List<ClearKey> = emptyList(),
+        sampleAesKiv: ByteArray? = null,
+    ): String? {
+        val instance = server ?: return null
+        val base = baseUrl ?: return null
+        val source = CastOriginServer.Source(url, manifestHeaders, segmentHeaders, clearKeys, sampleAesKiv)
+        return "$base/mux/${instance.registerMuxed(kind, source)}.m3u8"
     }
 
     /**
@@ -142,8 +161,74 @@ class CastOrigin(
     fun publishDlnaTs(source: DlnaRelaySource, contentType: String): String? {
         val instance = server ?: return null
         val base = baseUrl ?: return null
-        return "$base/dlna/ts/${instance.registerDlnaRelay(DlnaRelaySpec(source, contentType))}"
+        return "$base/dlna/ts/${instance.registerDlnaRelay(DlnaRelaySpec(source, contentType))}.ts"
     }
+
+    /** Whether a DLNA progressive-TS relay died early with a socket or upstream error. */
+    fun isDlnaRelayFailed(url: String): Boolean {
+        val instance = server ?: return false
+        val id = url.substringAfter("/dlna/ts/", "")
+            .substringBefore('?')
+            .substringBefore('.')
+            .takeIf { it.isNotBlank() }
+            ?: return false
+        return instance.isDlnaRelayFailed(id)
+    }
+
+    /**
+     * Checks whether a headerless URL that [CastSourcePlanner] planned as `Direct` needs the phone
+     * origin anyway — for example because it redirects across hosts, lacks receiver-readable CORS
+     * headers (`Access-Control-Allow-Origin`), or serves extensionless raw MPEG-TS.
+     *
+     * Returns `null` when probing was inconclusive or the URL can be fetched directly.
+     */
+    suspend fun recommendRelayForDirect(url: String, mimeType: String?): CastOriginKind? =
+        withContext(Dispatchers.IO) {
+            val request = try {
+                Request.Builder().url(url).get().build()
+            } catch (_: Exception) {
+                return@withContext null
+            }
+            try {
+                val probeClient = client.newBuilder()
+                    .callTimeout(4, java.util.concurrent.TimeUnit.SECONDS)
+                    .build()
+                probeClient.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) return@withContext null
+                    val ct = response.header("Content-Type")
+                    val acao = response.header("Access-Control-Allow-Origin")?.trim()
+                    val redirectedHost = !response.request.url.host.equals(request.url.host, ignoreCase = true)
+                    val lacksWildcardCors = acao != "*" && (acao.isNullOrBlank() || redirectedHost)
+                    val prefixBuf = ByteArray(1024)
+                    var prefixLen = 0
+                    val source = response.body?.source()
+                    if (source != null) {
+                        while (prefixLen < prefixBuf.size) {
+                            val read = source.read(prefixBuf, prefixLen, prefixBuf.size - prefixLen)
+                            if (read <= 0) break
+                            prefixLen += read
+                        }
+                    }
+                    val prefix = if (prefixLen > 0) prefixBuf.copyOf(prefixLen) else ByteArray(0)
+                    val progressive = detectProgressiveCastContentType(ct, prefix)
+                    if (progressive == "video/mp2t") {
+                        return@withContext CastOriginKind.MPEGTS
+                    }
+                    val text = prefix.toString(Charsets.UTF_8).trimStart('\uFEFF', '\u0000', ' ', '\t', '\r', '\n')
+                    val isPlaylist = text.startsWith("#EXTM3U", ignoreCase = true) ||
+                        castContentTypeOrNull(mimeType, url) == "application/x-mpegURL"
+                    if (isPlaylist && (redirectedHost || lacksWildcardCors)) {
+                        return@withContext CastOriginKind.HLS
+                    }
+                    if (progressive != null && lacksWildcardCors) {
+                        return@withContext CastOriginKind.BYTES
+                    }
+                    null
+                }
+            } catch (_: Exception) {
+                null
+            }
+        }
 
     suspend fun resolveClearKeys(
         kind: CastOriginKind,
@@ -250,7 +335,10 @@ class CastOrigin(
     }
 
     private suspend fun inspectTs(relayedUrl: String?): CastOriginInspection {
-        val id = relayedUrl?.substringAfter("/ts/")?.substringBefore('/')?.takeIf { it.isNotBlank() }
+        val id = relayedUrl?.substringAfter("/ts/")
+            ?.substringBefore('/')
+            ?.substringBefore('.')
+            ?.takeIf { it.isNotBlank() }
             ?: return CastOriginInspection(false, null, true)
         val session = server?.tsSession(id) ?: return CastOriginInspection(false, null, true)
         var status = session.awaitInitialStatus()
