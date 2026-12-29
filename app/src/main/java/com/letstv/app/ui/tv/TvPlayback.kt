@@ -61,6 +61,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import com.letstv.app.data.model.Channel
 import com.letstv.app.data.model.Program
+import com.letstv.app.data.local.PlayerPreferences
 import com.letstv.app.data.player.AudioTrackOption
 import com.letstv.app.data.player.ChannelPlayback
 import com.letstv.app.data.player.PlaybackTrackController
@@ -178,51 +179,7 @@ class TvPlaybackController(private val context: Context) {
                 )
                 ensureActive()
                 val playback = created
-                playback.player.addListener(object : Player.Listener {
-                    override fun onPlaybackStateChanged(playbackState: Int) {
-                        if (session === playback) {
-                            buffering = playbackState == Player.STATE_BUFFERING
-                            if (playbackState == Player.STATE_READY) refreshFormats(playback)
-                        }
-                    }
-
-                    override fun onTracksChanged(tracks: Tracks) {
-                        if (session !== playback) return
-                        val parsed = PlaybackTrackReader.read(tracks)
-                        availableTracks = parsed
-                        refreshFormats(playback)
-                        val chosenQuality = selectedVideoQualityKey
-                        if (chosenQuality != null &&
-                            parsed.videoOptions.none { it.key == chosenQuality }
-                        ) {
-                            selectedVideoQualityKey = null
-                            PlaybackTrackController(playback.player).selectMaxVideoQuality()
-                        }
-                        if (subtitlesEnabled && !subtitlePreferenceApplied) {
-                            val preferred = parsed.preferredSubtitle(
-                                language = preferences.preferredSubtitleLanguage,
-                                label = preferences.preferredSubtitleLabel,
-                            )
-                            if (preferred != null) {
-                                subtitlePreferenceApplied = true
-                                PlaybackTrackController(playback.player).selectSubtitle(preferred)
-                            }
-                        }
-                    }
-
-                    override fun onVideoSizeChanged(size: VideoSize) {
-                        if (session !== playback) return
-                        videoSize = size
-                        refreshFormats(playback)
-                    }
-
-                    override fun onPlayerError(e: PlaybackException) {
-                        if (session === playback) {
-                            buffering = false
-                            error = PlaybackErrorFormatter.describe(e)
-                        }
-                    }
-                })
+                installListener(playback, preferences)
                 session = playback
                 loading = false
                 buffering = true
@@ -245,6 +202,110 @@ class TvPlaybackController(private val context: Context) {
         videoFormat = player.videoFormat
         audioFormat = player.audioFormat
         if (player.videoSize != VideoSize.UNKNOWN) videoSize = player.videoSize
+    }
+
+    /** Attaches the state-sync listener; every callback ignores players this controller no longer owns. */
+    private fun installListener(playback: ChannelPlayback, preferences: PlayerPreferences) {
+        playback.player.addListener(object : Player.Listener {
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (session === playback) {
+                    buffering = playbackState == Player.STATE_BUFFERING
+                    if (playbackState == Player.STATE_READY) refreshFormats(playback)
+                }
+            }
+
+            override fun onTracksChanged(tracks: Tracks) {
+                if (session !== playback) return
+                val parsed = PlaybackTrackReader.read(tracks)
+                availableTracks = parsed
+                refreshFormats(playback)
+                val chosenQuality = selectedVideoQualityKey
+                if (chosenQuality != null &&
+                    parsed.videoOptions.none { it.key == chosenQuality }
+                ) {
+                    selectedVideoQualityKey = null
+                    PlaybackTrackController(playback.player).selectMaxVideoQuality()
+                }
+                if (subtitlesEnabled && !subtitlePreferenceApplied) {
+                    val preferred = parsed.preferredSubtitle(
+                        language = preferences.preferredSubtitleLanguage,
+                        label = preferences.preferredSubtitleLabel,
+                    )
+                    if (preferred != null) {
+                        subtitlePreferenceApplied = true
+                        PlaybackTrackController(playback.player).selectSubtitle(preferred)
+                    }
+                }
+            }
+
+            override fun onVideoSizeChanged(size: VideoSize) {
+                if (session !== playback) return
+                videoSize = size
+                refreshFormats(playback)
+            }
+
+            override fun onPlayerError(e: PlaybackException) {
+                if (session === playback) {
+                    buffering = false
+                    error = PlaybackErrorFormatter.describe(e)
+                }
+            }
+        })
+    }
+
+    /**
+     * Hands the running player to the multiscreen controller without releasing it. The player's
+     * existing listener stays attached but every callback is gated on [session], so it is inert
+     * while multiscreen owns the stream.
+     */
+    internal fun detachSessionForMultiscreen(): MultiDetachedStream? {
+        if (!fullscreen) return null
+        val current = session ?: return null
+        val pid = playlistId ?: return null
+        val ch = channel ?: return null
+        job?.cancel()
+        job = null
+        session = null
+        loading = false
+        buffering = false
+        error = null
+        overlay = TvPlayerOverlay.NONE
+        availableTracks = PlaybackTracks()
+        videoFormat = null
+        audioFormat = null
+        videoSize = VideoSize.UNKNOWN
+        selectedVideoQualityKey = null
+        subtitlePreferenceApplied = false
+        return MultiDetachedStream(pid, ch, current)
+    }
+
+    /** Takes a multiscreen stream back as the single fullscreen player (leaving multiscreen). */
+    internal fun adoptSession(playlistId: String, channel: Channel, playback: ChannelPlayback) {
+        job?.cancel()
+        job = null
+        releaseSession()
+        this.playlistId = playlistId
+        this.channel = channel
+        loading = false
+        buffering = playback.player.playbackState == Player.STATE_BUFFERING
+        error = null
+        overlay = TvPlayerOverlay.NONE
+        availableTracks = PlaybackTracks()
+        videoFormat = null
+        audioFormat = null
+        videoSize = VideoSize.UNKNOWN
+        selectedVideoQualityKey = null
+        subtitlePreferenceApplied = false
+        val preferences = AppModule.playerPreferences
+        subtitlesEnabled = preferences.subtitlesEnabled
+        installListener(playback, preferences)
+        session = playback
+        refreshFormats(playback)
+        val player = playback.player
+        player.volume = 1f
+        player.playWhenReady = true
+        if (player.playbackState == Player.STATE_IDLE) player.prepare()
+        recordRecent(playlistId, channel)
     }
 
     internal fun selectVideoQuality(option: VideoQualityOption?) {
@@ -335,9 +396,9 @@ class TvPlaybackController(private val context: Context) {
     }
 }
 
-/** Single AndroidView surface: no native controller chrome, used by mini and full screen players. */
+/** Single AndroidView surface: no native controller chrome, used by mini, full screen and multiscreen players. */
 @Composable
-private fun TvPlayerSurface(
+internal fun TvPlayerSurface(
     player: ExoPlayer?,
     modifier: Modifier = Modifier,
 ) {
@@ -506,6 +567,7 @@ fun TvFullscreenPlayer(
     focusRequester: FocusRequester,
     onSelectChannel: (String, Channel) -> Unit,
     onPrepareGuide: (String?) -> Unit,
+    onEnterMultiscreen: () -> Boolean,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -772,6 +834,16 @@ fun TvFullscreenPlayer(
         when (index) {
             0 -> toggleFavorite()
             1 -> {
+                if (!onEnterMultiscreen()) {
+                    Toast.makeText(
+                        context,
+                        "Wait for the channel to start",
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+            }
+
+            2 -> {
                 if (currentTracks.videoOptions.size > 1) {
                     optionSection = "video"
                     optionFocus = 0
@@ -781,7 +853,7 @@ fun TvFullscreenPlayer(
                 }
             }
 
-            2 -> {
+            3 -> {
                 if (currentTracks.audioOptions.size > 1) {
                     optionSection = "audio"
                     optionFocus = 0
@@ -791,7 +863,7 @@ fun TvFullscreenPlayer(
                 }
             }
 
-            3 -> {
+            4 -> {
                 if (currentTracks.subtitleOptions.isNotEmpty()) {
                     optionSection = "subtitle"
                     optionFocus = 0
@@ -861,7 +933,7 @@ fun TvFullscreenPlayer(
                         }
 
                         event.key == Key.DirectionRight -> {
-                            actionsFocus = (actionsFocus + 1).coerceAtMost(3)
+                            actionsFocus = (actionsFocus + 1).coerceAtMost(4)
                             true
                         }
 
@@ -873,7 +945,7 @@ fun TvFullscreenPlayer(
                         event.key == Key.DirectionDown -> true
 
                         center -> {
-                            if (repeat == 0) activateAction(actionsFocus.coerceIn(0, 3))
+                            if (repeat == 0) activateAction(actionsFocus.coerceIn(0, 4))
                             true
                         }
 
@@ -1020,7 +1092,7 @@ fun TvFullscreenPlayer(
             TvPlayerOverlay.ACTIONS -> TvPlayerActionsOverlay(
                 playback = playback,
                 now = now,
-                focusIndex = actionsFocus.coerceIn(0, 3),
+                focusIndex = actionsFocus.coerceIn(0, 4),
             )
 
             TvPlayerOverlay.OPTIONS -> TvPlayerOptionsOverlay(

@@ -30,6 +30,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Subtitles
@@ -484,22 +485,28 @@ internal fun TvPlayerActionsOverlay(
                     focused = focusIndex == 0,
                 )
                 TvPlayerActionButton(
+                    icon = Icons.Filled.GridView,
+                    label = "Multiscreen",
+                    detail = "Watch multiple channels",
+                    focused = focusIndex == 1,
+                )
+                TvPlayerActionButton(
                     icon = Icons.Filled.Videocam,
                     label = videoLine1,
                     detail = videoLine2,
-                    focused = focusIndex == 1,
+                    focused = focusIndex == 2,
                 )
                 TvPlayerActionButton(
                     icon = Icons.Filled.VolumeUp,
                     label = audioLine1,
                     detail = audioLine2,
-                    focused = focusIndex == 2,
+                    focused = focusIndex == 3,
                 )
                 TvPlayerActionButton(
                     icon = if (playback.subtitlesEnabled) Icons.Filled.Subtitles else Icons.Filled.SubtitlesOff,
                     label = subtitleLine1,
                     detail = "Subtitles",
-                    focused = focusIndex == 3,
+                    focused = focusIndex == 4,
                 )
             }
             Spacer(Modifier.height(8.dp))

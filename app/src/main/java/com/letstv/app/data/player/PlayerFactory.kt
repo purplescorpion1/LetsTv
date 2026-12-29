@@ -91,6 +91,7 @@ object PlayerFactory {
         httpClient: OkHttpClient,
         subtitlesEnabled: Boolean = false,
         preferredSubtitleLanguage: String? = null,
+        requestAudioFocus: Boolean = true,
     ): ChannelPlayback {
         val headers = mergedHeaders(channel)
         val userAgent = headers.entries
@@ -224,7 +225,9 @@ object PlayerFactory {
                         .setUsage(C.USAGE_MEDIA)
                         .build(),
                     // Request audio focus, so background music pauses instead of talking over the feed.
-                    true,
+                    // Multiscreen extra streams pass false: one focused stream owns audio and the
+                    // others are muted by volume, so two ExoPlayers never fight over focus.
+                    requestAudioFocus,
                 )
                 .setHandleAudioBecomingNoisy(true)
                 .build()

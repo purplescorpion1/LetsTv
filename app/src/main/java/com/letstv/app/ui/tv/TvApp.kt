@@ -74,6 +74,7 @@ fun TvApp() {
     val view = LocalView.current
     val scope = rememberCoroutineScope()
     val playback = remember { TvPlaybackController(context) }
+    val multiscreen = remember { TvMultiscreenController(context) }
     val guide = remember { TvGuideController() }
     val guideFocus = remember { FocusRequester() }
     val fullscreenFocus = remember { FocusRequester() }
@@ -90,6 +91,7 @@ fun TvApp() {
     var lockTarget by remember { mutableStateOf<Playlist?>(null) }
     var pendingAfterUnlock by remember { mutableStateOf<(() -> Unit)?>(null) }
     var exitArmedAt by remember { mutableLongStateOf(0L) }
+    var multiscreenExitArmedAt by remember { mutableLongStateOf(0L) }
 
     LaunchedEffect(guide.panel) {
         if (guide.panel != TvPanel.MENU) exitArmedAt = 0L
@@ -97,9 +99,17 @@ fun TvApp() {
     LaunchedEffect(screen) {
         if (screen != TvScreen.GUIDE) exitArmedAt = 0L
     }
+    LaunchedEffect(multiscreen.active, multiscreen.menuOpen, multiscreen.guideOpen) {
+        if (!multiscreen.active || multiscreen.menuOpen || multiscreen.guideOpen) {
+            multiscreenExitArmedAt = 0L
+        }
+    }
 
     DisposableEffect(Unit) {
-        onDispose { playback.dispose() }
+        onDispose {
+            multiscreen.dispose()
+            playback.dispose()
+        }
     }
 
     fun reloadPlaylists() {
@@ -196,8 +206,66 @@ fun TvApp() {
         guide.panelFocus = 0
     }
 
+    fun returnToGuideFromMultiscreen() {
+        multiscreenExitArmedAt = 0L
+        multiscreen.stopAll()
+        playback.stop()
+        screen = TvScreen.GUIDE
+        scope.launch {
+            delay(80)
+            runCatching { guideFocus.requestFocus() }
+        }
+    }
+
     fun handleBack(longPress: Boolean): Boolean {
         if (playback.fullscreen) {
+            if (multiscreen.active) {
+                if (longPress) {
+                    returnToGuideFromMultiscreen()
+                    return true
+                }
+                when {
+                    multiscreen.guideOpen -> {
+                        if (multiscreen.guideGroupPanel) {
+                            multiscreen.closeGroupPanel()
+                        } else {
+                            multiscreen.closeGuide()
+                        }
+                        multiscreenExitArmedAt = 0L
+                        return true
+                    }
+
+                    multiscreen.menuOpen -> {
+                        multiscreen.closeMenu()
+                        multiscreenExitArmedAt = 0L
+                        return true
+                    }
+
+                    else -> {
+                        val elapsed = SystemClock.uptimeMillis() - multiscreenExitArmedAt
+                        if (multiscreenExitArmedAt > 0L && elapsed <= 2_000L) {
+                            multiscreenExitArmedAt = 0L
+                            val kept = multiscreen.takeFocusedForFullscreen()
+                            if (kept != null) {
+                                playback.adoptSession(kept.playlistId, kept.channel, kept.session)
+                                playback.fullscreen = true
+                                playback.overlay = TvPlayerOverlay.NONE
+                            } else {
+                                playback.stop()
+                                screen = TvScreen.GUIDE
+                            }
+                        } else {
+                            multiscreenExitArmedAt = SystemClock.uptimeMillis()
+                            Toast.makeText(
+                                context,
+                                "push back twice to exit multiscreen",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }
+                        return true
+                    }
+                }
+            }
             if (longPress) {
                 playback.stop()
                 screen = TvScreen.GUIDE
@@ -478,33 +546,50 @@ fun TvApp() {
         }
 
         if (playback.fullscreen) {
-            TvFullscreenPlayer(
-                playback = playback,
-                guide = guide,
-                focusRequester = fullscreenFocus,
-                onSelectChannel = { pid, channel ->
-                    if (playback.playlistId == pid && playback.channel?.id == channel.id &&
-                        playback.isActive
-                    ) {
-                        playback.overlay = TvPlayerOverlay.NONE
-                    } else {
-                        playback.fullscreen = true
-                        playback.overlay = TvPlayerOverlay.NONE
-                        playback.start(pid, channel)
-                        if (screen == TvScreen.GUIDE && guide.playlistId != pid) {
+            if (multiscreen.active) {
+                TvMultiscreenHost(
+                    multi = multiscreen,
+                    onExitToGuide = { returnToGuideFromMultiscreen() },
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                TvFullscreenPlayer(
+                    playback = playback,
+                    guide = guide,
+                    focusRequester = fullscreenFocus,
+                    onSelectChannel = { pid, channel ->
+                        if (playback.playlistId == pid && playback.channel?.id == channel.id &&
+                            playback.isActive
+                        ) {
+                            playback.overlay = TvPlayerOverlay.NONE
+                        } else {
+                            playback.fullscreen = true
+                            playback.overlay = TvPlayerOverlay.NONE
+                            playback.start(pid, channel)
+                            if (screen == TvScreen.GUIDE && guide.playlistId != pid) {
+                                guide.requestLoad(pid, Playlist.GROUP_ALL, keepFocus = false)
+                            }
+                        }
+                    },
+                    onPrepareGuide = { pid ->
+                        if (screen != TvScreen.GUIDE) screen = TvScreen.GUIDE
+                        guide.panel = TvPanel.NONE
+                        if (pid != null && pid != guide.playlistId) {
                             guide.requestLoad(pid, Playlist.GROUP_ALL, keepFocus = false)
                         }
-                    }
-                },
-                onPrepareGuide = { pid ->
-                    if (screen != TvScreen.GUIDE) screen = TvScreen.GUIDE
-                    guide.panel = TvPanel.NONE
-                    if (pid != null && pid != guide.playlistId) {
-                        guide.requestLoad(pid, Playlist.GROUP_ALL, keepFocus = false)
-                    }
-                },
-                modifier = Modifier.fillMaxSize(),
-            )
+                    },
+                    onEnterMultiscreen = {
+                        if (multiscreen.enter(playback)) {
+                            multiscreenExitArmedAt = 0L
+                            playback.overlay = TvPlayerOverlay.NONE
+                            true
+                        } else {
+                            false
+                        }
+                    },
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
         }
 
         lockTarget?.let { playlist ->
