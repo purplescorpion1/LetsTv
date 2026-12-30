@@ -59,7 +59,7 @@ https://stream.example/channel/master.m3u8
 Recordings fetch and decrypt streams directly over HTTP/RTSP inside a foreground service (`mediaPlayback`, wake + Wi-Fi locks) without needing the player UI or screen on. Multiple channels record concurrently and automatically resume appending if restarted mid-window.
 
 - **Controls:** Long-press a channel (EPG popup → **Manual record** / **Record programme**) or a Guide programme; manage active, scheduled, and completed files under **Settings → Recording options → Show recordings** or from the ongoing notification (**Stop**).
-- **Storage & Scheduling:** Save to any SAF folder or default external app `Recordings` directory; `padBefore`/`padAfter` default to 2 min (0–10 min, 1-min steps); scheduled starts use `AlarmManager` exact alarms (re-armed on boot).
+- **Storage & Scheduling:** Save to any SAF folder or default external app `Recordings` directory; `padBefore`/`padAfter` default to 2 min (0–10 min, 1-min steps); scheduled starts use `AlarmManager` exact alarms. Exact timing needs no permission on Android 8–11, uses `SCHEDULE_EXACT_ALARM` on Android 12–12L and the auto-granted `USE_EXACT_ALARM` on Android 13+, so Android TV devices without an "Alarms & reminders" settings screen still record on time; if the system still withholds exact alarms the app falls back to a Doze-tolerant inexact alarm and the foreground recorder reconciles the persisted task list (re-armed on boot, after a permission change and whenever the app opens).
 
 | Source | Output & Notes |
 | --- | --- |

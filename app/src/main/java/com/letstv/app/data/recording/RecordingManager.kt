@@ -99,6 +99,15 @@ class RecordingManager internal constructor(
 
     fun snapshot(): List<RecordingTask> = _recordings.value
 
+    /**
+     * Re-arms the start/stop alarms for every pending task. Called when the exact-alarm permission
+     * changes (grant replaces inexact alarms with exact ones; a silent revoke deletes them, so the
+     * app re-arms on resume). Overwrites existing alarms with the same PendingIntents.
+     */
+    fun rescheduleAlarms() {
+        RecordingAlarms.scheduleAll(context, snapshot())
+    }
+
     fun task(id: String): RecordingTask? = _recordings.value.firstOrNull { it.id == id }
 
     fun scheduleProgram(playlistId: String, channel: Channel, program: Program): RecordingScheduleOutcome {

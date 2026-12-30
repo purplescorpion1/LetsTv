@@ -50,6 +50,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import com.letstv.app.BuildConfig
 import com.letstv.app.data.local.AppStorage
 import com.letstv.app.data.local.BackupPayload
@@ -59,7 +61,9 @@ import com.letstv.app.data.model.EpgSource
 import com.letstv.app.data.model.Playlist
 import com.letstv.app.data.model.RecordingStatus
 import com.letstv.app.data.model.RecordingTask
+import com.letstv.app.data.recording.ExactAlarmAccess
 import com.letstv.app.data.recording.RecordingStorage
+import com.letstv.app.data.recording.exactAlarmAccess
 import com.letstv.app.data.remote.XtreamCodes
 import com.letstv.app.di.AppModule
 import com.letstv.app.ui.components.ChannelLogo
@@ -773,8 +777,14 @@ fun TvRecordingSettingsScreen(
     var padBefore by remember { mutableStateOf(preferences.padBeforeMinutes) }
     var padAfter by remember { mutableStateOf(preferences.padAfterMinutes) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+    var alarmAccess by remember { mutableStateOf(exactAlarmAccess(context)) }
     val recordings by AppModule.recordings.recordings.collectAsState()
     val activeCount = recordings.count { it.isActive }
+
+    // Refresh the exact-alarm state when returning from system settings.
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        alarmAccess = exactAlarmAccess(context)
+    }
 
     val folderLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
@@ -859,22 +869,33 @@ fun TvRecordingSettingsScreen(
             )
 
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                TvButton(
-                    text = "Open exact alarm permission",
-                    onClick = {
-                        runCatching {
-                            context.startActivity(
-                                Intent(
-                                    AndroidSettings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
-                                    Uri.parse("package:${context.packageName}"),
-                                ),
-                            )
-                        }.onFailure { errorMessage = "Could not open the exact alarm permission screen." }
-                    },
-                    primary = false,
-                )
+                if (alarmAccess == ExactAlarmAccess.REQUESTABLE) {
+                    TvButton(
+                        text = "Open exact alarm permission",
+                        onClick = {
+                            runCatching {
+                                context.startActivity(
+                                    Intent(
+                                        AndroidSettings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
+                                        Uri.parse("package:${context.packageName}"),
+                                    ),
+                                )
+                            }.onFailure { errorMessage = "Could not open the exact alarm permission screen." }
+                        },
+                        primary = false,
+                    )
+                }
                 Text(
-                    text = "Allow exact alarms so scheduled recordings start on time while the app is closed.",
+                    text = when (alarmAccess) {
+                        ExactAlarmAccess.NOT_NEEDED ->
+                            "Exact alarms are on by default on this Android version; recordings start on time."
+                        ExactAlarmAccess.GRANTED ->
+                            "Exact alarms allowed. Recordings start on time while the app is closed."
+                        ExactAlarmAccess.REQUESTABLE ->
+                            "Allow exact alarms so scheduled recordings start on time while the app is closed."
+                        ExactAlarmAccess.UNAVAILABLE ->
+                            "This device has no Alarms & reminders setting. Recordings still run, but the system may start them a few minutes late."
+                    },
                     style = MaterialTheme.typography.labelMedium,
                     color = TvOnSurfaceVariant,
                     modifier = Modifier.weight(1f),

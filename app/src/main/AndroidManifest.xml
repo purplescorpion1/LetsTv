@@ -7,7 +7,16 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+    <!--
+      Recording alarms: Android 12/12L (API 31-32) grants SCHEDULE_EXACT_ALARM on install; Android
+      13+ uses USE_EXACT_ALARM, which is auto-granted and cannot be revoked, so Android TV devices
+      without an "Alarms & reminders" settings screen still fire recordings exactly on time.
+      Android 8-11 needs no permission for exact alarms.
+    -->
+    <uses-permission
+        android:name="android.permission.SCHEDULE_EXACT_ALARM"
+        android:maxSdkVersion="32" />
+    <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <!-- UPnP/DLNA discovery and LAN playback to DLNA televisions (SSDP + AVTransport). -->
@@ -89,6 +98,10 @@
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+            <!-- Android 12/12L: re-arm recording alarms as exact when the permission is granted. -->
+            <intent-filter>
+                <action android:name="android.app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED" />
             </intent-filter>
         </receiver>
 

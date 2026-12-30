@@ -16,6 +16,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.letstv.app.data.cast.CastVolumeGuard
+import com.letstv.app.di.AppModule
 import com.letstv.app.ui.screen.AddPlaylistScreen
 import com.letstv.app.ui.screen.EpgManagerScreen
 import com.letstv.app.ui.screen.GuideScreen
@@ -105,6 +106,14 @@ class MainActivity : ComponentActivity() {
         keyCode == KeyEvent.KEYCODE_VOLUME_UP ||
             keyCode == KeyEvent.KEYCODE_VOLUME_DOWN ||
             keyCode == KeyEvent.KEYCODE_VOLUME_MUTE
+
+    override fun onResume() {
+        super.onResume()
+        // Revoking the exact-alarm permission deletes the app's alarms without a broadcast, and a
+        // grant arrives while the app may be in the background. Re-arming here (and in
+        // RecordingBootReceiver) keeps pending recordings armed in both directions.
+        runCatching { AppModule.recordings.rescheduleAlarms() }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)

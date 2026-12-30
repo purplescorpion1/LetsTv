@@ -48,10 +48,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import com.letstv.app.data.local.RecordingPreferences
 import com.letstv.app.data.model.RecordingStatus
 import com.letstv.app.data.model.RecordingTask
+import com.letstv.app.data.recording.ExactAlarmAccess
 import com.letstv.app.data.recording.RecordingStorage
+import com.letstv.app.data.recording.exactAlarmAccess
 import com.letstv.app.di.AppModule
 import com.letstv.app.ui.components.playRecording
 import com.letstv.app.ui.theme.TvBackground
@@ -75,8 +79,15 @@ fun RecordingSettingsScreen(
     var padBefore by remember { mutableStateOf(preferences.padBeforeMinutes) }
     var padAfter by remember { mutableStateOf(preferences.padAfterMinutes) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+    var alarmAccess by remember { mutableStateOf(exactAlarmAccess(context)) }
     val recordings by AppModule.recordings.recordings.collectAsState()
     val activeCount = recordings.count { it.isActive }
+
+    // Refresh the exact-alarm row whenever the screen returns to the foreground (the user may
+    // have just toggled Alarms & reminders in system settings).
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        alarmAccess = exactAlarmAccess(context)
+    }
 
     val folderLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
@@ -169,23 +180,34 @@ fun RecordingSettingsScreen(
                 Column(Modifier.weight(1f)) {
                     Text("Exact alarms", style = MaterialTheme.typography.bodyMedium)
                     Text(
-                        "Allow exact alarms so scheduled recordings start on time while the app is closed.",
+                        when (alarmAccess) {
+                            ExactAlarmAccess.NOT_NEEDED ->
+                                "This Android version starts scheduled recordings on time without a permission."
+                            ExactAlarmAccess.GRANTED ->
+                                "Allowed. Scheduled recordings start on time while the app is closed."
+                            ExactAlarmAccess.REQUESTABLE ->
+                                "Allow exact alarms so scheduled recordings start on time while the app is closed."
+                            ExactAlarmAccess.UNAVAILABLE ->
+                                "This device has no Alarms & reminders setting. Scheduled recordings still run, but the system may start them a few minutes late."
+                        },
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                TextButton(
-                    onClick = {
-                        runCatching {
-                            context.startActivity(
-                                Intent(
-                                    AndroidSettings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
-                                    Uri.parse("package:${context.packageName}"),
-                                ),
-                            )
-                        }.onFailure { errorMessage = "Could not open the exact alarm permission screen." }
-                    },
-                ) { Text("Open") }
+                if (alarmAccess == ExactAlarmAccess.REQUESTABLE) {
+                    TextButton(
+                        onClick = {
+                            runCatching {
+                                context.startActivity(
+                                    Intent(
+                                        AndroidSettings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
+                                        Uri.parse("package:${context.packageName}"),
+                                    ),
+                                )
+                            }.onFailure { errorMessage = "Could not open the exact alarm permission screen." }
+                        },
+                    ) { Text("Open") }
+                }
             }
 
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
