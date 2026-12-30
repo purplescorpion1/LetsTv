@@ -320,10 +320,19 @@ fun TvApp() {
                 } else {
                     editorPlaylist = null
                     screen = TvScreen.GUIDE
+                    guide.invalidatePanelEntries()
                     guide.panel = TvPanel.PLAYLIST_SETTINGS
                     guide.panelFocus = 0
                     val pid = guide.playlistId ?: playlists.firstOrNull()?.id
-                    if (guide.playlistId == null && pid != null) openPlaylist(pid)
+                    if (pid != null) {
+                        if (guide.playlistId == null) {
+                            openPlaylist(pid)
+                        } else {
+                            // A preference edited in Modify playlist persists immediately
+                            // (logo source), so reload the guide even when leaving via Back.
+                            guide.requestLoad(pid, guide.groupKey, keepFocus = true)
+                        }
+                    }
                 }
                 return true
             }
@@ -367,6 +376,14 @@ fun TvApp() {
                 }
                 if (guide.manualRecordChannel != null) {
                     guide.manualRecordChannel = null
+                    return true
+                }
+                if (guide.playlistOrderDialog) {
+                    guide.playlistOrderDialog = false
+                    return true
+                }
+                if (guide.reorderPlaylistId != null) {
+                    guide.cancelPlaylistReorder()
                     return true
                 }
                 when (guide.panel) {

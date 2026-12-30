@@ -6,6 +6,46 @@ enum class PlaylistOrder {
     AS_PLAYLIST,
 }
 
+/** Which logo source a playlist prefers; the other source is the automatic fallback. */
+enum class LogoPreference {
+    PLAYLIST,
+    EPG,
+}
+
+/** Global ordering of the playlist library (Android TV Playlist settings → Playlist Order). */
+enum class PlaylistLibraryOrder {
+    ALPHABETICAL,
+    MANUAL,
+}
+
+/**
+ * Applies the persisted library ordering to the stored playlists:
+ *  - [PlaylistLibraryOrder.ALPHABETICAL]: name A→Z (case-insensitive), then creation time and id;
+ *  - [PlaylistLibraryOrder.MANUAL]: follow [manualOrder]; playlists missing from that list keep
+ *    their creation order and land at the bottom, so new playlists append below existing ones.
+ */
+fun orderPlaylists(
+    stored: List<Playlist>,
+    mode: PlaylistLibraryOrder,
+    manualOrder: List<String>,
+): List<Playlist> = when (mode) {
+    PlaylistLibraryOrder.ALPHABETICAL -> stored.sortedWith(
+        compareBy<Playlist> { it.name.lowercase() }
+            .thenBy { it.createdAt }
+            .thenBy { it.id },
+    )
+
+    PlaylistLibraryOrder.MANUAL -> {
+        val position = HashMap<String, Int>(manualOrder.size)
+        manualOrder.forEachIndexed { index, id -> if (id !in position) position[id] = index }
+        stored.sortedWith(
+            compareBy<Playlist> { position[it.id] ?: Int.MAX_VALUE }
+                .thenBy { it.createdAt }
+                .thenBy { it.id },
+        )
+    }
+}
+
 /**
  * Where the channel list comes from: a static M3U/M3U8 source, an Xtream Codes account, or a
  * Stalker / Ministra portal authenticated by MAC address.
@@ -76,6 +116,11 @@ data class Playlist(
      * Playlist settings → Hide/unhide groups). Stored on the playlist so refreshes keep them.
      */
     val hiddenGroups: Set<String> = emptySet(),
+    /**
+     * Preferred channel-logo source (Playlist settings → Prefer Logos From). The other source is
+     * used automatically when the preferred logo is missing or fails to load.
+     */
+    val logoPreference: LogoPreference = LogoPreference.PLAYLIST,
 ) {
     val isPasswordProtected: Boolean get() = !passwordHash.isNullOrBlank()
     val isXtream: Boolean get() = kind == PlaylistKind.XTREAM

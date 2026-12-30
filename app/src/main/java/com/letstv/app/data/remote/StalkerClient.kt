@@ -3,11 +3,19 @@ package com.letstv.app.data.remote
 import com.letstv.app.data.model.Channel
 import com.letstv.app.data.model.Playlist
 import com.letstv.app.data.model.Program
+import java.io.InputStream
+import java.io.InputStreamReader
+import java.io.StringReader
+import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 /**
  * Network side of a Stalker / Ministra portal. The transport stays [PlaylistLoader] (same timeouts,
@@ -21,9 +29,24 @@ import kotlinx.coroutines.sync.withLock
 class StalkerClient(
     private val fetch: suspend (url: String, headers: Map<String, String>) -> String,
     private val clock: () -> Long = System::currentTimeMillis,
+    /**
+     * Optional streaming transport for the bulk guide. Production uses [PlaylistLoader]'s
+     * bounded stream so a multi-megabyte `get_epg_info` body is parsed on the fly instead of
+     * being copied into a String; tests that only supply [fetch] exercise the same parser over
+     * the fetched text.
+     */
+    private val openStream: (suspend (url: String, headers: Map<String, String>) -> InputStream)? = null,
 ) {
 
-    constructor(loader: PlaylistLoader) : this({ url, headers -> loader.fetchText(url, headers) })
+    constructor(loader: PlaylistLoader) : this(
+        { url, headers -> loader.fetchText(url, headers) },
+        System::currentTimeMillis,
+        { url, headers ->
+            withContext(Dispatchers.IO) {
+                loader.openBoundedStream(url, headers, MAX_BULK_EPG_BYTES)
+            }
+        },
+    )
 
     private class Session(
         val endpoint: String,
@@ -105,53 +128,80 @@ class StalkerClient(
             throw StalkerParseException("The portal returned no channels to load a guide for.")
         }
         val guideKeys = portalChannels.associate { it.id to it.guideKey }
-        val seen = HashSet<String>()
+        // Per-channel start-time dedupe with primitive storage: portals repeat slots across pages,
+        // and a boxed Set<String> for hundreds of thousands of rows is tens of megabytes of churn.
+        val seenByChannel = HashMap<String, LongHashSet>()
         var total = 0
         var batch = ArrayList<Program>(BATCH_SIZE)
 
         fun flush() {
             if (batch.isEmpty()) return
             onBatch(batch)
-            total += batch.size
             batch = ArrayList(BATCH_SIZE)
         }
 
-        fun accept(portalChannelId: String, items: List<StalkerProgramme>) {
-            val key = guideKeys[portalChannelId] ?: return
-            items.forEach { item ->
-                // Portals happily repeat the same slot across pages; one row per start is enough.
-                if (!seen.add("$key|${item.start}")) return@forEach
-                batch.add(
-                    Program(
-                        channelId = key,
-                        epgSourceId = epgSourceId,
-                        title = item.title,
-                        description = item.description,
-                        category = item.category,
-                        start = item.start,
-                        stop = item.stop,
-                        icon = item.icon,
-                    ),
-                )
-                if (batch.size >= BATCH_SIZE) flush()
-            }
+        fun accept(portalChannelId: String, item: StalkerProgramme): Boolean {
+            val key = guideKeys[portalChannelId] ?: return false
+            if (total >= MAX_TOTAL_PROGRAMMES) return false
+            val seen = seenByChannel.getOrPut(key) { LongHashSet() }
+            if (seen.size >= MAX_SLOTS_PER_CHANNEL) return false
+            if (!seen.add(item.start)) return false
+            batch.add(
+                Program(
+                    channelId = key,
+                    epgSourceId = epgSourceId,
+                    title = item.title,
+                    description = item.description,
+                    category = item.category,
+                    start = item.start,
+                    stop = item.stop,
+                    icon = item.icon,
+                ),
+            )
+            total++
+            if (batch.size >= BATCH_SIZE) flush()
+            return true
         }
 
-        val bulk = try {
-            StalkerPortal.parseEpgMap(
-                fetch(StalkerPortal.epgInfoUrl(session.endpoint, hours), session.headers()),
-            )
+        val url = StalkerPortal.epgInfoUrl(session.endpoint, hours)
+        val headers = session.headers()
+        var bulkProduced = 0
+        var bulkError: Exception? = null
+        try {
+            val job = coroutineContext[Job]
+            val checkCancelled: () -> Unit = { job?.ensureActive() }
+            val onProgramme: (String, StalkerProgramme) -> Unit = { portalChannelId, item ->
+                if (accept(portalChannelId, item)) bulkProduced++
+            }
+            if (openStream != null) {
+                withContext(Dispatchers.IO) {
+                    openStream(url, headers).use { stream ->
+                        StalkerPortal.parseEpgStream(
+                            InputStreamReader(stream, Charsets.UTF_8),
+                            checkCancelled,
+                            onProgramme,
+                        )
+                    }
+                }
+            } else {
+                val body = fetch(url, headers)
+                StalkerPortal.parseEpgStream(StringReader(body), checkCancelled, onProgramme)
+            }
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
-            emptyMap()
+        } catch (e: Exception) {
+            // A partial bulk body is not a guide: fail the refresh so the previous guide stays.
+            if (bulkProduced > 0) throw e
+            bulkError = e
         }
 
-        if (bulk.isNotEmpty()) {
-            bulk.forEach { (portalChannelId, items) -> accept(portalChannelId, items) }
-        } else {
-            loadShortEpg(session, portalChannels, hours) { portalChannelId, items ->
-                accept(portalChannelId, items)
+        if (bulkProduced == 0) {
+            val outcome = loadShortEpg(session, portalChannels, hours) { portalChannelId, items ->
+                items.forEach { accept(portalChannelId, it) }
+            }
+            if (total == 0 && !outcome.anySuccess) {
+                throw outcome.error ?: bulkError
+                    ?: StalkerException("The portal returned no guide data.")
             }
         }
         flush()
@@ -280,42 +330,61 @@ class StalkerClient(
         channels: List<StalkerChannel>,
         hours: Int,
         onResult: (String, List<StalkerProgramme>) -> Unit,
-    ) {
+    ): ShortEpgOutcome {
         val size = (hours * 2).coerceIn(24, 240)
         var emptyChunks = 0
+        var attempts = 0
+        var anySuccess = false
+        var lastError: Exception? = null
         for (chunk in channels.take(MAX_SHORT_EPG_CHANNELS).chunked(SHORT_EPG_CONCURRENCY)) {
             val results = coroutineScope {
                 chunk.map { channel ->
                     async {
-                        channel.id to try {
-                            StalkerPortal.parseShortEpg(
+                        try {
+                            val items = StalkerPortal.parseShortEpg(
                                 fetch(
                                     StalkerPortal.shortEpgUrl(session.endpoint, channel.id, size),
                                     session.headers(),
                                 ),
                             )
+                            ShortEpgResult(channel.id, items, null)
                         } catch (e: CancellationException) {
                             throw e
-                        } catch (_: Exception) {
-                            emptyList()
+                        } catch (e: Exception) {
+                            ShortEpgResult(channel.id, emptyList(), e)
                         }
                     }
                 }.map { it.await() }
             }
             var produced = 0
-            results.forEach { (channelId, items) ->
-                if (items.isNotEmpty()) {
-                    onResult(channelId, items)
-                    produced += items.size
+            results.forEach { result ->
+                attempts++
+                if (result.error != null) lastError = result.error else anySuccess = true
+                if (result.items.isNotEmpty()) {
+                    onResult(result.channelId, result.items)
+                    produced += result.items.size
                 }
             }
             // A portal that answered the bulk route with nothing and then reports nothing for two
             // full batches of channels is not publishing a guide at all; stop there instead of
             // walking the whole channel list with one request per channel.
             emptyChunks = if (produced == 0) emptyChunks + 1 else 0
-            if (emptyChunks >= EMPTY_SHORT_EPG_CHUNKS) return
+            if (emptyChunks >= EMPTY_SHORT_EPG_CHUNKS) break
         }
+        return ShortEpgOutcome(attempts, anySuccess, lastError)
     }
+
+    private class ShortEpgResult(
+        val channelId: String,
+        val items: List<StalkerProgramme>,
+        val error: Exception?,
+    )
+
+    private class ShortEpgOutcome(
+        val attempts: Int,
+        val anySuccess: Boolean,
+        val error: Exception?,
+    )
 
     private suspend fun createLink(session: Session, cmd: String): String {
         val text = fetch(StalkerPortal.createLinkUrl(session.endpoint, cmd), session.headers())
@@ -355,5 +424,57 @@ class StalkerClient(
         private const val MAX_SHORT_EPG_CHANNELS = 400
         private const val SHORT_EPG_CONCURRENCY = 6
         private const val EMPTY_SHORT_EPG_CHUNKS = 2
+
+        /** Hard ceiling for a streamed bulk guide body; parsed incrementally, never buffered whole. */
+        const val MAX_BULK_EPG_BYTES = 128L * 1024L * 1024L
+
+        /** Safety cap on stored rows per channel (about 42 days at 30-minute slots). */
+        private const val MAX_SLOTS_PER_CHANNEL = 2048
+
+        /** Safety cap for one refresh across all channels. */
+        private const val MAX_TOTAL_PROGRAMMES = 1_500_000
+    }
+}
+
+/**
+ * Minimal open-addressing set of primitive longs; avoids boxing a start timestamp per row.
+ * [EMPTY] is a sentinel; programme starts are epoch milliseconds and never equal it.
+ */
+private class LongHashSet(initialCapacity: Int = 16) {
+    private var capacity = Integer.highestOneBit((initialCapacity * 2).coerceAtLeast(16) - 1) shl 1
+    private var keys = LongArray(capacity) { EMPTY }
+    var size = 0
+        private set
+
+    fun add(value: Long): Boolean {
+        if (value == EMPTY) return false
+        if ((size + 1) * 2 > capacity) rehash(capacity * 2)
+        var index = (value xor (value ushr 32)).toInt() and (capacity - 1)
+        while (true) {
+            val key = keys[index]
+            if (key == EMPTY) {
+                keys[index] = value
+                size++
+                return true
+            }
+            if (key == value) return false
+            index = (index + 1) and (capacity - 1)
+        }
+    }
+
+    private fun rehash(newCapacity: Int) {
+        val old = keys
+        capacity = newCapacity
+        keys = LongArray(newCapacity) { EMPTY }
+        for (value in old) {
+            if (value == EMPTY) continue
+            var index = (value xor (value ushr 32)).toInt() and (newCapacity - 1)
+            while (keys[index] != EMPTY) index = (index + 1) and (newCapacity - 1)
+            keys[index] = value
+        }
+    }
+
+    private companion object {
+        const val EMPTY = Long.MIN_VALUE
     }
 }

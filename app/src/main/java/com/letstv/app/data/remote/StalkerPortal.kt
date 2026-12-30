@@ -1,6 +1,8 @@
 package com.letstv.app.data.remote
 
 import java.io.IOException
+import java.io.Reader
+import java.io.StringReader
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.security.MessageDigest
@@ -341,30 +343,26 @@ object StalkerPortal {
         return url.takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) }
     }
 
-    /** Bulk guide: `get_epg_info` keys its programmes by portal channel id. */
-    fun parseEpgMap(text: String): Map<String, List<StalkerProgramme>> {
-        val root = runCatching { rootObject(text, "guide") }.getOrNull() ?: return emptyMap()
-        val js = root.opt("js") ?: return emptyMap()
-        val data = (js as? JSONObject)?.opt("data") ?: js
-        val out = LinkedHashMap<String, List<StalkerProgramme>>()
-        when (data) {
-            is JSONObject -> data.keys().forEach { key ->
-                val array = data.optJSONArray(key) ?: return@forEach
-                val list = programmes(array)
-                if (list.isNotEmpty()) out[key] = list
-            }
+    /**
+     * Streams a bulk `get_epg_info` response from [reader], calling [onProgramme] per programme
+     * under its portal channel id. [checkCancelled] is polled while parsing so a superseded
+     * refresh can stop between rows. Returns the number of programmes emitted; see
+     * [StalkerEpgStreamParser] for the supported response shapes and error rules.
+     */
+    fun parseEpgStream(
+        reader: Reader,
+        checkCancelled: () -> Unit = {},
+        onProgramme: (channelId: String, programme: StalkerProgramme) -> Unit,
+    ): Int = StalkerEpgStreamParser(onProgramme, checkCancelled).parse(reader)
 
-            is JSONArray -> {
-                // Rare shape: a flat array of programmes each carrying its own ch_id.
-                val grouped = LinkedHashMap<String, MutableList<StalkerProgramme>>()
-                for (i in 0 until data.length()) {
-                    val item = data.optJSONObject(i) ?: continue
-                    val channelId = item.stringOrNull("ch_id") ?: continue
-                    val programme = item.toProgramme() ?: continue
-                    grouped.getOrPut(channelId) { ArrayList() }.add(programme)
-                }
-                grouped.forEach { (key, list) -> out[key] = list }
-            }
+    /**
+     * Bulk guide: `get_epg_info` keys its programmes by portal channel id. Convenience wrapper
+     * over [parseEpgStream] for small bodies and tests; production code streams the response.
+     */
+    fun parseEpgMap(text: String): Map<String, List<StalkerProgramme>> {
+        val out = LinkedHashMap<String, MutableList<StalkerProgramme>>()
+        parseEpgStream(StringReader(text)) { channelId, programme ->
+            out.getOrPut(channelId) { ArrayList() }.add(programme)
         }
         return out
     }
@@ -535,14 +533,19 @@ object StalkerPortal {
     }
 
     /** Portal timestamps are seconds; anything already in milliseconds is passed through. */
-    private fun Long.asEpochMillis(): Long = if (this < 100_000_000_000L) this * 1000L else this
+    private fun Long.asEpochMillis(): Long = epochMillis(this)
+
+    internal fun epochMillis(value: Long): Long =
+        if (value < 100_000_000_000L) value * 1000L else value
 
     /**
      * `t_time` arrives as a zoneless `yyyy-MM-dd HH:mm:ss`. It is read as device-local time, which
      * is what the portal means for the operators these boxes serve; an ISO string with an offset
      * is honoured exactly.
      */
-    private fun parseDateTime(text: String): Long? {
+    private fun parseDateTime(text: String): Long? = parsePortalDateTime(text)
+
+    internal fun parsePortalDateTime(text: String): Long? {
         DATE_TIME_FORMATS.forEach { pattern ->
             val parsed = runCatching {
                 LocalDateTime.parse(text, DateTimeFormatter.ofPattern(pattern))

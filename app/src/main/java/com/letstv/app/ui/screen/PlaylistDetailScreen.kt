@@ -80,6 +80,7 @@ import com.letstv.app.ui.components.RecordProgramDialog
 import com.letstv.app.ui.components.RecordingStatusBadge
 import com.letstv.app.ui.components.findActiveManualTask
 import com.letstv.app.ui.components.findActiveProgramTask
+import com.letstv.app.ui.components.rememberChannelLogoContext
 import com.letstv.app.ui.theme.TvBackground
 import com.letstv.app.ui.theme.TvBlue
 import com.letstv.app.ui.theme.TvGreen
@@ -132,6 +133,7 @@ fun PlaylistDetailScreen(
 
     val epgRevision by AppModule.epg.guideRevision.collectAsState()
     val refreshingEpgIds by AppModule.epg.refreshingSourceIds.collectAsState()
+    val logoContext = rememberChannelLogoContext(playlistId)
     val epgRefreshing = linkedEpgIds.any { it in refreshingEpgIds }
     var loadedEpgRevision by remember { mutableStateOf(epgRevision) }
 
@@ -144,19 +146,14 @@ fun PlaylistDetailScreen(
         }
     }
 
-    LaunchedEffect(playlistId) {
-        if (!autoRefreshRequested) {
-            autoRefreshRequested = true
-            AppModule.epg.autoRefreshIfNeeded(playlistId)
-        }
-    }
-
     LaunchedEffect(playlistId, reloadToken) {
         loading = true
+        val requestAutoRefresh = !autoRefreshRequested
         withContext(Dispatchers.IO) {
             val playlist = AppModule.playlists.playlist(playlistId)
-            val list = AppModule.playlists.channels(playlistId)
-            val groupNames = AppModule.playlists.groups(playlistId)
+            val storedChannels = AppModule.playlists.storedChannels(playlistId)
+            val list = AppModule.playlists.orderedChannels(playlistId, storedChannels)
+            val groupNames = AppModule.playlists.groupsFromChannels(playlistId, storedChannels)
             val anchor = System.currentTimeMillis()
             val window = AppModule.epg.guide(
                 playlistId,
@@ -164,6 +161,14 @@ fun PlaylistDetailScreen(
                 anchor + 6 * 60 * 60_000L,
             )
             val sources = AppModule.epg.sources(playlistId)
+            if (requestAutoRefresh) {
+                // Reuse the channels/window just loaded instead of scanning both files again.
+                AppModule.epg.autoRefreshIfNeeded(
+                    playlistId = playlistId,
+                    preloadedChannels = list,
+                    preloadedGuideWindow = window,
+                )
+            }
 
             withContext(Dispatchers.Main) {
                 playlistName = playlist?.name ?: "Playlist"
@@ -176,6 +181,7 @@ fun PlaylistDetailScreen(
                 epgCount = sources.size
                 linkedEpgIds = sources.map { it.id }.toSet()
                 loadedEpgRevision = epgRevision
+                if (requestAutoRefresh) autoRefreshRequested = true
                 loading = false
             }
         }
@@ -187,8 +193,9 @@ fun PlaylistDetailScreen(
         if (settingsRevision == 0) return@LaunchedEffect
         val (hidden, list, groupNames) = withContext(Dispatchers.IO) {
             val playlist = AppModule.playlists.playlist(playlistId)
-            val channelList = AppModule.playlists.channels(playlistId)
-            val groups = AppModule.playlists.groups(playlistId)
+            val storedChannels = AppModule.playlists.storedChannels(playlistId)
+            val channelList = AppModule.playlists.orderedChannels(playlistId, storedChannels)
+            val groups = AppModule.playlists.groupsFromChannels(playlistId, storedChannels)
             Triple(playlist?.hiddenGroups.orEmpty(), channelList, groups)
         }
         hiddenGroups = hidden
@@ -381,6 +388,8 @@ fun PlaylistDetailScreen(
                             channel = channel,
                             nowPlaying = nowPlaying,
                             nextPlaying = nextPlaying,
+                            logoUrls = logoContext.resolve(channel),
+                            cacheOwner = playlistId,
                             onClick = { onPlay(channel.id) },
                             onLongClick = { dayChannel = channel },
                             onToggleFavorite = {
@@ -659,6 +668,8 @@ private fun ChannelRow(
     channel: Channel,
     nowPlaying: Program?,
     nextPlaying: Program?,
+    logoUrls: List<String>,
+    cacheOwner: String?,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
     onToggleFavorite: () -> Unit,
@@ -678,7 +689,13 @@ private fun ChannelRow(
             modifier = Modifier.width(22.dp),
         )
 
-        ChannelLogo(url = channel.logoUrl, label = channel.name, size = 56.dp)
+        ChannelLogo(
+            url = logoUrls.getOrNull(0),
+            fallbackUrl = logoUrls.getOrNull(1),
+            label = channel.name,
+            size = 56.dp,
+            cacheOwner = cacheOwner,
+        )
 
         Spacer(Modifier.width(8.dp))
 

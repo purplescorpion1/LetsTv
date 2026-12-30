@@ -3,8 +3,10 @@ package com.letstv.app.data.local
 import com.letstv.app.data.model.Channel
 import com.letstv.app.data.model.EpgKind
 import com.letstv.app.data.model.EpgSource
+import com.letstv.app.data.model.LogoPreference
 import com.letstv.app.data.model.Playlist
 import com.letstv.app.data.model.PlaylistKind
+import com.letstv.app.data.model.PlaylistLibraryOrder
 import com.letstv.app.data.model.PlaylistOrder
 import com.letstv.app.data.model.Program
 import com.letstv.app.data.model.RecordingStatus
@@ -47,6 +49,7 @@ internal object JsonCodec {
         put("stalkerEpg", p.stalkerEpg)
         put("groupChannelOrder", JSONObject(p.groupChannelOrder as Map<*, *>))
         put("hiddenGroups", JSONArray(p.hiddenGroups.toList()))
+        put("logoPreference", p.logoPreference.name)
     }
 
     fun playlistFromJson(o: JSONObject): Playlist = Playlist(
@@ -80,14 +83,43 @@ internal object JsonCodec {
         stalkerEpg = o.optBoolean("stalkerEpg", true),
         groupChannelOrder = o.optJSONObject("groupChannelOrder").toStringMap(),
         hiddenGroups = o.optJSONArray("hiddenGroups").toStringSet(),
+        logoPreference = o.optString("logoPreference")
+            .toLogoPreference(LogoPreference.PLAYLIST),
     )
 
     /** Unknown or missing names fall back to the playlist defaults; old files stay readable. */
     private fun String.toPlaylistOrder(fallback: PlaylistOrder): PlaylistOrder =
         PlaylistOrder.entries.firstOrNull { it.name == this } ?: fallback
 
+    private fun String.toPlaylistOrder(fallback: PlaylistLibraryOrder): PlaylistLibraryOrder =
+        PlaylistLibraryOrder.entries.firstOrNull { it.name == this } ?: fallback
+
     private fun String.toPlaylistKind(fallback: PlaylistKind): PlaylistKind =
         PlaylistKind.entries.firstOrNull { it.name == this } ?: fallback
+
+    private fun String.toLogoPreference(fallback: LogoPreference): LogoPreference =
+        LogoPreference.entries.firstOrNull { it.name == this } ?: fallback
+
+    fun playlistLibraryOrderToJson(
+        mode: PlaylistLibraryOrder,
+        manualOrder: List<String>,
+    ): JSONObject = JSONObject().apply {
+        put("mode", mode.name)
+        put("manualOrder", JSONArray(manualOrder))
+    }
+
+    fun playlistLibraryOrderFromJson(o: JSONObject): Pair<PlaylistLibraryOrder, List<String>> {
+        val mode = o.optString("mode").toPlaylistOrder(PlaylistLibraryOrder.ALPHABETICAL)
+        val array = o.optJSONArray("manualOrder")
+        val ids = ArrayList<String>()
+        if (array != null) {
+            for (i in 0 until array.length()) {
+                val id = array.optString(i, "")
+                if (id.isNotBlank()) ids.add(id)
+            }
+        }
+        return mode to ids
+    }
 
     fun channelToJson(c: Channel): JSONObject = JSONObject().apply {
         put("id", c.id)

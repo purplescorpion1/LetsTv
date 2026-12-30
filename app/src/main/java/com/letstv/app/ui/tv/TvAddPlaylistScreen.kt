@@ -23,10 +23,12 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -48,6 +50,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.letstv.app.data.local.BackupPayload
 import com.letstv.app.data.model.EpgSource
+import com.letstv.app.data.model.LogoPreference
 import com.letstv.app.data.model.Playlist
 import com.letstv.app.data.model.PlaylistKind
 import com.letstv.app.di.AppModule
@@ -108,6 +111,10 @@ fun TvAddPlaylistScreen(
     var deviceId2 by remember(existing?.id) { mutableStateOf(existing?.stalkerDeviceId2.orEmpty()) }
     var serial by remember(existing?.id) { mutableStateOf(existing?.stalkerSerial.orEmpty()) }
     var portalEpg by remember(existing?.id) { mutableStateOf(existing?.stalkerEpg ?: true) }
+    var logoPreference by remember(existing?.id) {
+        mutableStateOf(existing?.logoPreference ?: LogoPreference.PLAYLIST)
+    }
+    var logoDialogOpen by remember(existing?.id) { mutableStateOf(false) }
 
     var existingSources by remember { mutableStateOf<List<EpgSource>>(emptyList()) }
     var selectedSourceId by remember { mutableStateOf<String?>(null) }
@@ -364,6 +371,12 @@ fun TvAddPlaylistScreen(
                 error = failure.message ?: "Couldn't refresh the playlist"
             }
         }
+    }
+
+    fun selectLogoPreference(preference: LogoPreference) {
+        val playlist = existing ?: return
+        logoPreference = preference
+        AppModule.playlists.setLogoPreference(playlist.id, preference)
     }
 
     Column(
@@ -703,6 +716,12 @@ fun TvAddPlaylistScreen(
                     primary = false,
                 )
                 TvButton(
+                    text = "Prefer Channel Logos From",
+                    onClick = { logoDialogOpen = true },
+                    enabled = !locked,
+                    primary = false,
+                )
+                TvButton(
                     text = if (busy) "Refreshing…" else "Refresh playlist",
                     onClick = ::refreshExisting,
                     enabled = !locked,
@@ -726,6 +745,75 @@ fun TvAddPlaylistScreen(
                 primary = true,
             )
         }
+    }
+
+    if (logoDialogOpen && existing != null) {
+        AlertDialog(
+            onDismissRequest = { logoDialogOpen = false },
+            title = { Text("Prefer Channel Logos From") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Used for every channel in ${existing.name}. The other source is tried automatically when the preferred logo is missing or fails to load.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    TvClickableRow(
+                        onClick = { selectLogoPreference(LogoPreference.PLAYLIST) },
+                        selected = logoPreference == LogoPreference.PLAYLIST,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                text = "From Playlist",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            Text(
+                                text = "Playlist logo first, EPG channel logo as fallback",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        if (logoPreference == LogoPreference.PLAYLIST) {
+                            Text(
+                                text = "SELECTED",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                    }
+                    TvClickableRow(
+                        onClick = { selectLogoPreference(LogoPreference.EPG) },
+                        selected = logoPreference == LogoPreference.EPG,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                text = "From EPG",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            Text(
+                                text = "EPG channel logo first, playlist logo as fallback",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        if (logoPreference == LogoPreference.EPG) {
+                            Text(
+                                text = "SELECTED",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { logoDialogOpen = false }) { Text("Done") }
+            },
+        )
     }
 }
 

@@ -4,8 +4,10 @@ import com.letstv.app.data.local.AppStorage
 import com.letstv.app.data.model.Channel
 import com.letstv.app.data.model.EpgKind
 import com.letstv.app.data.model.EpgSource
+import com.letstv.app.data.model.LogoPreference
 import com.letstv.app.data.model.Playlist
 import com.letstv.app.data.model.PlaylistKind
+import com.letstv.app.data.model.PlaylistLibraryOrder
 import com.letstv.app.data.model.PlaylistOrder
 import com.letstv.app.data.model.Program
 import com.letstv.app.data.remote.M3uParser
@@ -47,6 +49,11 @@ class PlaylistRepository(
     private val stalkerClient: StalkerClient? = null,
     private val epgRepository: EpgRepository? = null,
 ) {
+
+    private val _preferencesRevision = MutableStateFlow(0L)
+
+    /** Bumps whenever a display preference (logo source, library order) changes. */
+    val preferencesRevision: StateFlow<Long> = _preferencesRevision.asStateFlow()
 
     fun playlists(): List<Playlist> = AppStorage.loadPlaylists()
 
@@ -341,6 +348,7 @@ class PlaylistRepository(
         AppStorage.saveChannels(playlistId, merged)
         AppStorage.upsertPlaylist(
             playlist.copy(channelCount = merged.size, updatedAt = System.currentTimeMillis()),
+            logoNeutral = true,
         )
         return merged.size
     }
@@ -397,7 +405,10 @@ class PlaylistRepository(
     }
 
     fun rename(playlist: Playlist, newName: String) {
-        AppStorage.upsertPlaylist(playlist.copy(name = newName.trim().ifBlank { playlist.name }))
+        AppStorage.upsertPlaylist(
+            playlist.copy(name = newName.trim().ifBlank { playlist.name }),
+            logoNeutral = true,
+        )
     }
 
     fun changeUrl(playlist: Playlist, newUrl: String) {
@@ -419,14 +430,17 @@ class PlaylistRepository(
 
     fun setGroupOrder(playlistId: String, order: PlaylistOrder) {
         val playlist = playlist(playlistId) ?: return
-        AppStorage.upsertPlaylist(playlist.copy(groupOrder = order))
+        AppStorage.upsertPlaylist(playlist.copy(groupOrder = order), logoNeutral = true)
     }
 
     fun setChannelOrder(playlistId: String, order: PlaylistOrder) {
         val playlist = playlist(playlistId) ?: return
         // Choosing the playlist-wide order makes every group follow it; group overrides are
         // stashed only when the user picks a different order on an individual group later.
-        AppStorage.upsertPlaylist(playlist.copy(channelOrder = order, groupChannelOrder = emptyMap()))
+        AppStorage.upsertPlaylist(
+            playlist.copy(channelOrder = order, groupChannelOrder = emptyMap()),
+            logoNeutral = true,
+        )
     }
 
     /** Sets or clears a per-group channel order override (null clears it). */
@@ -434,7 +448,7 @@ class PlaylistRepository(
         val playlist = playlist(playlistId) ?: return
         val next = playlist.groupChannelOrder.toMutableMap()
         if (order == null) next.remove(groupKey) else next[groupKey] = order.name
-        AppStorage.upsertPlaylist(playlist.copy(groupChannelOrder = next))
+        AppStorage.upsertPlaylist(playlist.copy(groupChannelOrder = next), logoNeutral = true)
     }
 
     /** Group titles currently hidden from the channel lists (mobile and Android TV). */
@@ -446,7 +460,31 @@ class PlaylistRepository(
         val playlist = playlist(playlistId) ?: return
         val next = if (hidden) playlist.hiddenGroups + group else playlist.hiddenGroups - group
         if (next == playlist.hiddenGroups) return
-        AppStorage.upsertPlaylist(playlist.copy(hiddenGroups = next))
+        AppStorage.upsertPlaylist(playlist.copy(hiddenGroups = next), logoNeutral = true)
+    }
+
+    /** Preferred channel-logo source for this playlist (Playlist vs EPG, with fallback). */
+    fun setLogoPreference(playlistId: String, preference: LogoPreference) {
+        val playlist = playlist(playlistId) ?: return
+        if (playlist.logoPreference == preference) return
+        AppStorage.upsertPlaylist(playlist.copy(logoPreference = preference))
+        _preferencesRevision.update { it + 1 }
+    }
+
+    // ------------------------------------------------------------ library order
+
+    /** Global playlist ordering chosen in the Android TV Playlist settings panel. */
+    fun playlistLibraryOrder(): PlaylistLibraryOrder = AppStorage.loadPlaylistLibraryOrder()
+
+    fun setPlaylistLibraryOrder(mode: PlaylistLibraryOrder) {
+        AppStorage.setPlaylistLibraryOrder(mode)
+        _preferencesRevision.update { it + 1 }
+    }
+
+    /** Commits a manual playlist arrangement and switches the library to manual order. */
+    fun saveManualPlaylistOrder(ids: List<String>) {
+        AppStorage.saveManualPlaylistOrder(ids)
+        _preferencesRevision.update { it + 1 }
     }
 
     /**
@@ -483,6 +521,7 @@ class PlaylistRepository(
         val stored = PlaylistPassword.hash(password)
         AppStorage.upsertPlaylist(
             playlist.copy(passwordSalt = stored.salt, passwordHash = stored.hash),
+            logoNeutral = true,
         )
         return true
     }
@@ -498,7 +537,10 @@ class PlaylistRepository(
     fun removePassword(playlistId: String, currentPassword: String): Boolean {
         val playlist = playlist(playlistId) ?: return false
         if (!verifyPassword(playlist, currentPassword)) return false
-        AppStorage.upsertPlaylist(playlist.copy(passwordSalt = null, passwordHash = null))
+        AppStorage.upsertPlaylist(
+            playlist.copy(passwordSalt = null, passwordHash = null),
+            logoNeutral = true,
+        )
         return true
     }
 
@@ -615,7 +657,7 @@ internal object EpgRefreshPolicy {
  * guide is downloaded once.
  */
 class EpgRepository(
-    private val loader: PlaylistLoader,
+    private val loader: PlaylistLoader?,
     private val xmltvParser: XmltvParser,
     private val stalkerClient: StalkerClient? = null,
     private val clock: () -> Long = System::currentTimeMillis,
@@ -626,6 +668,14 @@ class EpgRepository(
 
     private val _guideRevision = MutableStateFlow(0L)
     val guideRevision: StateFlow<Long> = _guideRevision.asStateFlow()
+
+    /**
+     * Bumped whenever source records change without the guide content changing (a failed refresh
+     * only writes `lastError`). Management screens re-read the source list on this signal so the
+     * new error shows up while every guide cache/listener stays untouched.
+     */
+    private val _sourcesRevision = MutableStateFlow(0L)
+    val sourcesRevision: StateFlow<Long> = _sourcesRevision.asStateFlow()
 
     private val _refreshingSourceIds = MutableStateFlow<Set<String>>(emptySet())
     val refreshingSourceIds: StateFlow<Set<String>> = _refreshingSourceIds.asStateFlow()
@@ -683,17 +733,18 @@ class EpgRepository(
     }
 
     private suspend fun runRefresh(source: EpgSource): EpgSource {
+        var committed = false
         return try {
-            var first = true
             var count = 0
+            // Every refresh builds in programs/staging/<sourceId>.* and only replaces the
+            // committed guide on success, so a failed/cancelled refresh never leaves a partial
+            // guide or strips the previous one from browse.
+            AppStorage.beginProgramRefresh(source.id)
             val onBatch: (List<Program>) -> Unit = { batch ->
-                if (first) {
-                    AppStorage.deletePrograms(source.id)
-                    first = false
-                }
                 AppStorage.appendProgramsBatch(source.id, batch)
                 count += batch.size
             }
+            val channelLogos: Map<String, String>
             if (source.isStalker) {
                 // The portal guide is read through the playlist's own portal session: same MAC,
                 // same token, same headers as the channel list. No file, no XMLTV parser.
@@ -704,15 +755,21 @@ class EpgRepository(
                 val client = stalkerClient
                     ?: throw StalkerException("Stalker support is not configured")
                 client.loadPrograms(playlist, source.id, StalkerClient.DEFAULT_EPG_HOURS, onBatch)
+                channelLogos = emptyMap()
             } else {
-                loader.loadPrograms(source, xmltvParser, onBatch)
+                val activeLoader = loader
+                    ?: throw StalkerException("Guide loader is not configured")
+                val logos = LinkedHashMap<String, String>()
+                activeLoader.loadPrograms(source, xmltvParser, onBatch) { channelId, logoUrl ->
+                    if (channelId.isNotBlank() && logoUrl.isNotBlank()) {
+                        logos[channelId] = logoUrl
+                    }
+                }
+                channelLogos = logos
             }
-            // A provider that returned an empty guide must not leave yesterday's programmes behind.
-            if (first) AppStorage.deletePrograms(source.id)
-            AppStorage.finishProgramIndex(source.id)
             val latest = AppStorage.loadEpgSources().firstOrNull { it.id == source.id }
             if (latest == null) {
-                AppStorage.deletePrograms(source.id)
+                AppStorage.abortProgramRefresh(source.id)
                 return source
             }
             val updated = latest.copy(
@@ -720,15 +777,17 @@ class EpgRepository(
                 programCount = count,
                 lastError = null,
             )
-            AppStorage.upsertEpgSource(updated)
-            updated
+            committed = AppStorage.commitProgramRefresh(source.id, channelLogos, updated)
+            if (committed) updated else latest
         } catch (e: Exception) {
+            // Drop the partial stage; committed programmes and logos stay untouched.
+            runCatching { AppStorage.abortProgramRefresh(source.id) }
             if (e is CancellationException) throw e
-            AppStorage.finishProgramIndex(source.id)
-            val latest = AppStorage.loadEpgSources().firstOrNull { it.id == source.id }
-            if (latest != null) {
-                val failed = latest.copy(lastError = e.message ?: "EPG refresh failed")
-                AppStorage.upsertEpgSource(failed)
+            // Source metadata records the error, but caches/guideRevision stay calm because the
+            // guide data itself did not change.
+            runCatching {
+                AppStorage.updateEpgSourceError(source.id, e.message ?: "EPG refresh failed")
+                _sourcesRevision.update { it + 1 }
             }
             throw e
         } finally {
@@ -736,7 +795,10 @@ class EpgRepository(
                 inFlightRefreshes.remove(source.id)
             }
             _refreshingSourceIds.update { it - source.id }
-            _guideRevision.update { it + 1 }
+            if (committed) {
+                _guideRevision.update { it + 1 }
+                _sourcesRevision.update { it + 1 }
+            }
         }
     }
 
@@ -826,8 +888,24 @@ class EpgRepository(
     }
 
     fun notifyLibraryChanged() {
-        AppStorage.tvCacheListener?.onLibraryCleared()
+        AppStorage.notifyLibraryCleared()
         _guideRevision.update { it + 1 }
+    }
+
+    /**
+     * EPG channel logos for [playlistId] (XMLTV `<channel><icon>`), keyed by guide channel id.
+     * When several linked sources define the same channel the first linked source wins.
+     */
+    fun channelLogos(playlistId: String): Map<String, String> {
+        val sources = AppStorage.sourcesForPlaylist(playlistId)
+        if (sources.isEmpty()) return emptyMap()
+        val out = LinkedHashMap<String, String>()
+        sources.forEach { source ->
+            AppStorage.loadEpgChannelLogos(source.id).forEach { (channelId, logoUrl) ->
+                if (channelId.isNotBlank() && logoUrl.isNotBlank()) out.putIfAbsent(channelId, logoUrl)
+            }
+        }
+        return out
     }
 
     fun guide(playlistId: String, from: Long, to: Long): Map<String, List<Program>> =
@@ -843,11 +921,12 @@ class EpgRepository(
         from: Long,
         to: Long,
         channelIds: Set<String>,
+        isActive: () -> Boolean = { true },
     ): Map<String, List<Program>> =
         if (channelIds.isEmpty()) {
             emptyMap()
         } else {
-            AppStorage.loadGuideWindow(playlistId, from, to, channelIds)
+            AppStorage.loadGuideWindow(playlistId, from, to, channelIds, isActive)
         }
 
     /** Whole stored guide for [playlistId], grouped by XMLTV channel id. */

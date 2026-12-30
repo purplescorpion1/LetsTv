@@ -6,11 +6,18 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.letstv.app.data.model.Channel
+import com.letstv.app.data.model.LogoPreference
 import com.letstv.app.data.model.Playlist
+import com.letstv.app.data.model.PlaylistLibraryOrder
 import com.letstv.app.data.model.PlaylistOrder
 import com.letstv.app.data.model.Program
 import com.letstv.app.di.AppModule
+import com.letstv.app.ui.components.LogoCache
+import com.letstv.app.ui.components.resolveLogoUrls
+import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -167,6 +174,24 @@ class TvGuideController(
     var refreshingAllPlaylists by mutableStateOf(false)
         private set
 
+    /** Preferred channel-logo source and linked EPG logos for the loaded playlist. */
+    var logoPreference by mutableStateOf(LogoPreference.PLAYLIST)
+        private set
+    var epgLogos by mutableStateOf<Map<String, String>>(emptyMap())
+        private set
+
+    /** Global playlist ordering shown in Playlist settings → Playlist Order. */
+    var playlistOrderMode by mutableStateOf(PlaylistLibraryOrder.ALPHABETICAL)
+        private set
+    var playlistOrderDialog by mutableStateOf(false)
+    var playlistOrderFocus by mutableIntStateOf(0)
+
+    /** Non-null while a playlist row is picked up for manual move; OK commits, Back cancels. */
+    var reorderPlaylistId by mutableStateOf<String?>(null)
+        private set
+    private var reorderOriginalEntries: List<TvPlaylistEntry> = emptyList()
+    private var reorderOriginalFocus = 0
+
     var actionTarget by mutableStateOf<TvActionTarget?>(null)
     var actionFocus by mutableIntStateOf(0)
     var sortTarget by mutableStateOf<TvSortTarget?>(null)
@@ -188,9 +213,14 @@ class TvGuideController(
         val end: Long,
         val dummyPrograms: List<Program>,
         val groupKey: String,
+        val epgLogos: Map<String, String>,
     )
 
     fun currentChannel(): Channel? = channels.getOrNull(focusChannel)
+
+    /** Candidate logo URLs for [channel], preferred source first, fallback second. */
+    fun logoUrls(channel: Channel): List<String> =
+        resolveLogoUrls(logoPreference, channel.logoUrl, epgLogos[channel.guideKey])
 
     fun programsFor(channel: Channel): List<Program> =
         guide[channel.guideKey]?.takeIf { it.isNotEmpty() } ?: emptyChannelPrograms
@@ -201,6 +231,12 @@ class TvGuideController(
 
     fun isAtLivePosition(): Boolean = atLive
 
+    private val loadMutex = Mutex()
+    private val loadStateLock = Any()
+    private var loadGeneration = 0L
+
+    private fun currentLoadGeneration(): Long = synchronized(loadStateLock) { loadGeneration }
+
     suspend fun load(
         playlistId: String,
         groupKey: String,
@@ -208,53 +244,75 @@ class TvGuideController(
         focusChannelId: String? = null,
         reuseCache: Boolean = false,
     ) {
+        val generation = synchronized(loadStateLock) { ++loadGeneration }
         val initial = this.playlistId != playlistId
         if (initial && channels.isEmpty()) loading = true
         val previousChannelId = if (keepFocus) currentChannel()?.id else null
         val previousFocusTime = focusTime
         val previousAtLive = atLive
         val previousPastBrowse = pastBrowse
+        // Release the previous guide map before the replacement is allocated. Keeping the old
+        // window live while parsing the new one doubles the largest object in the app and is what
+        // tips a TV box near its heap limit during an EPG refresh or a large playlist switch.
+        if (guide.isNotEmpty()) guide = emptyMap()
         val anchorNow = System.currentTimeMillis()
         val windowStart = Math.floorDiv(anchorNow - GUIDE_WINDOW_PAST_MS, GUIDE_WINDOW_STEP_MS) *
             GUIDE_WINDOW_STEP_MS
         val windowEnd = windowStart + GUIDE_WINDOW_PAST_MS + GUIDE_WINDOW_FUTURE_MS
         val loaded = withContext(Dispatchers.IO) {
-            val playlist = AppModule.playlists.playlist(playlistId)
-            val cachedPlaylist = playlist?.let { AppTvGuideCache.loadPlaylist(it) }
-            val resolvedGroupKey = if (
-                groupKey != Playlist.GROUP_ALL &&
-                groupKey != Playlist.GROUP_FAVORITES &&
-                playlist?.hiddenGroups?.contains(groupKey) == true
-            ) {
-                Playlist.GROUP_ALL
-            } else {
-                groupKey
+            val jobContext = coroutineContext
+            loadMutex.withLock {
+                // A newer load superseded this one before it got the lock: skip the heavy read.
+                if (generation != currentLoadGeneration()) return@withLock null
+                jobContext.ensureActive()
+                val playlist = AppModule.playlists.playlist(playlistId)
+                val cachedPlaylist = playlist?.let { AppTvGuideCache.loadPlaylist(it) }
+                val resolvedGroupKey = if (
+                    groupKey != Playlist.GROUP_ALL &&
+                    groupKey != Playlist.GROUP_FAVORITES &&
+                    playlist?.hiddenGroups?.contains(groupKey) == true
+                ) {
+                    Playlist.GROUP_ALL
+                } else {
+                    groupKey
+                }
+                val all = cachedPlaylist?.orderedAllChannels ?: emptyList()
+                val names = cachedPlaylist?.groupNames ?: emptyList()
+                val filtered = cachedPlaylist?.channelsForGroup(resolvedGroupKey) ?: emptyList()
+                jobContext.ensureActive()
+                val windowGuide = if (cachedPlaylist != null) {
+                    AppTvGuideCache.loadGuide(playlistId, cachedPlaylist, windowStart, windowEnd) {
+                        jobContext.isActive && generation == currentLoadGeneration()
+                    }
+                } else {
+                    emptyMap()
+                }
+                jobContext.ensureActive()
+                val (rawOrigin, rawEnd) = TvGuideMath.timelineBounds(filtered, windowGuide, anchorNow)
+                val hasMissing = filtered.any { windowGuide[it.guideKey].isNullOrEmpty() }
+                val origin: Long
+                val end: Long
+                val dummy: List<Program>
+                if (hasMissing) {
+                    val hour = 60 * 60_000L
+                    origin = minOf(rawOrigin, Math.floorDiv(rawOrigin, hour) * hour)
+                    end = maxOf(rawEnd, -Math.floorDiv(-rawEnd, hour) * hour)
+                    dummy = TvGuideMath.dummyPrograms(TvGuideMath.DUMMY_EPG_SOURCE, origin, end)
+                } else {
+                    origin = rawOrigin
+                    end = rawEnd
+                    dummy = emptyList()
+                }
+                val epgLogos = if (playlist != null) {
+                    runCatching { AppModule.epg.channelLogos(playlistId) }.getOrDefault(emptyMap())
+                } else {
+                    emptyMap()
+                }
+                Loaded(playlist, all, filtered, names, windowGuide, origin, end, dummy, resolvedGroupKey, epgLogos)
             }
-            val all = cachedPlaylist?.orderedAllChannels ?: emptyList()
-            val names = cachedPlaylist?.groupNames ?: emptyList()
-            val filtered = cachedPlaylist?.channelsForGroup(resolvedGroupKey) ?: emptyList()
-            val windowGuide = if (cachedPlaylist != null) {
-                AppTvGuideCache.loadGuide(playlistId, cachedPlaylist, windowStart, windowEnd)
-            } else {
-                emptyMap()
-            }
-            val (rawOrigin, rawEnd) = TvGuideMath.timelineBounds(filtered, windowGuide, anchorNow)
-            val hasMissing = filtered.any { windowGuide[it.guideKey].isNullOrEmpty() }
-            val origin: Long
-            val end: Long
-            val dummy: List<Program>
-            if (hasMissing) {
-                val hour = 60 * 60_000L
-                origin = minOf(rawOrigin, Math.floorDiv(rawOrigin, hour) * hour)
-                end = maxOf(rawEnd, -Math.floorDiv(-rawEnd, hour) * hour)
-                dummy = TvGuideMath.dummyPrograms(TvGuideMath.DUMMY_EPG_SOURCE, origin, end)
-            } else {
-                origin = rawOrigin
-                end = rawEnd
-                dummy = emptyList()
-            }
-            Loaded(playlist, all, filtered, names, windowGuide, origin, end, dummy, resolvedGroupKey)
-        }
+        } ?: return
+        // Never let a superseded or cancelled load overwrite a newer one's state.
+        if (generation != currentLoadGeneration()) return
         this.playlistId = playlistId
         this.groupKey = loaded.groupKey
         playlistName = loaded.playlist?.name ?: "Playlist"
@@ -266,6 +324,8 @@ class TvGuideController(
         timelineEnd = loaded.end
         emptyChannelPrograms = loaded.dummyPrograms
         guide = loaded.guide
+        logoPreference = loaded.playlist?.logoPreference ?: LogoPreference.PLAYLIST
+        epgLogos = loaded.epgLogos
 
         var restored = false
         if (keepFocus && previousChannelId != null) {
@@ -468,10 +528,12 @@ class TvGuideController(
         if (!force && panelEntriesLoaded) return
         panelLoadMutex.withLock {
             if (!force && panelEntriesLoaded) return
-            val entries = withContext(Dispatchers.IO) {
+            val loaded = withContext(Dispatchers.IO) {
                 val playlists = AppModule.playlists.playlists()
-                tvCache.pruneOrphans(playlists.map { it.id }.toSet())
-                playlists.map { playlist ->
+                val ids = playlists.map { it.id }.toSet()
+                tvCache.pruneOrphans(ids)
+                LogoCache.pruneOrphans(ids)
+                val entries = playlists.map { playlist ->
                     val summary = AppTvGuideCache.loadSummary(playlist)
                     val hidden = playlist.hiddenGroups
                     val hiddenChannels = summary.groupNames
@@ -507,8 +569,10 @@ class TvGuideController(
                         allGroupNames = summary.groupNames,
                     )
                 }
+                entries to AppModule.playlists.playlistLibraryOrder()
             }
-            panelEntries = entries
+            panelEntries = loaded.first
+            playlistOrderMode = loaded.second
             panelEntriesLoaded = true
             panelRevision++
         }
@@ -522,22 +586,49 @@ class TvGuideController(
     /** Background warm-up so the first open of the "My list" panel is instant. */
     suspend fun warmPanelEntries() = loadPanelEntries(force = false)
 
-    fun groupRows(): List<TvGroupPanelRow> = buildList {
-        panelEntries.forEach { entry ->
-            val expanded = entry.playlist.id !in collapsedPlaylists
-            add(TvGroupPanelRow.PlaylistHeader(entry, expanded))
-            if (expanded) {
-                entry.groups.forEach { group ->
-                    add(
-                        TvGroupPanelRow.GroupRow(
-                            entry = entry,
-                            group = group,
-                            isCurrent = entry.playlist.id == playlistId && group.key == groupKey,
-                        ),
-                    )
+    private var groupRowsCache: List<TvGroupPanelRow>? = null
+    private var groupRowsCacheEntries: List<TvPlaylistEntry>? = null
+    private var groupRowsCacheCollapsed: Set<String>? = null
+    private var groupRowsCachePlaylistId: String? = null
+    private var groupRowsCacheGroupKey: String? = null
+
+    fun groupRows(): List<TvGroupPanelRow> {
+        val entries = panelEntries
+        val collapsed = collapsedPlaylists
+        val pid = playlistId
+        val gk = groupKey
+        val cache = groupRowsCache
+        if (cache != null &&
+            groupRowsCacheEntries === entries &&
+            groupRowsCacheCollapsed == collapsed &&
+            groupRowsCachePlaylistId == pid &&
+            groupRowsCacheGroupKey == gk
+        ) {
+            return cache
+        }
+        val rows = buildList {
+            entries.forEach { entry ->
+                val expanded = entry.playlist.id !in collapsed
+                add(TvGroupPanelRow.PlaylistHeader(entry, expanded))
+                if (expanded) {
+                    entry.groups.forEach { group ->
+                        add(
+                            TvGroupPanelRow.GroupRow(
+                                entry = entry,
+                                group = group,
+                                isCurrent = entry.playlist.id == pid && group.key == gk,
+                            ),
+                        )
+                    }
                 }
             }
         }
+        groupRowsCache = rows
+        groupRowsCacheEntries = entries
+        groupRowsCacheCollapsed = collapsed
+        groupRowsCachePlaylistId = pid
+        groupRowsCacheGroupKey = gk
+        return rows
     }
 
     /**
@@ -637,6 +728,75 @@ class TvGuideController(
         hideGroupsFocus = 0
     }
 
+    // ------------------------------------------------------- playlist library order
+
+    fun openPlaylistOrderDialog() {
+        playlistOrderDialog = true
+        playlistOrderFocus = if (playlistOrderMode == PlaylistLibraryOrder.MANUAL) 1 else 0
+    }
+
+    suspend fun applyPlaylistOrderMode(mode: PlaylistLibraryOrder) {
+        withContext(Dispatchers.IO) { AppModule.playlists.setPlaylistLibraryOrder(mode) }
+        playlistOrderDialog = false
+        playlistOrderMode = mode
+        if (reorderPlaylistId != null) cancelPlaylistReorder()
+        loadPanelEntries()
+        val count = PLAYLIST_SETTINGS_FIXED_ROWS + panelEntries.size
+        panelFocus = panelFocus.coerceIn(0, (count - 1).coerceAtLeast(0))
+    }
+
+    /** Picks up a playlist row for manual reordering (long-press OK in manual mode). */
+    fun beginPlaylistReorder(entryIndex: Int) {
+        if (reorderPlaylistId != null) return
+        val entry = panelEntries.getOrNull(entryIndex) ?: return
+        reorderOriginalEntries = panelEntries
+        reorderOriginalFocus = panelFocus
+        reorderPlaylistId = entry.playlist.id
+        panelFocus = PLAYLIST_SETTINGS_FIXED_ROWS + entryIndex
+    }
+
+    /** Moves the picked-up playlist one row up/down; never above the settings rows. */
+    fun moveReorderedPlaylist(delta: Int) {
+        val id = reorderPlaylistId ?: return
+        val current = panelEntries.indexOfFirst { it.playlist.id == id }
+        if (current < 0 || panelEntries.isEmpty()) return
+        val target = (current + delta).coerceIn(0, panelEntries.lastIndex)
+        if (target == current) return
+        val updated = panelEntries.toMutableList()
+        val moved = updated.removeAt(current)
+        updated.add(target, moved)
+        panelEntries = updated
+        panelRevision++
+        panelFocus = PLAYLIST_SETTINGS_FIXED_ROWS + target
+    }
+
+    /** Drops the in-flight reorder and restores the order shown before it started. */
+    fun cancelPlaylistReorder() {
+        if (reorderPlaylistId == null) return
+        panelEntries = reorderOriginalEntries
+        reorderPlaylistId = null
+        panelFocus = reorderOriginalFocus
+        panelRevision++
+    }
+
+    /** OK during a reorder: persists the new manual order and leaves reorder mode. */
+    suspend fun commitPlaylistReorder() {
+        val movedId = reorderPlaylistId ?: return
+        val movedIndex = panelEntries.indexOfFirst { it.playlist.id == movedId }.coerceAtLeast(0)
+        val ids = panelEntries.map { it.playlist.id }
+        withContext(Dispatchers.IO) { AppModule.playlists.saveManualPlaylistOrder(ids) }
+        reorderPlaylistId = null
+        playlistOrderMode = PlaylistLibraryOrder.MANUAL
+        loadPanelEntries()
+        panelFocus = if (panelEntries.isEmpty()) {
+            0
+        } else {
+            val maxRow = PLAYLIST_SETTINGS_FIXED_ROWS + panelEntries.lastIndex
+            (PLAYLIST_SETTINGS_FIXED_ROWS + movedIndex)
+                .coerceIn(PLAYLIST_SETTINGS_FIXED_ROWS, maxRow)
+        }
+    }
+
     /** Hides one real group, e.g. from the group long-press menu. */
     suspend fun hideGroup(playlistId: String, group: String) {
         setGroupVisible(playlistId, group, visible = false)
@@ -679,3 +839,6 @@ class TvGuideController(
 private const val GUIDE_WINDOW_PAST_MS = 12 * 60 * 60_000L
 private const val GUIDE_WINDOW_FUTURE_MS = 36 * 60 * 60_000L
 private const val GUIDE_WINDOW_STEP_MS = 60 * 60_000L
+
+/** PLAYLIST_SETTINGS fixed rows before playlist entries: Add, Refresh all, Playlist Order. */
+internal const val PLAYLIST_SETTINGS_FIXED_ROWS = 3

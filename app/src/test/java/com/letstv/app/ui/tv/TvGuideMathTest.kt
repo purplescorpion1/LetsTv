@@ -182,8 +182,15 @@ class TvGuideMathTest {
     }
 
     @Test
-    fun isVodChannelOnlyMatchesMp4UrlsOrVodTags() {
-        fun channel(url: String, group: String? = null, manifestType: String? = null) = Channel(
+    fun tickStepMinutesLabelsEveryHalfHourEvenOnMultiDayTimelines() {
+        assertEquals(30, TvGuideMath.tickStepMinutes(24 * 60))
+        assertEquals(30, TvGuideMath.tickStepMinutes(48 * 60))
+        assertEquals(30, TvGuideMath.tickStepMinutes(72 * 60))
+        assertEquals(30, TvGuideMath.tickStepMinutes(10 * 24 * 60))
+    }
+
+    @Test
+    fun isVodChannelOnlyMatchesMp4UrlsOrVodTags() {        fun channel(url: String, group: String? = null, manifestType: String? = null) = Channel(
             id = url,
             playlistId = "p1",
             name = "x",

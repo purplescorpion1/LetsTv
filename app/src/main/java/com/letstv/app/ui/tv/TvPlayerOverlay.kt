@@ -73,6 +73,9 @@ import androidx.media3.common.Format
 import com.letstv.app.data.model.Channel
 import com.letstv.app.data.model.Program
 import com.letstv.app.ui.components.ChannelLogo
+import com.letstv.app.ui.components.rememberChannelLogoContext
+import com.letstv.app.ui.components.rememberChannelLogoContexts
+import com.letstv.app.ui.components.resolveFor
 import com.letstv.app.ui.theme.TvBackground
 import com.letstv.app.ui.theme.TvBlue
 import com.letstv.app.ui.theme.TvOnSurface
@@ -154,6 +157,9 @@ internal fun TvPlayerInfoOverlay(
     modifier: Modifier = Modifier,
 ) {
     val channel = playback.channel
+    val logoContext = rememberChannelLogoContext(playback.playlistId)
+    val channelLogoUrls = channel?.let { logoContext.resolve(it) }.orEmpty()
+    val recentLogoContexts = rememberChannelLogoContexts(recent.map { it.playlistId }.distinct())
     val selectedVideoOption = playback.availableTracks.videoOptions.firstOrNull { it.isSelected }
     val width = playback.videoFormat?.width?.takeIf { it > 0 }
         ?: playback.videoSize.width.takeIf { it > 0 }
@@ -198,9 +204,12 @@ internal fun TvPlayerInfoOverlay(
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 ChannelLogo(
-                    url = channel?.logoUrl,
+                    url = channelLogoUrls.getOrNull(0),
+                    fallbackUrl = channelLogoUrls.getOrNull(1),
                     label = channel?.name.orEmpty(),
                     size = 82.dp,
+                    cacheOwner = playback.playlistId,
+                    transparent = true,
                 )
                 Spacer(Modifier.width(18.dp))
                 Column(Modifier.weight(1f)) {
@@ -324,7 +333,19 @@ internal fun TvPlayerInfoOverlay(
                         label = item.name,
                         focused = safeFocus == index + 1,
                     ) {
-                        ChannelLogo(url = item.logoUrl, label = item.name, size = 42.dp)
+                        val logoUrls = recentLogoContexts.resolveFor(
+                            playlistId = item.playlistId,
+                            playlistLogo = item.logoUrl,
+                            guideKey = item.guideKey,
+                        )
+                        ChannelLogo(
+                            url = logoUrls.getOrNull(0),
+                            fallbackUrl = logoUrls.getOrNull(1),
+                            label = item.name,
+                            size = 42.dp,
+                            cacheOwner = item.playlistId,
+                            transparent = true,
+                        )
                     }
                 }
                 item(key = "clear") {
@@ -1061,7 +1082,15 @@ internal fun TvGuideOverlay(
                                 modifier = Modifier.width(22.dp),
                                 maxLines = 1,
                             )
-                            ChannelLogo(url = channel.logoUrl, label = channel.name, size = 26.dp)
+                            val logoUrls = controller.logoUrls(channel)
+                            ChannelLogo(
+                                url = logoUrls.getOrNull(0),
+                                fallbackUrl = logoUrls.getOrNull(1),
+                                label = channel.name,
+                                size = 26.dp,
+                                cacheOwner = controller.playlistId,
+                                transparent = true,
+                            )
                             Spacer(Modifier.width(6.dp))
                             Text(
                                 text = channel.name,

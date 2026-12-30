@@ -99,8 +99,9 @@ internal object TvGuideMath {
         return ((start - origin) / 60_000.0).toFloat() to ((stop - origin) / 60_000.0).toFloat()
     }
 
-    /** Ruler label spacing: half-hour ticks normally, hourly ticks on multi-day timelines. */
-    fun tickStepMinutes(totalMinutes: Int): Int = if (totalMinutes > 48 * 60) 60 else 30
+    /** Ruler label spacing: always half-hour ticks, including on multi-day timelines. */
+    @Suppress("UNUSED_PARAMETER")
+    fun tickStepMinutes(totalMinutes: Int): Int = 30
 
     /**
      * Left/Right EPG cursor movement: jump to the next/previous programme when that boundary is

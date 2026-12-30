@@ -61,6 +61,8 @@ import com.letstv.app.data.recording.RecordingStorage
 import com.letstv.app.data.remote.XtreamCodes
 import com.letstv.app.di.AppModule
 import com.letstv.app.ui.components.ChannelLogo
+import com.letstv.app.ui.components.rememberChannelLogoContexts
+import com.letstv.app.ui.components.resolveFor
 import com.letstv.app.ui.screen.formatBytes
 import com.letstv.app.ui.theme.TvBackground
 import com.letstv.app.ui.theme.TvGreen
@@ -96,6 +98,7 @@ fun TvVodScreen(
     var items by remember { mutableStateOf<List<TvVodItem>>(emptyList()) }
     var loading by remember { mutableStateOf(true) }
     var focused by remember { mutableStateOf<TvVodItem?>(null) }
+    val logoContexts = rememberChannelLogoContexts(items.map { it.playlistId }.distinct())
 
     LaunchedEffect(activePlaylistId) {
         loading = true
@@ -170,7 +173,19 @@ fun TvVodScreen(
                         },
                         selected = selected,
                     ) {
-                        ChannelLogo(url = item.channel.logoUrl, label = item.channel.name, size = 42.dp)
+                        val logoUrls = logoContexts.resolveFor(
+                            playlistId = item.playlistId,
+                            playlistLogo = item.channel.logoUrl,
+                            guideKey = item.channel.guideKey,
+                        )
+                        ChannelLogo(
+                            url = logoUrls.getOrNull(0),
+                            fallbackUrl = logoUrls.getOrNull(1),
+                            label = item.channel.name,
+                            size = 42.dp,
+                            cacheOwner = item.playlistId,
+                            transparent = true,
+                        )
                         Spacer(Modifier.width(10.dp))
                         Column(Modifier.weight(1f)) {
                             Text(
@@ -197,11 +212,20 @@ fun TvVodScreen(
             Spacer(Modifier.width(18.dp))
             Column(Modifier.weight(1f).fillMaxSize()) {
                 val preview = focused ?: items.firstOrNull()
+                val previewUrls = preview?.let {
+                    logoContexts.resolveFor(
+                        playlistId = it.playlistId,
+                        playlistLogo = it.channel.logoUrl,
+                        guideKey = it.channel.guideKey,
+                    )
+                }.orEmpty()
                 TvMiniPlayer(
                     playback = playback,
-                    previewUrl = preview?.channel?.logoUrl,
+                    previewUrl = previewUrls.getOrNull(0),
                     previewLabel = preview?.channel?.name,
                     modifier = Modifier.fillMaxWidth().height(210.dp),
+                    previewFallbackUrl = previewUrls.getOrNull(1),
+                    previewCacheOwner = preview?.playlistId,
                 )
                 Spacer(Modifier.height(12.dp))
                 preview?.let { item ->
@@ -834,6 +858,7 @@ fun TvEpgSourcesScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val guideRevision by AppModule.epg.guideRevision.collectAsState()
+    val sourcesRevision by AppModule.epg.sourcesRevision.collectAsState()
     val refreshingIds by AppModule.epg.refreshingSourceIds.collectAsState()
     var sources by remember { mutableStateOf(AppModule.epg.allSources()) }
     var playlists by remember { mutableStateOf(AppModule.playlists.playlists()) }
@@ -846,7 +871,7 @@ fun TvEpgSourcesScreen(
     var formError by remember { mutableStateOf<String?>(null) }
     var refreshingAll by remember { mutableStateOf(false) }
 
-    LaunchedEffect(guideRevision) {
+    LaunchedEffect(guideRevision, sourcesRevision) {
         val loaded = runCatching {
             withContext(Dispatchers.IO) {
                 AppModule.epg.allSources() to AppModule.playlists.playlists()

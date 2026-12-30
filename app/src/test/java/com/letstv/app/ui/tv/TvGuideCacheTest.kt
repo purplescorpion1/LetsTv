@@ -116,6 +116,30 @@ class TvGuideCacheTest {
     }
 
     @Test
+    fun logoPreferenceChangeInvalidatesPlaylistSignature() {
+        val dir = tempFolder.newFolder("tv_cache_logo_pref")
+        val cache = TvGuideCache(dir, clock = { 1_800_000_000_000L })
+        val playlist = playlist()
+        val epgPreferred = playlist.copy(logoPreference = com.letstv.app.data.model.LogoPreference.EPG)
+        val channels = listOf(channel("c1", "BBC One", number = 1))
+
+        val first = cache.loadPlaylist(playlist, 10L, 20L) { channels }
+        var loaderCalls = 0
+        val second = cache.loadPlaylist(epgPreferred, 10L, 20L) {
+            loaderCalls++
+            channels
+        }
+
+        assertEquals(1, loaderCalls)
+        assertEquals(com.letstv.app.data.model.LogoPreference.EPG, second.playlist.logoPreference)
+        assertFalse(
+            TvGuideCache.buildPlaylistSignature(playlist, 10L, 20L) ==
+                TvGuideCache.buildPlaylistSignature(epgPreferred, 10L, 20L),
+        )
+        assertEquals(1, first.storedChannels.size)
+    }
+
+    @Test
     fun hiddenGroupsAreFilteredFromCachedListsAndInvalidateTheSignature() {
         val dir = tempFolder.newFolder("tv_cache_hidden_groups")
         var now = 1_800_000_000_000L

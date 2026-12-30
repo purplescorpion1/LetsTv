@@ -36,6 +36,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.letstv.app.data.model.LogoPreference
 import com.letstv.app.data.model.Playlist
 import com.letstv.app.data.model.PlaylistOrder
 import com.letstv.app.di.AppModule
@@ -86,6 +87,7 @@ internal fun PlaylistSettingsDialog(
     val scope = rememberCoroutineScope()
     var groupOrder by remember(playlist.id) { mutableStateOf(playlist.groupOrder) }
     var channelOrder by remember(playlist.id) { mutableStateOf(playlist.channelOrder) }
+    var logoPreference by remember(playlist.id) { mutableStateOf(playlist.logoPreference) }
     var hiddenGroups by remember(playlist.id) {
         mutableStateOf(AppModule.playlists.hiddenGroups(playlist.id))
     }
@@ -225,6 +227,33 @@ internal fun PlaylistSettingsDialog(
                     onClick = {
                         channelOrder = PlaylistOrder.AS_PLAYLIST
                         AppModule.playlists.setChannelOrder(playlist.id, PlaylistOrder.AS_PLAYLIST)
+                        onChanged()
+                    },
+                )
+
+                HorizontalDivider(
+                    color = Color.White.copy(alpha = 0.08f),
+                    modifier = Modifier.padding(vertical = 4.dp),
+                )
+
+                Text("Prefer Logos From", style = MaterialTheme.typography.titleSmall)
+                OrderChoiceRow(
+                    label = "From Playlist",
+                    detail = "Playlist logo first, EPG channel logo as fallback",
+                    selected = logoPreference == LogoPreference.PLAYLIST,
+                    onClick = {
+                        logoPreference = LogoPreference.PLAYLIST
+                        AppModule.playlists.setLogoPreference(playlist.id, LogoPreference.PLAYLIST)
+                        onChanged()
+                    },
+                )
+                OrderChoiceRow(
+                    label = "From EPG",
+                    detail = "EPG channel logo first, playlist logo as fallback",
+                    selected = logoPreference == LogoPreference.EPG,
+                    onClick = {
+                        logoPreference = LogoPreference.EPG
+                        AppModule.playlists.setLogoPreference(playlist.id, LogoPreference.EPG)
                         onChanged()
                     },
                 )

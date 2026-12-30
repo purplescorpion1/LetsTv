@@ -80,7 +80,9 @@ import com.letstv.app.ui.theme.TvOnSurfaceVariant
 import com.letstv.app.ui.theme.TvSurfaceHigh
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -430,12 +432,14 @@ fun TvMiniPlayer(
     previewUrl: String?,
     previewLabel: String?,
     modifier: Modifier = Modifier,
+    previewFallbackUrl: String? = null,
+    previewCacheOwner: String? = null,
 ) {
     val session = playback.session
     val loading = playback.loading
     val error = playback.error
     val buffering = playback.buffering
-    val preview = rememberRemoteBitmap(previewUrl)
+    val preview = rememberRemoteBitmap(previewUrl, previewFallbackUrl, previewCacheOwner)
 
     Box(
         modifier = modifier
@@ -622,20 +626,17 @@ fun TvFullscreenPlayer(
         programs = if (pid != null && channel != null) {
             val loaded = runCatching {
                 withContext(Dispatchers.IO) {
-                    val playlist = AppModule.playlists.playlist(pid)
-                    if (playlist != null) {
-                        val cached = AppTvGuideCache.loadPlaylist(playlist)
-                        val from = anchor - 6 * 60 * 60_000L
-                        val to = anchor + 24 * 60 * 60_000L
-                        AppTvGuideCache.loadGuide(pid, cached, from, to)[channel.guideKey].orEmpty()
-                    } else {
-                        AppModule.epg.guideForChannels(
-                            playlistId = pid,
-                            from = anchor - 6 * 60 * 60_000L,
-                            to = anchor + 24 * 60 * 60_000L,
-                            channelIds = setOf(channel.guideKey),
-                        )[channel.guideKey].orEmpty().sortedBy { it.start }
-                    }
+                    val jobContext = coroutineContext
+                    // Only this channel's programmes are needed here. Reading them straight from
+                    // the guide index avoids materialising the whole playlist's 48h guide map (and
+                    // clipping a full copy of it) inside the fullscreen player.
+                    AppModule.epg.guideForChannels(
+                        playlistId = pid,
+                        from = anchor - 6 * 60 * 60_000L,
+                        to = anchor + 24 * 60 * 60_000L,
+                        channelIds = setOf(channel.guideKey),
+                        isActive = { jobContext.isActive },
+                    )[channel.guideKey].orEmpty()
                 }
             }.getOrDefault(emptyList())
             if (loaded.isEmpty()) {

@@ -72,6 +72,20 @@ class PlaylistLoader(
         }
     }
 
+    /**
+     * Opens a response as a bounded stream for callers that parse incrementally instead of
+     * materialising the whole body as a String (bulk portal EPG). The stream is capped at
+     * [maxBytes] so a hostile or broken endpoint cannot stream forever; callers close it.
+     */
+    fun openBoundedStream(
+        url: String,
+        headers: Map<String, String> = emptyMap(),
+        maxBytes: Long = MAX_API_BYTES,
+    ): InputStream {
+        if (url.isBlank()) throw IOException("Empty source URL")
+        return SizeLimitedInputStream(openStream(url, headers), maxBytes, "API response")
+    }
+
     /** Full refresh: stream the playlist body and parse it into channels. */
     suspend fun loadChannels(
         playlist: Playlist,
@@ -94,11 +108,12 @@ class PlaylistLoader(
         source: EpgSource,
         parser: XmltvParser,
         onBatch: (List<com.letstv.app.data.model.Program>) -> Unit,
+        onChannelLogo: (channelId: String, logoUrl: String) -> Unit = { _, _ -> },
     ): Int = withContext(Dispatchers.IO) {
         var batch = ArrayList<com.letstv.app.data.model.Program>(2048)
         var total = 0
         openStream(source.url).use { stream ->
-            parser.parse(stream, source.id) { program ->
+            parser.parse(stream, source.id, onChannelLogo) { program ->
                 batch.add(program)
                 if (batch.size >= 2048) {
                     onBatch(batch)

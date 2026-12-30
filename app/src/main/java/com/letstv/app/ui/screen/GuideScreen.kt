@@ -62,11 +62,13 @@ import com.letstv.app.data.model.Program
 import com.letstv.app.data.model.RecordingTask
 import com.letstv.app.di.AppModule
 import com.letstv.app.ui.components.ChannelLogo
+import com.letstv.app.ui.components.ChannelLogoContext
 import com.letstv.app.ui.components.EmptyState
 import com.letstv.app.ui.components.ManualRecordDialog
 import com.letstv.app.ui.components.RecordProgramDialog
 import com.letstv.app.ui.components.RecordingStatusBadge
 import com.letstv.app.ui.components.findActiveProgramTask
+import com.letstv.app.ui.components.rememberChannelLogoContext
 import com.letstv.app.ui.components.rememberRemoteBitmap
 import com.letstv.app.ui.theme.TvBackground
 import com.letstv.app.ui.theme.TvBlue
@@ -111,6 +113,7 @@ fun GuideScreen(
     val epgRevision by AppModule.epg.guideRevision.collectAsState()
     val refreshingEpgIds by AppModule.epg.refreshingSourceIds.collectAsState()
     val recordings by AppModule.recordings.recordings.collectAsState()
+    val logoContext = rememberChannelLogoContext(playlistId)
     val epgRefreshing = linkedEpgIds.any { it in refreshingEpgIds }
 
     val windowStart = remember(now) { startOfHour(now) }
@@ -221,6 +224,8 @@ fun GuideScreen(
                 recordingTask = if (selectedChannel != null && heroProgram != null) {
                     findActiveProgramTask(recordings, playlistId, selectedChannel, heroProgram)
                 } else null,
+                logoUrls = selectedChannel?.let { logoContext.resolve(it) }.orEmpty(),
+                cacheOwner = playlistId,
                 onPlay = { selectedChannel?.let { onPlay(it.id) } },
                 onToggleFavorite = {
                     val target = selectedChannel ?: return@HeroPanel
@@ -278,6 +283,7 @@ fun GuideScreen(
                         now = now,
                         selected = channel.id == selectedChannelId,
                         scrollState = hScroll,
+                        logoContext = logoContext,
                         onSelect = {
                             userPicked = true
                             selectedChannelId = channel.id
@@ -345,12 +351,15 @@ private fun HeroPanel(
     program: Program?,
     now: Long,
     recordingTask: RecordingTask?,
+    logoUrls: List<String>,
+    cacheOwner: String?,
     onPlay: () -> Unit,
     onToggleFavorite: () -> Unit,
     onLongPressProgram: () -> Unit,
 ) {
-    val artUrl = program?.icon ?: channel?.logoUrl
-    val bitmap = rememberRemoteBitmap(artUrl)
+    val artUrl = program?.icon ?: logoUrls.getOrNull(0) ?: channel?.logoUrl
+    val artFallback = if (program?.icon != null) null else logoUrls.getOrNull(1)
+    val bitmap = rememberRemoteBitmap(artUrl, artFallback, cacheOwner)
 
     Row(
         modifier = Modifier
@@ -501,10 +510,12 @@ private fun GuideRow(
     now: Long,
     selected: Boolean,
     scrollState: androidx.compose.foundation.ScrollState,
+    logoContext: ChannelLogoContext,
     onSelect: () -> Unit,
     onPlay: () -> Unit,
     onLongPressProgram: (Program) -> Unit,
 ) {
+    val logoUrls = logoContext.resolve(channel)
     Row(Modifier.fillMaxWidth().height(ROW_HEIGHT)) {
         Row(
             modifier = Modifier
@@ -521,7 +532,13 @@ private fun GuideRow(
                 color = TvOnSurfaceVariant,
                 modifier = Modifier.width(20.dp),
             )
-            ChannelLogo(url = channel.logoUrl, label = channel.name, size = 44.dp)
+            ChannelLogo(
+                url = logoUrls.getOrNull(0),
+                fallbackUrl = logoUrls.getOrNull(1),
+                label = channel.name,
+                size = 44.dp,
+                cacheOwner = playlistId,
+            )
             Spacer(Modifier.width(8.dp))
             Text(
                 text = channel.name,

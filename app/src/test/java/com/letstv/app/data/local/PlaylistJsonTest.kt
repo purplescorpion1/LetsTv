@@ -2,6 +2,7 @@ package com.letstv.app.data.local
 
 import com.letstv.app.data.model.EpgKind
 import com.letstv.app.data.model.EpgSource
+import com.letstv.app.data.model.LogoPreference
 import com.letstv.app.data.model.Playlist
 import com.letstv.app.data.model.PlaylistKind
 import com.letstv.app.data.model.PlaylistOrder
@@ -50,6 +51,25 @@ class PlaylistJsonTest {
     }
 
     @Test
+    fun roundTripKeepsLogoPreferenceAndDefaultsToPlaylist() {
+        val original = Playlist(
+            id = "p6",
+            name = "Logos",
+            url = "https://example.com/logos.m3u",
+            logoPreference = LogoPreference.EPG,
+        )
+
+        val decoded = JsonCodec.playlistFromJson(JsonCodec.playlistToJson(original))
+
+        assertEquals(LogoPreference.EPG, decoded.logoPreference)
+        assertEquals(LogoPreference.PLAYLIST, Playlist(
+            id = "p7",
+            name = "Default",
+            url = "https://example.com/default.m3u",
+        ).logoPreference)
+    }
+
+    @Test
     fun legacyRecordWithoutNewFieldsFallsBackToDefaults() {
         val legacy = JSONObject()
             .put("id", "p2")
@@ -72,6 +92,7 @@ class PlaylistJsonTest {
         assertTrue(decoded.stalkerEpg)
         assertEquals(12, decoded.channelCount)
         assertTrue(decoded.hiddenGroups.isEmpty())
+        assertEquals(LogoPreference.PLAYLIST, decoded.logoPreference)
     }
 
     @Test
@@ -165,6 +186,29 @@ class PlaylistJsonTest {
         val decoded = JsonCodec.playlistFromJson(stored)
 
         assertEquals(PlaylistOrder.ALPHABETICAL, decoded.groupOrder)
+    }
+
+    @Test
+    fun unknownLogoPreferenceFallsBackToPlaylist() {
+        val stored = JsonCodec.playlistToJson(
+            Playlist(id = "p8", name = "Future", url = "https://example.com/f.m3u"),
+        )
+        stored.put("logoPreference", "SOMETHING_NEW")
+
+        assertEquals(LogoPreference.PLAYLIST, JsonCodec.playlistFromJson(stored).logoPreference)
+    }
+
+    @Test
+    fun libraryOrderJsonRoundTripKeepsModeAndManualOrder() {
+        val stored = JsonCodec.playlistLibraryOrderToJson(
+            mode = com.letstv.app.data.model.PlaylistLibraryOrder.MANUAL,
+            manualOrder = listOf("b", "a"),
+        )
+
+        val (mode, order) = JsonCodec.playlistLibraryOrderFromJson(stored)
+
+        assertEquals(com.letstv.app.data.model.PlaylistLibraryOrder.MANUAL, mode)
+        assertEquals(listOf("b", "a"), order)
     }
 
     @Test

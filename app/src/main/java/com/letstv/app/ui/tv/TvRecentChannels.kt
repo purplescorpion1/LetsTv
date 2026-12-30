@@ -12,6 +12,8 @@ data class TvRecentChannel(
     val name: String,
     val logoUrl: String?,
     val groupTitle: String?,
+    /** Guide key (tvg-id / override / name) so recent tiles can resolve an EPG fallback logo. */
+    val guideKey: String? = null,
 )
 
 /**
@@ -40,6 +42,7 @@ class TvRecentChannels(context: Context) {
                             name = item.optString("name"),
                             logoUrl = item.optString("logoUrl").takeIf { it.isNotBlank() },
                             groupTitle = item.optString("groupTitle").takeIf { it.isNotBlank() },
+                            guideKey = item.optString("guideKey").takeIf { it.isNotBlank() },
                         ),
                     )
                 }
@@ -54,6 +57,7 @@ class TvRecentChannels(context: Context) {
             name = channel.name,
             logoUrl = channel.logoUrl,
             groupTitle = channel.groupTitle,
+            guideKey = channel.guideKey,
         )
         val updated = buildList {
             add(entry)
@@ -83,6 +87,7 @@ class TvRecentChannels(context: Context) {
                     put("name", entry.name)
                     put("logoUrl", entry.logoUrl ?: "")
                     put("groupTitle", entry.groupTitle ?: "")
+                    put("guideKey", entry.guideKey ?: "")
                 },
             )
         }

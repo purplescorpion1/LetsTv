@@ -83,6 +83,7 @@ fun EpgManagerScreen(
     // an EPG without first attaching it to this playlist.
     var sources by remember { mutableStateOf(AppModule.epg.allSources()) }
     val guideRevision by AppModule.epg.guideRevision.collectAsState()
+    val sourcesRevision by AppModule.epg.sourcesRevision.collectAsState()
     val refreshingIds by AppModule.epg.refreshingSourceIds.collectAsState()
     var showAdd by remember { mutableStateOf(false) }
     var renameTarget by remember { mutableStateOf<EpgSource?>(null) }
@@ -93,7 +94,7 @@ fun EpgManagerScreen(
 
     val attachedCount = sources.count { it.isLinkedTo(playlistId) }
 
-    LaunchedEffect(guideRevision) {
+    LaunchedEffect(guideRevision, sourcesRevision) {
         sources = AppModule.epg.allSources()
     }
 

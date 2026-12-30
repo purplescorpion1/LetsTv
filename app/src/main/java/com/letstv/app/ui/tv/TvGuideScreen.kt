@@ -67,6 +67,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.letstv.app.data.model.Channel
 import com.letstv.app.data.model.Playlist
+import com.letstv.app.data.model.PlaylistLibraryOrder
 import com.letstv.app.data.model.PlaylistOrder
 import com.letstv.app.data.model.Program
 import com.letstv.app.data.model.RecordingStatus
@@ -307,6 +308,7 @@ fun TvGuideScreen(
     var actionCenterDown by remember { mutableStateOf(false) }
     var sortCenterDown by remember { mutableStateOf(false) }
     var hideGroupsCenterDown by remember { mutableStateOf(false) }
+    var orderDialogCenterDown by remember { mutableStateOf(false) }
 
     fun openActionMenu() {
         val channel = controller.currentChannel() ?: return
@@ -357,6 +359,22 @@ fun TvGuideScreen(
     var leftHoldJob by remember { mutableStateOf<Job?>(null) }
     var centerHoldJob by remember { mutableStateOf<Job?>(null) }
     var panelHoldJob by remember { mutableStateOf<Job?>(null) }
+
+    fun startPlaylistReorderFromFocus() {
+        val entryIndex = controller.panelFocus - PLAYLIST_SETTINGS_FIXED_ROWS
+        if (controller.panelEntries.getOrNull(entryIndex) == null) return
+        if (controller.playlistOrderMode == PlaylistLibraryOrder.MANUAL) {
+            // The press that started the long-press must not commit on its key-up.
+            panelCenterDown = false
+            controller.beginPlaylistReorder(entryIndex)
+        } else {
+            Toast.makeText(
+                context,
+                "Switch Playlist Order to Manual order to move playlists",
+                Toast.LENGTH_SHORT,
+            ).show()
+        }
+    }
 
     Box(
         modifier = Modifier
@@ -566,6 +584,47 @@ fun TvGuideScreen(
                     return@onPreviewKeyEvent false
                 }
 
+                // ------------------------------------------------------ playlist order dialog
+                if (controller.playlistOrderDialog) {
+                    val isCenter = event.key == Key.DirectionCenter || event.key == Key.Enter ||
+                        event.key == Key.NumPadEnter || event.key == Key.ButtonA
+                    when {
+                        down && event.key == Key.DirectionUp -> {
+                            controller.playlistOrderFocus = (controller.playlistOrderFocus - 1).coerceIn(0, 1)
+                            return@onPreviewKeyEvent true
+                        }
+                        down && event.key == Key.DirectionDown -> {
+                            controller.playlistOrderFocus = (controller.playlistOrderFocus + 1).coerceIn(0, 1)
+                            return@onPreviewKeyEvent true
+                        }
+                        isCenter && down -> {
+                            if (repeat == 0) orderDialogCenterDown = true
+                            return@onPreviewKeyEvent true
+                        }
+                        isCenter && up -> {
+                            if (orderDialogCenterDown) {
+                                orderDialogCenterDown = false
+                                val chosen = if (controller.playlistOrderFocus == 0) {
+                                    PlaylistLibraryOrder.ALPHABETICAL
+                                } else {
+                                    PlaylistLibraryOrder.MANUAL
+                                }
+                                controller.playlistOrderDialog = false
+                                scope.launch { controller.applyPlaylistOrderMode(chosen) }
+                            }
+                            return@onPreviewKeyEvent true
+                        }
+                        down && (event.key == Key.Back || event.key == Key.Escape ||
+                            event.key == Key.DirectionLeft) -> {
+                            orderDialogCenterDown = false
+                            controller.playlistOrderDialog = false
+                            return@onPreviewKeyEvent true
+                        }
+                        down -> return@onPreviewKeyEvent true
+                    }
+                    return@onPreviewKeyEvent false
+                }
+
                 // ------------------------------------------------------- side panels
                 val panel = controller.panel
                 if (panel != TvPanel.NONE) {
@@ -573,12 +632,62 @@ fun TvGuideScreen(
                     val count = when (panel) {
                         TvPanel.GROUPS -> rows.size
                         TvPanel.MENU -> MENU_ENTRIES.size
-                        TvPanel.PLAYLIST_SETTINGS -> 2 + controller.panelEntries.size
+                        TvPanel.PLAYLIST_SETTINGS -> PLAYLIST_SETTINGS_FIXED_ROWS + controller.panelEntries.size
                         else -> 0
                     }
                     val maxIndex = (count - 1).coerceAtLeast(0)
                     val isCenter = event.key == Key.DirectionCenter || event.key == Key.Enter ||
                         event.key == Key.NumPadEnter || event.key == Key.ButtonA
+
+                    // Manual reorder: the picked-up playlist moves only among playlist rows,
+                    // never above the fixed settings rows; OK saves and Back restores.
+                    if (panel == TvPanel.PLAYLIST_SETTINGS && controller.reorderPlaylistId != null) {
+                        when {
+                            down && event.key == Key.DirectionUp -> {
+                                controller.moveReorderedPlaylist(-1)
+                                return@onPreviewKeyEvent true
+                            }
+
+                            down && event.key == Key.DirectionDown -> {
+                                controller.moveReorderedPlaylist(1)
+                                return@onPreviewKeyEvent true
+                            }
+
+                            isCenter && down -> {
+                                if (repeat == 0) panelCenterDown = true
+                                return@onPreviewKeyEvent true
+                            }
+
+                            isCenter && up -> {
+                                val commit = panelCenterDown
+                                panelCenterDown = false
+                                panelCenterLongFired = false
+                                if (commit) {
+                                    scope.launch {
+                                        controller.commitPlaylistReorder()
+                                        Toast.makeText(
+                                            context,
+                                            "Playlist order saved",
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                    }
+                                }
+                                return@onPreviewKeyEvent true
+                            }
+
+                            down && (event.key == Key.DirectionLeft || event.key == Key.Back ||
+                                event.key == Key.Escape) -> {
+                                panelCenterDown = false
+                                panelCenterLongFired = false
+                                controller.cancelPlaylistReorder()
+                                return@onPreviewKeyEvent true
+                            }
+
+                            down -> return@onPreviewKeyEvent true
+                        }
+                        return@onPreviewKeyEvent false
+                    }
+
                     when {
                         down && event.key == Key.DirectionUp -> {
                             controller.cancelPendingGroupFocus()
@@ -633,11 +742,31 @@ fun TvGuideScreen(
                                             if (target != null) openSortForRow(target)
                                         }
                                     }
+                                } else if (panel == TvPanel.PLAYLIST_SETTINGS &&
+                                    controller.panelFocus >= PLAYLIST_SETTINGS_FIXED_ROWS
+                                ) {
+                                    panelHoldJob = scope.launch {
+                                        delay(550)
+                                        if (panelCenterDown && !panelCenterLongFired &&
+                                            controller.panel == TvPanel.PLAYLIST_SETTINGS &&
+                                            controller.reorderPlaylistId == null
+                                        ) {
+                                            panelCenterLongFired = true
+                                            startPlaylistReorderFromFocus()
+                                        }
+                                    }
                                 }
                             } else if (panelCenterDown && !panelCenterLongFired && panel == TvPanel.GROUPS) {
                                 panelHoldJob?.cancel()
                                 panelCenterLongFired = true
                                 rows.getOrNull(controller.panelFocus)?.let(::openSortForRow)
+                            } else if (panelCenterDown && !panelCenterLongFired &&
+                                panel == TvPanel.PLAYLIST_SETTINGS &&
+                                controller.panelFocus >= PLAYLIST_SETTINGS_FIXED_ROWS
+                            ) {
+                                panelHoldJob?.cancel()
+                                panelCenterLongFired = true
+                                startPlaylistReorderFromFocus()
                             }
                             return@onPreviewKeyEvent true
                         }
@@ -717,9 +846,10 @@ fun TvGuideScreen(
                                                     }
                                                 }
                                             }
-                                            else -> controller.panelEntries.getOrNull(focus - 2)?.let { entry ->
-                                                onEditPlaylist(entry.playlist.id)
-                                            }
+                                            focus == 2 -> controller.openPlaylistOrderDialog()
+                                            else -> controller.panelEntries
+                                                .getOrNull(focus - PLAYLIST_SETTINGS_FIXED_ROWS)
+                                                ?.let { entry -> onEditPlaylist(entry.playlist.id) }
                                         }
                                     }
 
@@ -936,6 +1066,57 @@ fun TvGuideScreen(
             }
         }
 
+        // Playlist Order dialog opened from Playlist settings → Playlist Order.
+        if (controller.playlistOrderDialog) {
+            TvOverlayScrim {
+                TvOverlayCard(width = 460.dp) {
+                    Text(
+                        text = "Playlist Order",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = TvOnSurfaceVariant,
+                    )
+                    Text(
+                        text = when (controller.playlistOrderMode) {
+                            PlaylistLibraryOrder.ALPHABETICAL -> "Currently alphabetical"
+                            PlaylistLibraryOrder.MANUAL -> "Currently manual order"
+                        },
+                        style = MaterialTheme.typography.titleMedium,
+                        color = Color.White,
+                    )
+                    Text(
+                        text = "Applies to Playlist settings and My list. Per-playlist channel and group sorting is unaffected.",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = TvOnSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    TvOverlayRow(
+                        label = if (controller.playlistOrderMode == PlaylistLibraryOrder.ALPHABETICAL) {
+                            "Alphabetically · current"
+                        } else {
+                            "Alphabetically"
+                        },
+                        detail = "All current and future playlists sorted A to Z",
+                        focused = controller.playlistOrderFocus == 0,
+                    )
+                    TvOverlayRow(
+                        label = if (controller.playlistOrderMode == PlaylistLibraryOrder.MANUAL) {
+                            "Manual order · current"
+                        } else {
+                            "Manual order"
+                        },
+                        detail = "Order added, new playlists at the bottom; hold OK on a playlist to move it",
+                        focused = controller.playlistOrderFocus == 1,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = "OK: choose · Back: close",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = TvOnSurfaceVariant.copy(alpha = 0.75f),
+                    )
+                }
+            }
+        }
+
         // Hide/Unhide groups side window opened from the playlist long-press menu.
         controller.hideGroupsTarget?.let { target ->
             TvGroupVisibilityWindow(controller = controller, target = target)
@@ -1032,6 +1213,7 @@ private fun GuideContent(
             heroProgram,
         )
     } else null
+    val focusedLogoUrls = focusedChannel?.let { controller.logoUrls(it) }.orEmpty()
 
     LaunchedEffect(controller.focusChannel, controller.channels) {
         if (controller.channels.isNotEmpty()) {
@@ -1080,9 +1262,11 @@ private fun GuideContent(
         Row(Modifier.fillMaxWidth().height(HERO_HEIGHT)) {
             TvMiniPlayer(
                 playback = playback,
-                previewUrl = heroProgram?.icon ?: focusedChannel?.logoUrl,
+                previewUrl = heroProgram?.icon ?: focusedLogoUrls.getOrNull(0),
                 previewLabel = focusedChannel?.name,
                 modifier = Modifier.width(MINI_WIDTH).fillMaxHeight(),
+                previewFallbackUrl = if (heroProgram?.icon != null) null else focusedLogoUrls.getOrNull(1),
+                previewCacheOwner = controller.playlistId,
             )
             Spacer(Modifier.width(14.dp))
             Column(
@@ -1283,7 +1467,15 @@ private fun GuideGridRow(
                 modifier = Modifier.width(24.dp),
                 maxLines = 1,
             )
-            ChannelLogo(url = channel.logoUrl, label = channel.name, size = 36.dp)
+            val logoUrls = controller.logoUrls(channel)
+            ChannelLogo(
+                url = logoUrls.getOrNull(0),
+                fallbackUrl = logoUrls.getOrNull(1),
+                label = channel.name,
+                size = 36.dp,
+                cacheOwner = controller.playlistId,
+                transparent = true,
+            )
             Spacer(Modifier.width(8.dp))
             Text(
                 text = channel.name,
@@ -1634,7 +1826,7 @@ private fun TvSidePanel(
             TvPanel.PLAYLIST_SETTINGS -> {
                 val listState = rememberLazyListState()
                 LaunchedEffect(controller.panelFocus, controller.panelRevision) {
-                    val count = 2 + controller.panelEntries.size
+                    val count = PLAYLIST_SETTINGS_FIXED_ROWS + controller.panelEntries.size
                     listState.animateScrollToItem(controller.panelFocus.coerceIn(0, count - 1))
                 }
                 Text(
@@ -1694,8 +1886,40 @@ private fun TvSidePanel(
                             }
                         }
                     }
+                    item(key = "playlist_order") {
+                        val focused = controller.panelFocus == 2
+                        PanelRow(
+                            focused = focused,
+                            height = 48.dp,
+                            background = if (focused) TvBlue else Color.Transparent,
+                            contentAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column {
+                                Text(
+                                    text = "Playlist Order",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color.White,
+                                )
+                                Text(
+                                    text = when {
+                                        controller.reorderPlaylistId != null ->
+                                            "Up / Down: move · OK: save · Back: cancel"
+                                        controller.playlistOrderMode == PlaylistLibraryOrder.MANUAL ->
+                                            "Manual order · hold OK on a playlist to move it"
+                                        else -> "Alphabetically (A to Z)"
+                                    },
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (focused) Color.White.copy(alpha = 0.85f) else TvOnSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
                     itemsIndexed(controller.panelEntries, key = { _, entry -> entry.playlist.id }) { index, entry ->
-                        val focused = controller.panelFocus == index + 2
+                        val focused = controller.panelFocus == index + PLAYLIST_SETTINGS_FIXED_ROWS
+                        val moving = controller.reorderPlaylistId == entry.playlist.id
                         val kind = when {
                             entry.playlist.isXtream -> "Xtream"
                             entry.playlist.isStalker -> "Stalker"
@@ -1705,12 +1929,16 @@ private fun TvSidePanel(
                         PanelRow(
                             focused = focused,
                             height = 48.dp,
-                            background = if (focused) TvBlue else Color.Transparent,
+                            background = when {
+                                focused -> TvBlue
+                                moving -> TvBlueDim
+                                else -> Color.Transparent
+                            },
                             contentAlignment = Alignment.CenterVertically,
                         ) {
                             Column {
                                 Text(
-                                    text = entry.playlist.name,
+                                    text = if (moving) "↕ ${entry.playlist.name}" else entry.playlist.name,
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = if (entry.playlist.id == controller.playlistId) FontWeight.SemiBold else FontWeight.Normal,
                                     color = Color.White,
@@ -1718,9 +1946,13 @@ private fun TvSidePanel(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                                 Text(
-                                    text = "${entry.channelCount} channels · $kind · select to modify",
+                                    text = if (moving) {
+                                        "Moving · Up / Down to move · OK to save"
+                                    } else {
+                                        "${entry.channelCount} channels · $kind · select to modify"
+                                    },
                                     style = MaterialTheme.typography.labelMedium,
-                                    color = if (focused) Color.White.copy(alpha = 0.85f) else TvOnSurfaceVariant,
+                                    color = if (focused || moving) Color.White.copy(alpha = 0.85f) else TvOnSurfaceVariant,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
@@ -1737,7 +1969,11 @@ private fun TvSidePanel(
             text = when (panel) {
                 TvPanel.GROUPS -> "OK: open / expand · Hold OK: options · Left / Back: menu"
                 TvPanel.MENU -> "OK: open · Left: close · Back: exit"
-                TvPanel.PLAYLIST_SETTINGS -> "OK: add / refresh / modify · Left / Back: menu"
+                TvPanel.PLAYLIST_SETTINGS -> if (controller.reorderPlaylistId != null) {
+                    "Up / Down: move · OK: save order · Back: cancel"
+                } else {
+                    "OK: open · Hold OK: reorder (Manual) · Left / Back: menu"
+                }
                 else -> ""
             },
             style = MaterialTheme.typography.labelMedium.copy(fontSize = 10.5.sp),

@@ -782,7 +782,15 @@ private fun MultiGuidePanel(
                             modifier = Modifier.width(30.dp),
                             maxLines = 1,
                         )
-                        ChannelLogo(url = channel.logoUrl, label = channel.name, size = 28.dp)
+                        val logoUrls = guide.logoUrls(channel)
+                        ChannelLogo(
+                            url = logoUrls.getOrNull(0),
+                            fallbackUrl = logoUrls.getOrNull(1),
+                            label = channel.name,
+                            size = 28.dp,
+                            cacheOwner = guide.playlistId,
+                            transparent = true,
+                        )
                         Spacer(Modifier.width(8.dp))
                         Column(Modifier.weight(1f)) {
                             Text(

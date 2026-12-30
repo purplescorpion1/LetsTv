@@ -17,7 +17,17 @@ import java.time.format.DateTimeParseException
  */
 class XmltvParser {
 
-    fun parse(stream: InputStream, epgSourceId: String, onProgram: (Program) -> Unit): Int {
+    /**
+     * Parses programmes into [onProgram] and reports every `<channel><icon src="…"/>` through
+     * [onChannelLogo] (channel id → logo URL). Programme `<icon>` stays on [Program.icon] only;
+     * a channel icon is never attached to a programme.
+     */
+    fun parse(
+        stream: InputStream,
+        epgSourceId: String,
+        onChannelLogo: (channelId: String, logoUrl: String) -> Unit = { _, _ -> },
+        onProgram: (Program) -> Unit,
+    ): Int {
         var count = 0
         try {
             val parser = android.util.Xml.newPullParser()
@@ -27,12 +37,22 @@ class XmltvParser {
             var event = parser.eventType
             var current: MutableProgram? = null
             var currentTag: String? = null
+            var channelId: String? = null
+            var inChannel = false
 
             while (event != XmlPullParser.END_DOCUMENT) {
                 when (event) {
                     XmlPullParser.START_TAG -> {
                         when (parser.name.lowercase()) {
+                            "channel" -> {
+                                channelId = parser.getAttributeValue(null, "id")?.trim()
+                                inChannel = true
+                                current = null
+                                currentTag = null
+                            }
                             "programme" -> {
+                                inChannel = false
+                                channelId = null
                                 val ch = parser.getAttributeValue(null, "channel") ?: ""
                                 val start = parseXmltvTime(parser.getAttributeValue(null, "start"))
                                 val stop = parseXmltvTime(parser.getAttributeValue(null, "stop"))
@@ -49,7 +69,15 @@ class XmltvParser {
                             "title", "desc", "category", "icon" -> {
                                 currentTag = parser.name.lowercase()
                                 if (currentTag == "icon") {
-                                    current?.icon = parser.getAttributeValue(null, "src")
+                                    val src = parser.getAttributeValue(null, "src")?.trim()
+                                    if (inChannel) {
+                                        val id = channelId
+                                        if (!id.isNullOrBlank() && !src.isNullOrBlank()) {
+                                            onChannelLogo(id, src)
+                                        }
+                                    } else if (!src.isNullOrBlank()) {
+                                        current?.icon = src
+                                    }
                                 }
                             }
                             else -> currentTag = null
@@ -59,7 +87,7 @@ class XmltvParser {
                     XmlPullParser.TEXT -> {
                         val text = parser.text?.trim().orEmpty()
                         val prog = current
-                        if (prog != null && text.isNotEmpty()) {
+                        if (!inChannel && prog != null && text.isNotEmpty()) {
                             when (currentTag) {
                                 "title" -> if (prog.title.isEmpty()) prog.title = text
                                 "desc" -> if (prog.description.isEmpty()) prog.description = text
@@ -70,6 +98,11 @@ class XmltvParser {
 
                     XmlPullParser.END_TAG -> {
                         when (parser.name.lowercase()) {
+                            "channel" -> {
+                                inChannel = false
+                                channelId = null
+                                currentTag = null
+                            }
                             "programme" -> {
                                 val prog = current
                                 if (prog != null && prog.title.isNotEmpty()) {
@@ -89,7 +122,7 @@ class XmltvParser {
                                 }
                                 current = null
                             }
-                            "title", "desc", "category" -> currentTag = null
+                            "title", "desc", "category", "icon" -> currentTag = null
                         }
                     }
                 }

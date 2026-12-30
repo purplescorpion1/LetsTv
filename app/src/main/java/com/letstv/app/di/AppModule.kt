@@ -15,6 +15,7 @@ import com.letstv.app.data.remote.XmltvParser
 import com.letstv.app.data.remote.XtreamClient
 import com.letstv.app.data.repository.EpgRepository
 import com.letstv.app.data.repository.PlaylistRepository
+import com.letstv.app.ui.components.LogoCache
 import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
 
@@ -47,6 +48,7 @@ object AppModule {
         if (::playlists.isInitialized) return
         appContext = context.applicationContext
         AppStorage.init(appContext)
+        LogoCache.register()
         playerPreferences = PlayerPreferences(appContext)
         recordingPreferences = RecordingPreferences(appContext)
 

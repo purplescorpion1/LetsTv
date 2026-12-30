@@ -8,6 +8,7 @@ import com.letstv.app.data.model.PlaylistOrder
 import com.letstv.app.data.model.Program
 import com.letstv.app.data.repository.filterOutHiddenGroups
 import com.letstv.app.di.AppModule
+import com.letstv.app.ui.components.LogoCache
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.DataInputStream
@@ -16,6 +17,7 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.security.MessageDigest
+import kotlinx.coroutines.CancellationException
 
 /**
  * Compact disk + in-memory cache exclusively for the Android TV layout (`filesDir/letstv/tv_cache`).
@@ -109,23 +111,18 @@ internal class TvGuideCache(
         val cacheTo: Long,
         val guideByChannel: Map<String, List<Program>>,
     ) {
-        private var lastWindowStart = Long.MIN_VALUE
-        private var lastWindowEnd = Long.MIN_VALUE
-        private var lastWindowSlice: Map<String, List<Program>> = emptyMap()
-
-        @Synchronized
+        /**
+         * Returns the programmes overlapping `[windowStart, windowEnd)`. When the requested window
+         * covers the whole cached range the cached map is handed back directly: clipping would only
+         * duplicate every list shell and, on a low-memory TV box, double the guide footprint.
+         */
         fun slice(windowStart: Long, windowEnd: Long): Map<String, List<Program>> {
-            if (windowStart == lastWindowStart && windowEnd == lastWindowEnd) {
-                return lastWindowSlice
-            }
-            val out = HashMap<String, List<Program>>(guideByChannel.size)
+            if (windowStart <= cacheFrom && windowEnd >= cacheTo) return guideByChannel
+            val out = HashMap<String, List<Program>>(minOf(guideByChannel.size, 32))
             guideByChannel.forEach { (channelId, programs) ->
                 val clipped = programs.filter { it.stop > windowStart && it.start < windowEnd }
                 if (clipped.isNotEmpty()) out[channelId] = clipped
             }
-            lastWindowStart = windowStart
-            lastWindowEnd = windowEnd
-            lastWindowSlice = out
             return out
         }
     }
@@ -137,7 +134,7 @@ internal class TvGuideCache(
     }
     private val epgMemory = object : LinkedHashMap<String, CachedEpg>(4, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedEpg>?): Boolean =
-            size > MAX_MEMORY_PLAYLISTS
+            size > MAX_MEMORY_EPG
     }
 
     // ------------------------------------------------------------------ playlist loading
@@ -198,6 +195,7 @@ internal class TvGuideCache(
         windowStart: Long,
         windowEnd: Long,
         hasSources: Boolean,
+        isActive: () -> Boolean = { true },
         loadGuideWindow: (from: Long, to: Long, channelIds: Set<String>) -> Map<String, List<Program>>,
     ): Map<String, List<Program>> {
         val diskFile = epgFile(playlistId)
@@ -217,6 +215,7 @@ internal class TvGuideCache(
                 }
             }
         }
+        if (!isActive()) throw CancellationException()
 
         if (diskFile.exists()) {
             readEpgFile(diskFile, epgSignature, guideKeysSig, windowStart, windowEnd)?.let { fromDisk ->
@@ -225,13 +224,23 @@ internal class TvGuideCache(
                 return fromDisk.slice(windowStart, windowEnd)
             }
         }
+        if (!isActive()) throw CancellationException()
+        // A stale entry for this playlist (expired window or superseded signature) must not stay
+        // resident while its replacement is being built or both guide maps sit in the heap at once.
+        synchronized(lock) { epgMemory.remove(playlistId) }
 
-        // Build rolling cache covering [windowStart, windowStart + 84h] (~12h past, 72h future) so
-        // normal hour progression and cold restarts stay on the compact cache without touching JSONL.
+        // Build the rolling cache for the same 48h display window the grid shows (12h past +
+        // 36h ahead, hour-aligned start), so the in-memory map is exactly what gets drawn instead
+        // of an oversized 84h copy. Hour-aligned starts make same-hour group switches hit it.
         val cacheFrom = windowStart
         val wideTo = windowStart + CACHE_FORWARD_MS
-        val rawWide = loadGuideWindow(cacheFrom, wideTo, cachedPlaylist.guideKeys)
-        var cleaned = pruneAndSortGuide(rawWide, cachedPlaylist.guideKeys, cacheFrom, wideTo)
+        var cleaned = pruneAndSortGuide(
+            loadGuideWindow(cacheFrom, wideTo, cachedPlaylist.guideKeys),
+            cachedPlaylist.guideKeys,
+            cacheFrom,
+            wideTo,
+        )
+        if (!isActive()) throw CancellationException()
         var cacheTo = wideTo
         writeEpgFile(diskFile, epgSignature, guideKeysSig, cacheFrom, cacheTo, cleaned)
 
@@ -611,13 +620,37 @@ internal class TvGuideCache(
         from: Long,
         to: Long,
     ): Map<String, List<Program>> {
-        val out = HashMap<String, List<Program>>(guideKeys.size.coerceAtMost(raw.size))
+        val out = HashMap<String, List<Program>>(minOf(guideKeys.size, raw.size).coerceAtLeast(0))
         raw.forEach { (channelId, programs) ->
             if (channelId !in guideKeys) return@forEach
-            val kept = programs
-                .filter { it.stop > from && it.start < to && it.stop > it.start }
-                .sortedBy { it.start }
-            if (kept.isNotEmpty()) out[channelId] = kept
+            var keptCount = 0
+            var dropped = false
+            for (program in programs) {
+                if (program.stop > from && program.start < to && program.stop > program.start) {
+                    keptCount++
+                } else {
+                    dropped = true
+                }
+            }
+            if (keptCount == 0) return@forEach
+            if (!dropped) {
+                // The source list already fits the window: sort it in place instead of copying
+                // every reference into a second list while the first one is still live.
+                val mutable = programs as? MutableList<Program>
+                if (mutable != null) {
+                    if (mutable.size > 1) mutable.sortBy { it.start }
+                    out[channelId] = mutable
+                    return@forEach
+                }
+            }
+            val kept = ArrayList<Program>(keptCount)
+            for (program in programs) {
+                if (program.stop > from && program.start < to && program.stop > program.start) {
+                    kept.add(program)
+                }
+            }
+            if (kept.size > 1) kept.sortBy { it.start }
+            out[channelId] = kept
         }
         return out
     }
@@ -738,13 +771,15 @@ internal class TvGuideCache(
     }
 
     private fun writeAtomically(target: File, block: (DataOutputStream) -> Unit) {
-        cacheDir.mkdirs()
-        val tmp = File(cacheDir, target.name + ".tmp")
-        DataOutputStream(BufferedOutputStream(FileOutputStream(tmp), 64 * 1024)).use(block)
-        if (!tmp.renameTo(target)) {
-            target.delete()
+        synchronized(lock) {
+            cacheDir.mkdirs()
+            val tmp = File(cacheDir, target.name + ".tmp")
+            DataOutputStream(BufferedOutputStream(FileOutputStream(tmp), 64 * 1024)).use(block)
             if (!tmp.renameTo(target)) {
-                tmp.delete()
+                target.delete()
+                if (!tmp.renameTo(target)) {
+                    tmp.delete()
+                }
             }
         }
     }
@@ -767,9 +802,12 @@ internal class TvGuideCache(
         private const val EPG_PREFIX = "epg_"
         private const val BIN_EXT = ".bin"
         private const val MAX_MEMORY_PLAYLISTS = 3
+
+        /** Only the playlist currently on screen keeps a guide map in memory; others use disk. */
+        private const val MAX_MEMORY_EPG = 1
         private const val MAX_COLLECTIONS = 1_000_000
         private const val MAX_STRING_BYTES = 4 * 1024 * 1024
-        private const val CACHE_FORWARD_MS = 84L * 60L * 60_000L
+        internal const val CACHE_FORWARD_MS = 48L * 60L * 60_000L
         private const val PRUNE_LAG_MS = 12L * 60L * 60_000L
         private const val MAX_EPG_CACHE_BYTES = 24L * 1024L * 1024L
         private const val MAX_TOTAL_CACHE_BYTES = 48L * 1024L * 1024L
@@ -793,6 +831,7 @@ internal class TvGuideCache(
                 append(playlist.channelCount).append('|')
                 append(playlist.groupOrder.name).append('|')
                 append(playlist.channelOrder.name).append('|')
+                append(playlist.logoPreference.name).append('|')
                 append(groupOrders).append('|')
                 append(hiddenGroups).append('|')
                 append(channelsLength).append('|')
@@ -848,7 +887,7 @@ internal object AppTvGuideCache {
         instance?.let { return it }
         return synchronized(this) {
             instance ?: TvGuideCache(AppStorage.tvCacheDirectory()).also { created ->
-                AppStorage.tvCacheListener = created
+                AppStorage.addTvCacheListener(created)
                 instance = created
             }
         }
@@ -878,6 +917,7 @@ internal object AppTvGuideCache {
         cachedPlaylist: TvGuideCache.TvCachedPlaylist,
         windowStart: Long,
         windowEnd: Long,
+        isActive: () -> Boolean = { true },
     ): Map<String, List<Program>> {
         val sources = AppModule.epg.sources(playlistId)
         val epgSig = buildEpgSignature(playlistId, sources)
@@ -888,12 +928,15 @@ internal object AppTvGuideCache {
             windowStart = windowStart,
             windowEnd = windowEnd,
             hasSources = sources.isNotEmpty(),
+            isActive = isActive,
         ) { from, to, channelIds ->
-            AppModule.epg.guideForChannels(playlistId, from, to, channelIds)
+            AppModule.epg.guideForChannels(playlistId, from, to, channelIds, isActive)
         }
     }
 
     fun pruneOrphans(playlists: List<Playlist>) {
-        get().pruneOrphans(playlists.map { it.id }.toSet())
+        val ids = playlists.map { it.id }.toSet()
+        get().pruneOrphans(ids)
+        LogoCache.pruneOrphans(ids)
     }
 }
