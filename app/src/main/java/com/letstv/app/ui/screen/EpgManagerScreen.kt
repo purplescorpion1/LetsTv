@@ -91,6 +91,7 @@ fun EpgManagerScreen(
     var deleteTarget by remember { mutableStateOf<EpgSource?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var pendingFileUri by remember { mutableStateOf<String?>(null) }
+    var refreshingAll by remember { mutableStateOf(false) }
 
     val attachedCount = sources.count { it.isLinkedTo(playlistId) }
 
@@ -111,6 +112,22 @@ fun EpgManagerScreen(
         sources = AppModule.epg.allSources()
     }
 
+    fun refreshAllSources() {
+        if (refreshingAll || sources.isEmpty()) return
+        refreshingAll = true
+        scope.launch {
+            try {
+                val result = AppModule.epg.refreshAll()
+                if (result.failures > 0) {
+                    error = result.lastError ?: "${result.failures} guide source(s) failed to refresh"
+                }
+            } finally {
+                refreshingAll = false
+                reload()
+            }
+        }
+    }
+
     Scaffold(
         containerColor = TvBackground,
         topBar = {
@@ -128,6 +145,28 @@ fun EpgManagerScreen(
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                    }
+                },
+                actions = {
+                    if (sources.isNotEmpty()) {
+                        TextButton(
+                            onClick = { refreshAllSources() },
+                            enabled = !refreshingAll,
+                        ) {
+                            if (refreshingAll) {
+                                CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                                Spacer(Modifier.width(6.dp))
+                                Text("Refreshing…")
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Filled.Refresh,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text("Refresh all")
+                            }
+                        }
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = TvBackground),

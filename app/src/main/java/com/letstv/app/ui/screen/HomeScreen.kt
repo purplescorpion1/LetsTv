@@ -89,8 +89,15 @@ fun HomeScreen(
     var unlockTarget by remember { mutableStateOf<Playlist?>(null) }
 
     fun reload() {
-        playlists = AppModule.playlists.playlists()
-        epgCounts = playlists.associate { it.id to AppModule.epg.sources(it.id).size }
+        scope.launch {
+            val (loadedPlaylists, loadedCounts) = withContext(Dispatchers.IO) {
+                val list = AppModule.playlists.playlists()
+                val counts = list.associate { it.id to AppModule.epg.sources(it.id).size }
+                list to counts
+            }
+            playlists = loadedPlaylists
+            epgCounts = loadedCounts
+        }
     }
 
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {

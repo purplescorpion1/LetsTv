@@ -20,6 +20,7 @@ class AppStorageStagingTest {
     val tempFolder = TemporaryFolder()
 
     private lateinit var root: File
+    private var testNow = 1_800_000_000_000L
     private val events = mutableListOf<String>()
     private val listener = object : AppStorage.TvCacheListener {
         override fun onPlaylistChanged(playlistId: String) {
@@ -42,13 +43,16 @@ class AppStorageStagingTest {
     @Before
     fun setUp() {
         root = tempFolder.newFolder("storage")
-        AppStorage.initForTests(root)
+        testNow = 1_800_000_000_000L
+        AppStorage.initForTests(root, ::JdbcGuideSql)
+        AppStorage.setClockForTests { testNow }
         AppStorage.addTvCacheListener(listener)
     }
 
     @After
     fun tearDown() {
         AppStorage.removeTvCacheListener(listener)
+        AppStorage.closeGuideDatabaseForTests()
     }
 
     private fun program(channelId: String, start: Long, title: String) = Program(
@@ -103,6 +107,7 @@ class AppStorageStagingTest {
         AppStorage.savePrograms("s1", listOf(program("c1", oldStart, "Old")))
         AppStorage.saveEpgChannelLogos("s1", mapOf("c1" to "http://img.example/old.png"))
         events.clear()
+        testNow = newStart
 
         AppStorage.beginProgramRefresh("s1")
         AppStorage.appendProgramsBatch("s1", listOf(program("c1", newStart, "New One")))
@@ -162,19 +167,21 @@ class AppStorageStagingTest {
     }
 
     @Test
-    fun initForTestsRemovesStaleStagingFilesButKeepsCommittedGuide() {
+    fun initForTestsRemovesStaleStagingRowsButKeepsCommittedGuide() {
         val start = 1_800_000_000_000L
         AppStorage.saveEpgSources(listOf(source()))
         AppStorage.savePrograms("s1", listOf(program("c1", start, "Old")))
         AppStorage.beginProgramRefresh("s1")
         AppStorage.appendProgramsBatch("s1", listOf(program("c1", start, "Stale")))
-        assertTrue(File(root, "programs/staging/s1.jsonl").exists())
 
-        AppStorage.initForTests(root)
+        AppStorage.initForTests(root, ::JdbcGuideSql)
+        AppStorage.setClockForTests { testNow }
 
-        assertFalse(File(root, "programs/staging/s1.jsonl").exists())
-        assertFalse(File(root, "programs/staging/s1.idx").exists())
-        assertEquals(listOf("Old"), AppStorage.loadPrograms("s1").map { it.title })
+        assertFalse(AppStorage.commitProgramRefresh("s1"))
+        AppStorage.beginProgramRefresh("s1")
+        AppStorage.appendProgramsBatch("s1", listOf(program("c1", start + 3_600_000L, "Fresh")))
+        assertTrue(AppStorage.commitProgramRefresh("s1"))
+        assertEquals(listOf("Fresh"), AppStorage.loadPrograms("s1").map { it.title })
     }
 
     @Test

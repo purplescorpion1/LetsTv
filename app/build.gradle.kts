@@ -17,8 +17,8 @@ android {
         applicationId = "com.letstv.app"
         minSdk = 26
         targetSdk = 37
-        versionCode = 23
-        versionName = "2.0.8"
+        versionCode = 24
+        versionName = "2.0.9"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
             useSupportLibrary = true
@@ -117,6 +117,8 @@ dependencies {
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20261213")
+    testImplementation("org.xerial:sqlite-jdbc:3.41.2.2")
+    testImplementation("net.sf.kxml:kxml2:2.3.0")
     testImplementation(libs.mockwebserver)
     androidTestImplementation("androidx.test.ext:junit:1.3.0")
     androidTestImplementation("androidx.test.espresso:espresso-core:3.7.0")

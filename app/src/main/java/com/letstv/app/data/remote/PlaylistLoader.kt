@@ -109,16 +109,24 @@ class PlaylistLoader(
         parser: XmltvParser,
         onBatch: (List<com.letstv.app.data.model.Program>) -> Unit,
         onChannelLogo: (channelId: String, logoUrl: String) -> Unit = { _, _ -> },
+        minStopMs: Long = Long.MIN_VALUE,
+        maxStartMs: Long = Long.MAX_VALUE,
     ): Int = withContext(Dispatchers.IO) {
-        var batch = ArrayList<com.letstv.app.data.model.Program>(2048)
+        var batch = ArrayList<com.letstv.app.data.model.Program>(PROGRAM_BATCH_SIZE)
         var total = 0
         openStream(source.url).use { stream ->
-            parser.parse(stream, source.id, onChannelLogo) { program ->
+            parser.parse(
+                stream = stream,
+                epgSourceId = source.id,
+                onChannelLogo = onChannelLogo,
+                minStopMs = minStopMs,
+                maxStartMs = maxStartMs,
+            ) { program ->
                 batch.add(program)
-                if (batch.size >= 2048) {
+                if (batch.size >= PROGRAM_BATCH_SIZE) {
                     onBatch(batch)
                     total += batch.size
-                    batch = ArrayList(2048)
+                    batch = ArrayList(PROGRAM_BATCH_SIZE)
                 }
             }
         }
@@ -422,6 +430,7 @@ class PlaylistLoader(
         const val MAX_API_BYTES = 64L * 1_048_576L
         const val MAX_REDIRECTS = 10
         const val PLAYLIST_CALL_TIMEOUT_SECONDS = 120L
+        const val PROGRAM_BATCH_SIZE = 8192
         val REDIRECT_CODES = setOf(301, 302, 303, 307, 308)
     }
 }

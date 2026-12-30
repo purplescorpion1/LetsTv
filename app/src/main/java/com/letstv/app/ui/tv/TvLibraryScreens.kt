@@ -889,24 +889,19 @@ fun TvEpgSourcesScreen(
     }
 
     fun refreshAllSources() {
-        if (refreshingAll) return
+        if (refreshingAll || sources.isEmpty()) return
         refreshingAll = true
         message = null
         scope.launch {
-            var failures = 0
-            val all = runCatching {
-                withContext(Dispatchers.IO) { AppModule.epg.allSources() }
-            }.getOrDefault(emptyList())
-            for (source in all) {
-                runCatching { AppModule.epg.refresh(source) }.onFailure {
-                    failures++
-                    message = it.message ?: "EPG refresh failed"
+            try {
+                val result = AppModule.epg.refreshAll()
+                if (result.failures > 0) {
+                    message = result.lastError
+                        ?: "${result.failures} guide source${if (result.failures == 1) "" else "s"} failed to refresh"
                 }
-            }
-            refreshingAll = false
-            reload()
-            if (failures > 0 && message == null) {
-                message = "$failures guide source${if (failures == 1) "" else "s"} failed to refresh"
+            } finally {
+                refreshingAll = false
+                reload()
             }
         }
     }

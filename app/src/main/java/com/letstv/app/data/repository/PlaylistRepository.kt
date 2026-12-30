@@ -37,6 +37,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Playlist lifecycle: add → fetch → parse → store; refresh replaces the channel set wholesale.
@@ -720,6 +721,12 @@ class EpgRepository(
         return refresh(source)
     }
 
+    data class RefreshAllResult(
+        val refreshed: Int,
+        val failures: Int,
+        val lastError: String?,
+    )
+
     suspend fun refresh(source: EpgSource): EpgSource {
         val deferred = synchronized(refreshLock) {
             inFlightRefreshes[source.id] ?: scope.async {
@@ -732,13 +739,37 @@ class EpgRepository(
         return deferred.await()
     }
 
+    /** Refreshes every source in the guide library sequentially so huge XMLTV feeds do not contend. */
+    suspend fun refreshAll(): RefreshAllResult {
+        val all = withContext(Dispatchers.IO) { allSources() }
+        var refreshed = 0
+        var failures = 0
+        var lastError: String? = null
+        for (source in all) {
+            try {
+                refresh(source)
+                refreshed++
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                failures++
+                lastError = e.message ?: "EPG refresh failed"
+            }
+        }
+        return RefreshAllResult(
+            refreshed = refreshed,
+            failures = failures,
+            lastError = lastError,
+        )
+    }
+
     private suspend fun runRefresh(source: EpgSource): EpgSource {
         var committed = false
         return try {
             var count = 0
-            // Every refresh builds in programs/staging/<sourceId>.* and only replaces the
-            // committed guide on success, so a failed/cancelled refresh never leaves a partial
-            // guide or strips the previous one from browse.
+            // Every refresh stages rows in invisible generations and only replaces the committed
+            // guide on success, so a failed/cancelled refresh never leaves a partial guide or
+            // strips the previous one from browse.
             AppStorage.beginProgramRefresh(source.id)
             val onBatch: (List<Program>) -> Unit = { batch ->
                 AppStorage.appendProgramsBatch(source.id, batch)
@@ -760,11 +791,19 @@ class EpgRepository(
                 val activeLoader = loader
                     ?: throw StalkerException("Guide loader is not configured")
                 val logos = LinkedHashMap<String, String>()
-                activeLoader.loadPrograms(source, xmltvParser, onBatch) { channelId, logoUrl ->
-                    if (channelId.isNotBlank() && logoUrl.isNotBlank()) {
-                        logos[channelId] = logoUrl
-                    }
-                }
+                val (minStopMs, maxStartMs) = AppStorage.retentionWindowBounds()
+                activeLoader.loadPrograms(
+                    source = source,
+                    parser = xmltvParser,
+                    onBatch = onBatch,
+                    onChannelLogo = { channelId, logoUrl ->
+                        if (channelId.isNotBlank() && logoUrl.isNotBlank()) {
+                            logos[channelId] = logoUrl
+                        }
+                    },
+                    minStopMs = minStopMs,
+                    maxStartMs = maxStartMs,
+                )
                 channelLogos = logos
             }
             val latest = AppStorage.loadEpgSources().firstOrNull { it.id == source.id }
@@ -778,7 +817,11 @@ class EpgRepository(
                 lastError = null,
             )
             committed = AppStorage.commitProgramRefresh(source.id, channelLogos, updated)
-            if (committed) updated else latest
+            if (committed) {
+                updated.copy(programCount = AppStorage.storedProgramCount(source.id))
+            } else {
+                latest
+            }
         } catch (e: Exception) {
             // Drop the partial stage; committed programmes and logos stay untouched.
             runCatching { AppStorage.abortProgramRefresh(source.id) }
@@ -816,9 +859,10 @@ class EpgRepository(
         val now = clock()
         val channels = preloadedChannels ?: AppStorage.loadChannels(playlistId)
         val currentGuide = preloadedGuideWindow ?: AppStorage.loadGuideWindow(
-            playlistId,
-            now,
-            now + EPG_AUTO_REFRESH_WINDOW_MS,
+            playlistId = playlistId,
+            from = now,
+            to = now + EPG_AUTO_REFRESH_WINDOW_MS,
+            channelIds = channels.mapTo(HashSet(channels.size)) { it.guideKey },
         )
         val toRefresh = EpgRefreshPolicy.sourcesToRefresh(
             sources = sources,

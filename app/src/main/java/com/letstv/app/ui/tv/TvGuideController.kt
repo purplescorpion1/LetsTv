@@ -234,8 +234,34 @@ class TvGuideController(
     private val loadMutex = Mutex()
     private val loadStateLock = Any()
     private var loadGeneration = 0L
+    private var loadedEpgRevision = -1L
+    private var loadedPreferencesRevision = -1L
+    private var loadedPlaylistStamp: String? = null
+    private var loadedWindowStart = Long.MIN_VALUE
+    private var loadedHasSources = false
 
     private fun currentLoadGeneration(): Long = synchronized(loadStateLock) { loadGeneration }
+
+    private fun playlistSignature(playlist: Playlist, playlistId: String): String {
+        val (len, mtime) = com.letstv.app.data.local.AppStorage.channelsFileLengthAndModified(playlistId)
+        return "${playlist.updatedAt}|${playlist.channelOrder}|${playlist.groupOrder}|" +
+            "${playlist.groupChannelOrder.hashCode()}|${playlist.hiddenGroups.hashCode()}|" +
+            "${playlist.logoPreference}|${playlist.channelCount}|$len|$mtime"
+    }
+
+    private fun timelineFor(
+        filtered: List<Channel>,
+        windowGuide: Map<String, List<Program>>,
+        anchorNow: Long,
+    ): Triple<Long, Long, List<Program>> {
+        val (rawOrigin, rawEnd) = TvGuideMath.timelineBounds(filtered, windowGuide, anchorNow)
+        val hasMissing = filtered.any { windowGuide[it.guideKey].isNullOrEmpty() }
+        if (!hasMissing) return Triple(rawOrigin, rawEnd, emptyList())
+        val hour = 60 * 60_000L
+        val origin = minOf(rawOrigin, Math.floorDiv(rawOrigin, hour) * hour)
+        val end = maxOf(rawEnd, -Math.floorDiv(-rawEnd, hour) * hour)
+        return Triple(origin, end, TvGuideMath.dummyPrograms(TvGuideMath.DUMMY_EPG_SOURCE, origin, end))
+    }
 
     suspend fun load(
         playlistId: String,
@@ -251,14 +277,23 @@ class TvGuideController(
         val previousFocusTime = focusTime
         val previousAtLive = atLive
         val previousPastBrowse = pastBrowse
-        // Release the previous guide map before the replacement is allocated. Keeping the old
-        // window live while parsing the new one doubles the largest object in the app and is what
-        // tips a TV box near its heap limit during an EPG refresh or a large playlist switch.
-        if (guide.isNotEmpty()) guide = emptyMap()
         val anchorNow = System.currentTimeMillis()
         val windowStart = Math.floorDiv(anchorNow - GUIDE_WINDOW_PAST_MS, GUIDE_WINDOW_STEP_MS) *
             GUIDE_WINDOW_STEP_MS
         val windowEnd = windowStart + GUIDE_WINDOW_PAST_MS + GUIDE_WINDOW_FUTURE_MS
+        val epgRev = AppModule.epg.guideRevision.value
+        val prefRev = AppModule.playlists.preferencesRevision.value
+        val canFastSwitchGroup = reuseCache &&
+            !initial &&
+            allChannels.isNotEmpty() &&
+            loadedWindowStart == windowStart &&
+            loadedEpgRevision == epgRev &&
+            loadedPreferencesRevision == prefRev &&
+            (guide.isNotEmpty() || !loadedHasSources)
+        // Release the previous guide map before the replacement is allocated. Keeping the old
+        // window live while parsing the new one doubles the largest object in the app and is what
+        // tips a TV box near its heap limit during an EPG refresh or a large playlist switch.
+        if (!canFastSwitchGroup && guide.isNotEmpty()) guide = emptyMap()
         val loaded = withContext(Dispatchers.IO) {
             val jobContext = coroutineContext
             loadMutex.withLock {
@@ -266,7 +301,6 @@ class TvGuideController(
                 if (generation != currentLoadGeneration()) return@withLock null
                 jobContext.ensureActive()
                 val playlist = AppModule.playlists.playlist(playlistId)
-                val cachedPlaylist = playlist?.let { AppTvGuideCache.loadPlaylist(it) }
                 val resolvedGroupKey = if (
                     groupKey != Playlist.GROUP_ALL &&
                     groupKey != Playlist.GROUP_FAVORITES &&
@@ -276,10 +310,30 @@ class TvGuideController(
                 } else {
                     groupKey
                 }
+                val stamp = playlist?.let { playlistSignature(it, playlistId) }
+                if (canFastSwitchGroup && playlist != null && stamp == loadedPlaylistStamp) {
+                    val filtered = AppTvGuideCache.loadPlaylist(playlist).channelsForGroup(resolvedGroupKey)
+                    val windowGuide = this@TvGuideController.guide
+                    val (origin, end, dummy) = timelineFor(filtered, windowGuide, anchorNow)
+                    return@withLock Loaded(
+                        playlist = playlist,
+                        allChannels = this@TvGuideController.allChannels,
+                        filtered = filtered,
+                        groupNames = this@TvGuideController.groups,
+                        guide = windowGuide,
+                        origin = origin,
+                        end = end,
+                        dummyPrograms = dummy,
+                        groupKey = resolvedGroupKey,
+                        epgLogos = this@TvGuideController.epgLogos,
+                    )
+                }
+                val cachedPlaylist = playlist?.let { AppTvGuideCache.loadPlaylist(it) }
                 val all = cachedPlaylist?.orderedAllChannels ?: emptyList()
                 val names = cachedPlaylist?.groupNames ?: emptyList()
                 val filtered = cachedPlaylist?.channelsForGroup(resolvedGroupKey) ?: emptyList()
                 jobContext.ensureActive()
+                val hasSources = AppModule.epg.sources(playlistId).isNotEmpty()
                 val windowGuide = if (cachedPlaylist != null) {
                     AppTvGuideCache.loadGuide(playlistId, cachedPlaylist, windowStart, windowEnd) {
                         jobContext.isActive && generation == currentLoadGeneration()
@@ -288,26 +342,17 @@ class TvGuideController(
                     emptyMap()
                 }
                 jobContext.ensureActive()
-                val (rawOrigin, rawEnd) = TvGuideMath.timelineBounds(filtered, windowGuide, anchorNow)
-                val hasMissing = filtered.any { windowGuide[it.guideKey].isNullOrEmpty() }
-                val origin: Long
-                val end: Long
-                val dummy: List<Program>
-                if (hasMissing) {
-                    val hour = 60 * 60_000L
-                    origin = minOf(rawOrigin, Math.floorDiv(rawOrigin, hour) * hour)
-                    end = maxOf(rawEnd, -Math.floorDiv(-rawEnd, hour) * hour)
-                    dummy = TvGuideMath.dummyPrograms(TvGuideMath.DUMMY_EPG_SOURCE, origin, end)
-                } else {
-                    origin = rawOrigin
-                    end = rawEnd
-                    dummy = emptyList()
-                }
+                val (origin, end, dummy) = timelineFor(filtered, windowGuide, anchorNow)
                 val epgLogos = if (playlist != null) {
                     runCatching { AppModule.epg.channelLogos(playlistId) }.getOrDefault(emptyMap())
                 } else {
                     emptyMap()
                 }
+                loadedEpgRevision = epgRev
+                loadedPreferencesRevision = prefRev
+                loadedPlaylistStamp = stamp
+                loadedWindowStart = windowStart
+                loadedHasSources = hasSources
                 Loaded(playlist, all, filtered, names, windowGuide, origin, end, dummy, resolvedGroupKey, epgLogos)
             }
         } ?: return

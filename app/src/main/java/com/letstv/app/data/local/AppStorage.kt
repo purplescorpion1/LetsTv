@@ -10,28 +10,21 @@ import com.letstv.app.data.model.RecordingTask
 import com.letstv.app.data.model.orderPlaylists
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.BufferedInputStream
-import java.io.BufferedOutputStream
-import java.io.DataInputStream
-import java.io.DataOutputStream
 import java.io.File
-import java.io.FileOutputStream
 import java.io.IOException
-import java.io.RandomAccessFile
 import java.util.concurrent.CancellationException
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
- * File-backed store. Playlists and guide sources use JSON arrays; channels and programmes use
- * JSON Lines. Writes go through a temporary file and rename, so an interrupted refresh cannot
- * leave a half-written collection on disk.
+ * File-backed store. Playlists and guide sources use JSON arrays; channels use JSON Lines.
+ * Programmes live in one SQLite database with a rolling 2-day-past / 7-day-ahead retention window;
+ * refreshes stage rows in the database and publish them in a single transaction.
  *
  * Layout under filesDir/letstv:
  *   playlists.json
  *   channels/<playlistId>.jsonl — one channel per line, written atomically
  *   epg/sources.json          — one global guide library, each source lists its playlists
- *   programs/<epgSourceId>.jsonl — one programme per line, append-only during refresh
- *   programs/<epgSourceId>.idx   — hour-bucket byte index into the .jsonl
+ *   programs/guide.db         — SQLite programmes (committed + in-flight generations) and metadata
  */
 object AppStorage {
 
@@ -90,6 +83,26 @@ object AppStorage {
     @Volatile
     private var overrideRootDir: File? = null
 
+    /** Test-only clock override for deterministic retention-window assertions. */
+    @Volatile
+    private var clockOverride: (() -> Long)? = null
+
+    /** Opens the guide database; tests inject the JVM JDBC driver implementation. */
+    private var guideSqlFactory: ((File) -> GuideSql)? = null
+
+    private var guideStore: GuideStore? = null
+    private val guideRefLock = Any()
+    private val channelsLock = Any()
+    private val channelsCache = LinkedHashMap<String, List<Channel>>(8, 0.75f, true)
+    private var cachedChannelTotal = 0
+
+    private const val MAX_CACHED_CHANNEL_PLAYLISTS = 6
+    private const val MAX_CACHED_TOTAL_CHANNELS = 30_000
+    private const val CHANNEL_STREAM_BUFFER_BYTES = 32_768
+
+    /** Incremented on init/clear so a background guide-init thread from an older lifecycle exits. */
+    private var storageEpoch = 0L
+
     // Process-lifetime caches for the small JSON collections. Everything in the app writes through
     // this object, so invalidation is exact: no mtime checks, no repeated JSON parses on every
     // playlist/group switch. Channel/programme/logo payloads keep their own bounded caches.
@@ -103,42 +116,112 @@ object AppStorage {
     private var epgSourcesCache: List<EpgSource>? = null
     private val epgChannelLogosCache = HashMap<String, Map<String, String>>()
 
+    @Synchronized
     fun init(context: Context) {
+        storageEpoch++
         this.context = context.applicationContext
         overrideRootDir = null
+        clockOverride = null
+        closeGuideStore()
+        guideSqlFactory = { file -> AndroidGuideSql(file) }
         synchronized(this) {
             playlistsCache = null
             playlistOrderCache = null
             epgSourcesCache = null
             epgChannelLogosCache.clear()
-            programStages.clear()
         }
+        clearChannelCache()
         rootDir.mkdirs()
         channelsDir.mkdirs()
         epgDir.mkdirs()
         programsDir.mkdirs()
-        // Any staging folder left over from a killed process is an incomplete refresh; the last
-        // committed guide is still the one in programs/<id>.jsonl and stays untouched.
-        stagingDir.deleteRecursively()
+        // Legacy JSONL staging files from older builds are always abandoned refresh artifacts.
+        File(programsDir, "staging").deleteRecursively()
         migrateLegacyEpgLibrary()
         pruneOrphanLogoCache()
+        // Open/upgrade/migrate the guide database off the main thread so a one-time v1->v2
+        // compaction or legacy JSONL import never blocks app startup. Any guide query waits on
+        // the store lock from its own IO dispatcher instead of blocking the UI thread.
+        val epoch = storageEpoch
+        Thread({ ensureGuideReadyForEpoch(epoch) }, "letstv-guide-init").apply {
+            isDaemon = true
+            start()
+        }
     }
 
-    /** Test-only entry point: points storage at [directory] without an Android Context. */
-    internal fun initForTests(directory: File) {
-        overrideRootDir = directory
-        synchronized(this) {
-            playlistsCache = null
-            playlistOrderCache = null
-            epgSourcesCache = null
-            epgChannelLogosCache.clear()
-            programStages.clear()
+    private fun ensureGuideReadyForEpoch(epoch: Long) {
+        val store = synchronized(this) {
+            if (storageEpoch != epoch) return
+            guide()
         }
+        try {
+            store.ensureReady()
+        } catch (_: Exception) {
+            // Next guide access retries initialization and surfaces any persistent failure.
+        }
+    }
+
+    /**
+     * Test-only entry point: points storage at [directory] without an Android Context.
+     * [openSql] supplies the JDBC-backed [GuideSql] implementation for the test JVM.
+     */
+    @Synchronized
+    internal fun initForTests(directory: File, openSql: (File) -> GuideSql) {
+        storageEpoch++
+        closeGuideStore()
+        overrideRootDir = directory
+        clockOverride = null
+        guideSqlFactory = openSql
+        playlistsCache = null
+        playlistOrderCache = null
+        epgSourcesCache = null
+        epgChannelLogosCache.clear()
+        clearChannelCache()
         rootDir.mkdirs()
         channelsDir.mkdirs()
         epgDir.mkdirs()
         programsDir.mkdirs()
-        stagingDir.deleteRecursively()
+        File(programsDir, "staging").deleteRecursively()
+    }
+
+    /** Test-only deterministic clock for the guide retention window. */
+    internal fun setClockForTests(provider: () -> Long) {
+        clockOverride = provider
+    }
+
+    /** Test-only cleanup so the SQLite connection does not outlive the test's temp folder. */
+    internal fun closeGuideDatabaseForTests() {
+        closeGuideStore()
+    }
+
+    private fun nowMs(): Long = clockOverride?.invoke() ?: System.currentTimeMillis()
+
+    /** Retention window `[minStopMs, maxStartMs)` anchored to the same clock as [GuideStore]. */
+    fun retentionWindowBounds(): Pair<Long, Long> {
+        val now = nowMs()
+        return (now - GUIDE_RETENTION_PAST_MS) to (now + GUIDE_RETENTION_FUTURE_MS)
+    }
+
+    private fun closeGuideStore() {
+        synchronized(guideRefLock) {
+            try {
+                guideStore?.close()
+            } catch (_: Exception) {
+                // Closing a broken/partial database must not block re-init or account clearing.
+            }
+            guideStore = null
+        }
+    }
+
+    private fun guide(): GuideStore {
+        synchronized(guideRefLock) {
+            guideStore?.let { return it }
+            val factory = guideSqlFactory ?: error("AppStorage.init() was not called")
+            programsDir.mkdirs()
+            val store = GuideStore(factory(File(programsDir, "guide.db")), programsDir) { nowMs() }
+            guideStore = store
+            return store
+        }
     }
 
     /** Removes logo-cache owner folders left behind by playlists deleted while the app was closed. */
@@ -169,11 +252,8 @@ object AppStorage {
         val file = File(channelsDir, "$playlistId.jsonl")
         return if (file.exists()) file.length() to file.lastModified() else 0L to 0L
     }
-    @Synchronized
-    fun programsFileLengthAndModified(epgSourceId: String): Pair<Long, Long> {
-        val file = programsFile(epgSourceId)
-        return if (file.exists()) file.length() to file.lastModified() else 0L to 0L
-    }
+    fun programsStoreStamp(epgSourceId: String): Pair<Long, Long> =
+        guide().sourceStamp(epgSourceId)
 
     // ---------------------------------------------------------------- playlists
 
@@ -263,34 +343,74 @@ object AppStorage {
         if (logoNeutral) notifyPlaylistStateChanged(playlist.id) else notifyPlaylistChanged(playlist.id)
     }
 
-    @Synchronized
     fun deletePlaylist(id: String) {
-        // Detach the playlist from the guide library first; a source left with no playlist is
-        // deleted together with its programmes, a shared one keeps its data for the others.
-        val remaining = ArrayList<EpgSource>()
-        loadEpgSources().forEach { source ->
-            if (!source.isLinkedTo(id)) {
-                remaining.add(source)
-            } else {
-                val ids = source.playlistIds.filterNot { it == id }
-                if (ids.isEmpty()) deletePrograms(source.id) else remaining.add(source.copy(playlistIds = ids))
+        val orphanedSources = synchronized(this) {
+            val toDelete = ArrayList<String>()
+            val remaining = ArrayList<EpgSource>()
+            loadEpgSources().forEach { source ->
+                if (!source.isLinkedTo(id)) {
+                    remaining.add(source)
+                } else {
+                    val ids = source.playlistIds.filterNot { it == id }
+                    if (ids.isEmpty()) toDelete.add(source.id) else remaining.add(source.copy(playlistIds = ids))
+                }
             }
+            saveEpgSources(remaining)
+            savePlaylists(loadPlaylists().filterNot { it.id == id })
+            removeCachedChannels(id)
+            File(channelsDir, "$id.jsonl").delete()
+            File(channelsDir, "$id.json").delete()
+            notifyPlaylistDeleted(id)
+            toDelete
         }
-        saveEpgSources(remaining)
-        savePlaylists(loadPlaylists().filterNot { it.id == id })
-        File(channelsDir, "$id.jsonl").delete()
-        File(channelsDir, "$id.json").delete()
-        notifyPlaylistDeleted(id)
+        orphanedSources.forEach { sourceId -> deletePrograms(sourceId) }
     }
 
     // ----------------------------------------------------------------- channels
 
-    @Synchronized
+    private fun clearChannelCache() {
+        synchronized(channelsLock) {
+            channelsCache.clear()
+            cachedChannelTotal = 0
+        }
+    }
+
+    private fun putCachedChannels(playlistId: String, channels: List<Channel>) {
+        synchronized(channelsLock) {
+            channelsCache.remove(playlistId)?.let { prev ->
+                cachedChannelTotal -= prev.size
+            }
+            channelsCache[playlistId] = channels
+            cachedChannelTotal += channels.size
+            val iterator = channelsCache.entries.iterator()
+            while (
+                iterator.hasNext() &&
+                (channelsCache.size > MAX_CACHED_CHANNEL_PLAYLISTS ||
+                    (channelsCache.size > 1 && cachedChannelTotal > MAX_CACHED_TOTAL_CHANNELS))
+            ) {
+                val eldest = iterator.next()
+                cachedChannelTotal -= eldest.value.size
+                iterator.remove()
+            }
+        }
+    }
+
+    private fun removeCachedChannels(playlistId: String) {
+        synchronized(channelsLock) {
+            channelsCache.remove(playlistId)?.let { prev ->
+                cachedChannelTotal -= prev.size
+            }
+        }
+    }
+
     fun loadChannels(playlistId: String): List<Channel> {
+        synchronized(channelsLock) {
+            channelsCache[playlistId]?.let { return it }
+        }
         val file = File(channelsDir, "$playlistId.jsonl")
-        if (file.exists()) {
+        val loaded: List<Channel> = if (file.exists()) {
             val channels = ArrayList<Channel>()
-            file.bufferedReader(Charsets.UTF_8).useLines { lines ->
+            file.bufferedReader(Charsets.UTF_8, CHANNEL_STREAM_BUFFER_BYTES).useLines { lines ->
                 lines.forEach { line ->
                     if (line.isNotBlank()) {
                         runCatching { JsonCodec.channelFromJson(JSONObject(line)) }
@@ -299,20 +419,28 @@ object AppStorage {
                     }
                 }
             }
-            return channels
+            channels
+        } else {
+            // Read the v1 single-array format once. The next successful save migrates it to JSONL.
+            val legacy = File(channelsDir, "$playlistId.json")
+            if (!legacy.exists()) {
+                emptyList()
+            } else {
+                runCatching {
+                    JsonCodec.channelsFromJson(JSONArray(legacy.readText()))
+                }.getOrElse { emptyList() }
+            }
         }
-
-        // Read the v1 single-array format once. The next successful save migrates it to JSONL.
-        val legacy = File(channelsDir, "$playlistId.json")
-        if (!legacy.exists()) return emptyList()
-        return runCatching {
-            JsonCodec.channelsFromJson(JSONArray(legacy.readText()))
-        }.getOrElse { emptyList() }
+        putCachedChannels(playlistId, loaded)
+        return loaded
     }
 
-    @Synchronized
     fun saveChannels(playlistId: String, channels: List<Channel>) {
-        writeChannelsFile(playlistId, channels)
+        val snapshot = channels.toList()
+        synchronized(channelsLock) {
+            writeChannelsFile(playlistId, snapshot)
+            putCachedChannels(playlistId, snapshot)
+        }
         notifyPlaylistChanged(playlistId)
     }
 
@@ -320,7 +448,7 @@ object AppStorage {
         val target = File(channelsDir, "$playlistId.jsonl")
         target.parentFile?.mkdirs()
         val temporary = File(target.parentFile, target.name + ".tmp")
-        temporary.bufferedWriter(Charsets.UTF_8).use { writer ->
+        temporary.bufferedWriter(Charsets.UTF_8, CHANNEL_STREAM_BUFFER_BYTES).use { writer ->
             channels.forEach { channel ->
                 writer.write(JsonCodec.channelToJson(channel).toString())
                 writer.newLine()
@@ -336,11 +464,13 @@ object AppStorage {
         File(channelsDir, "$playlistId.json").delete()
     }
 
-    @Synchronized
     fun setFavorite(playlistId: String, channelId: String, favorite: Boolean) {
-        val all = loadChannels(playlistId)
-        val updated = all.map { if (it.id == channelId) it.copy(favorite = favorite) else it }
-        writeChannelsFile(playlistId, updated)
+        synchronized(channelsLock) {
+            val all = loadChannels(playlistId)
+            val updated = all.map { if (it.id == channelId) it.copy(favorite = favorite) else it }
+            writeChannelsFile(playlistId, updated)
+            putCachedChannels(playlistId, updated)
+        }
         // Favourites change guide summaries but never logo URLs.
         notifyPlaylistStateChanged(playlistId)
     }
@@ -421,25 +551,30 @@ object AppStorage {
     }
 
     /** Removes one playlist from a shared guide; deletes the source when it was the last one. */
-    @Synchronized
     fun detachEpgSource(sourceId: String, playlistId: String) {
-        val all = loadEpgSources()
-        val source = all.firstOrNull { it.id == sourceId } ?: return
-        val ids = source.playlistIds.filterNot { it == playlistId }
-        if (ids.isEmpty()) {
-            saveEpgSources(all.filterNot { it.id == sourceId })
-            deletePrograms(sourceId)
-        } else {
-            saveEpgSources(all.map { if (it.id == sourceId) it.copy(playlistIds = ids) else it })
+        val shouldDelete = synchronized(this) {
+            val all = loadEpgSources()
+            val source = all.firstOrNull { it.id == sourceId } ?: return
+            val ids = source.playlistIds.filterNot { it == playlistId }
+            val deleteProgramsNow = ids.isEmpty()
+            if (deleteProgramsNow) {
+                saveEpgSources(all.filterNot { it.id == sourceId })
+            } else {
+                saveEpgSources(all.map { if (it.id == sourceId) it.copy(playlistIds = ids) else it })
+            }
+            deleteProgramsNow
         }
+        if (shouldDelete) deletePrograms(sourceId)
         notifyEpgChanged(listOf(playlistId))
     }
 
-    @Synchronized
     fun deleteEpgSource(sourceId: String) {
-        val all = loadEpgSources()
-        val affected = all.firstOrNull { it.id == sourceId }?.playlistIds.orEmpty()
-        saveEpgSources(all.filterNot { it.id == sourceId })
+        val affected = synchronized(this) {
+            val all = loadEpgSources()
+            val affectedIds = all.firstOrNull { it.id == sourceId }?.playlistIds.orEmpty()
+            saveEpgSources(all.filterNot { it.id == sourceId })
+            affectedIds
+        }
         deletePrograms(sourceId)
         if (affected.isNotEmpty()) notifyEpgChanged(affected)
     }
@@ -528,45 +663,13 @@ object AppStorage {
     }
 
     // ----------------------------------------------------------------- programs
-    // Programmes are stored as JSON Lines (one object per line). A refresh appends batches and
-    // never rewrites the file, so a 500k-programme guide stays linear instead of quadratic.
+    // Programmes live in SQLite (programs/guide.db) with a rolling retention window of 2 days in
+    // the past through 7 days in the future. A refresh writes a private generation that readers
+    // ignore; commit flips the committed generation in one small transaction, so failed/cancelled
+    // refreshes keep the previous guide untouched and publishing never copies rows.
 
-    private fun programsFile(epgSourceId: String) = File(programsDir, "$epgSourceId.jsonl")
-    private fun programsIndexFile(epgSourceId: String) = File(programsDir, "$epgSourceId.idx")
+    fun loadPrograms(epgSourceId: String): List<Program> = guide().loadPrograms(epgSourceId)
 
-    /**
-     * Refreshes write into `programs/staging/` and only replace the committed `.jsonl`/`.idx` pair
-     * on success. A failed, cancelled or killed refresh therefore leaves the previously committed
-     * guide (and its XMLTV channel logos) fully browseable instead of half-replaced.
-     */
-    private val stagingDir: File get() = File(programsDir, "staging")
-    private fun stagingProgramsFile(epgSourceId: String) = File(stagingDir, "$epgSourceId.jsonl")
-    private fun stagingIndexFile(epgSourceId: String) = File(stagingDir, "$epgSourceId.idx")
-
-    private class ProgramStage(
-        val programsFile: File,
-        val index: GuideIndex,
-    )
-
-    private val programStages = HashMap<String, ProgramStage>()
-
-    @Synchronized
-    fun loadPrograms(epgSourceId: String): List<Program> {
-        val file = programsFile(epgSourceId)
-        if (!file.exists()) return emptyList()
-        val out = ArrayList<Program>(4096)
-        runCatching {
-            file.forEachLine { line ->
-                if (line.isNotBlank()) {
-                    runCatching { JsonCodec.programFromJson(JSONObject(line)) }
-                        .getOrNull()?.let(out::add)
-                }
-            }
-        }
-        return out
-    }
-
-    @Synchronized
     fun savePrograms(epgSourceId: String, programs: List<Program>) {
         beginProgramRefresh(epgSourceId)
         appendProgramsBatch(epgSourceId, programs)
@@ -575,129 +678,99 @@ object AppStorage {
     }
 
     /** Starts a staged programme refresh for [epgSourceId], replacing any abandoned stage. */
-    @Synchronized
     fun beginProgramRefresh(epgSourceId: String) {
-        programStages.remove(epgSourceId)
-        discardStageFiles(epgSourceId)
-        stagingDir.mkdirs()
-        programStages[epgSourceId] = ProgramStage(stagingProgramsFile(epgSourceId), GuideIndex())
+        guide().beginStage(epgSourceId)
     }
 
-    /**
-     * Appends one parse batch to the in-flight stage for [epgSourceId] and records its byte ranges
-     * in the stage's hour index. Committed files are never touched until [commitProgramRefresh].
-     */
-    @Synchronized
+    /** Appends one parse batch to the in-flight stage for [epgSourceId]. */
     fun appendProgramsBatch(epgSourceId: String, programs: List<Program>) {
         if (programs.isEmpty()) return
-        val stage = programStages.getOrPut(epgSourceId) {
-            stagingDir.mkdirs()
-            ProgramStage(stagingProgramsFile(epgSourceId), GuideIndex())
-        }
-        val file = stage.programsFile
-        file.parentFile?.mkdirs()
-        var position = file.length()
-        BufferedOutputStream(FileOutputStream(file, true), 64 * 1024).use { out ->
-            programs.forEach { program ->
-                val bytes = JsonCodec.programToJson(program).toString().toByteArray(Charsets.UTF_8)
-                out.write(bytes)
-                out.write('\n'.code)
-                stage.index.add(program.start, program.stop, position, bytes.size)
-                position += bytes.size + 1
-            }
-        }
+        guide().appendStage(epgSourceId, programs)
     }
 
-    /** Abandons a staged refresh and removes its partial files; committed guide stays as-is. */
-    @Synchronized
+    /** Abandons a staged refresh and removes its partial rows; committed guide stays as-is. */
     fun abortProgramRefresh(epgSourceId: String) {
-        programStages.remove(epgSourceId)
-        discardStageFiles(epgSourceId)
+        guide().abortStage(epgSourceId)
     }
 
     /**
-     * Atomically publishes the staged programmes for [epgSourceId]. The staged `.jsonl` and `.idx`
-     * are moved over the committed pair, [channelLogos] (when non-null) replaces the XMLTV channel
-     * logos, and [updatedSource] (when non-null) replaces the source metadata. Listeners get one
-     * `onEpgChanged` fan-out after everything is in place.
+     * Atomically publishes the staged programmes for [epgSourceId] in one SQLite transaction,
+     * replaced by [channelLogos] (when non-null) and [updatedSource] (when non-null). Listeners get
+     * one `onEpgChanged` fan-out after everything is in place.
      *
      * Returns false when [updatedSource] names a source that was deleted while refreshing.
      */
-    @Synchronized
     fun commitProgramRefresh(
         epgSourceId: String,
         channelLogos: Map<String, String>? = null,
         updatedSource: EpgSource? = null,
     ): Boolean {
-        val stage = programStages.remove(epgSourceId) ?: return false
-        val allSources = loadEpgSources()
-        val existing = allSources.firstOrNull { it.id == epgSourceId }
-        if (updatedSource != null && existing == null) {
-            discardStageFiles(epgSourceId)
+        val store = guide()
+        if (!store.hasActiveStage(epgSourceId)) return false
+        val existingBefore = synchronized(this) {
+            loadEpgSources().firstOrNull { it.id == epgSourceId }
+        }
+        if (updatedSource != null && existingBefore == null) {
+            store.abortStage(epgSourceId)
             return false
         }
-        try {
-            if (!stage.programsFile.exists()) {
-                stage.programsFile.parentFile?.mkdirs()
-                stage.programsFile.createNewFile()
+        val storedCount = try {
+            store.commitStage(epgSourceId) ?: return false
+        } catch (e: Exception) {
+            try {
+                store.abortStage(epgSourceId)
+            } catch (_: Exception) {
+                // Preserve the original commit failure.
             }
-            val dataLength = stage.programsFile.length()
-            val stagingIndex = stagingIndexFile(epgSourceId)
-            stage.index.write(stagingIndex, dataLength)
-            replaceFile(stage.programsFile, programsFile(epgSourceId))
-            replaceFile(stagingIndex, programsIndexFile(epgSourceId))
-            if (channelLogos != null) saveEpgChannelLogos(epgSourceId, channelLogos)
-            var affected = existing?.playlistIds.orEmpty()
-            if (updatedSource != null && existing != null) {
-                val next = allSources.toMutableList()
-                val idx = next.indexOfFirst { it.id == epgSourceId }
-                next[idx] = updatedSource
-                saveEpgSources(next)
-                affected = (affected + updatedSource.playlistIds).distinct()
+            throw e
+        }
+        try {
+            val affected = synchronized(this) {
+                val allSources = loadEpgSources()
+                val existing = allSources.firstOrNull { it.id == epgSourceId }
+                if (channelLogos != null) saveEpgChannelLogos(epgSourceId, channelLogos)
+                var list = existing?.playlistIds.orEmpty()
+                if (updatedSource != null && existing != null) {
+                    val next = allSources.toMutableList()
+                    val idx = next.indexOfFirst { it.id == epgSourceId }
+                    next[idx] = updatedSource.copy(programCount = storedCount)
+                    saveEpgSources(next)
+                    list = (list + updatedSource.playlistIds).distinct()
+                }
+                list
             }
             if (affected.isNotEmpty()) notifyEpgChanged(affected)
             return true
         } catch (e: Exception) {
-            discardStageFiles(epgSourceId)
+            try {
+                store.abortStage(epgSourceId)
+            } catch (_: Exception) {
+                // Preserve the original metadata/listener failure.
+            }
             throw e
         }
     }
 
-    private fun discardStageFiles(epgSourceId: String) {
-        stagingProgramsFile(epgSourceId).delete()
-        stagingIndexFile(epgSourceId).delete()
-    }
+    fun hasPrograms(epgSourceId: String): Boolean = guide().hasPrograms(epgSourceId)
 
-    @Synchronized
-    fun hasPrograms(epgSourceId: String): Boolean {
-        val file = programsFile(epgSourceId)
-        return file.exists() && file.length() > 0L
-    }
-
-    @Synchronized
     fun deletePrograms(epgSourceId: String) {
-        programsFile(epgSourceId).delete()
-        programsIndexFile(epgSourceId).delete()
-        programStages.remove(epgSourceId)
-        discardStageFiles(epgSourceId)
+        guide().deleteSource(epgSourceId)
         deleteEpgChannelLogos(epgSourceId)
     }
 
     /** All programmes from every source attached to [playlistId], sorted by start time. */
-    @Synchronized
     fun loadProgramsForPlaylist(playlistId: String): List<Program> =
         sourcesForPlaylist(playlistId)
             .flatMap { loadPrograms(it.id) }
             .sortedBy { it.start }
 
+    /** Retained programme count stored for [epgSourceId]. */
+    fun storedProgramCount(epgSourceId: String): Int = guide().storedCount(epgSourceId)
+
     /**
-     * Programmes grouped by XMLTV channel id for the [from, to) window.
-     *
-     * Reads the hour-bucket index first and touches only the lines that can overlap the window.
-     * A guide without an index (first run after an upgrade, or an interrupted refresh) gets one
-     * rebuilt in a single sequential pass, then is read normally.
+     * Programmes grouped by XMLTV channel id for the [from, to) window. Queries SQLite directly
+     * with an optional channel filter, so unrelated channels/hours never leave the database.
      */
-    @Synchronized
     fun loadGuideWindow(
         playlistId: String,
         from: Long,
@@ -705,60 +778,15 @@ object AppStorage {
         channelIds: Set<String>? = null,
         isActive: () -> Boolean = { true },
     ): Map<String, List<Program>> {
+        if (!isActive()) throw CancellationException("Guide load cancelled")
+        val channelList = channelIds?.let { ids -> ids.filter { it.isNotBlank() }.distinct() }
+        if (channelList != null && channelList.isEmpty()) return emptyMap()
+        val store = guide()
         val out = HashMap<String, MutableList<Program>>()
         sourcesForPlaylist(playlistId).forEach { source ->
             if (!isActive()) throw CancellationException("Guide load cancelled")
-            val file = programsFile(source.id)
-            if (!file.exists()) return@forEach
-            val length = file.length()
-            if (length == 0L) return@forEach
-
-            val entries = readIndexEntries(source.id, length, from, to)
-                ?: run {
-                    rebuildIndex(source.id, file, isActive)
-                    readIndexEntries(source.id, file.length(), from, to)
-                }
-                ?: return@forEach
-            if (entries.isEmpty()) return@forEach
-
-            entries.sort()
-            var previous = -1L
-            var scanned = 0
-            RandomAccessFile(file, "r").use { raf ->
-                entries.forEach { packed ->
-                    if ((scanned++ and 0xFF) == 0 && !isActive()) {
-                        throw CancellationException("Guide load cancelled")
-                    }
-                    val offset = packed ushr LENGTH_BITS
-                    if (offset == previous) return@forEach
-                    previous = offset
-                    val size = (packed and LENGTH_MASK).toInt()
-                    if (size <= 0) return@forEach
-                    raf.seek(offset)
-                    val bytes = ByteArray(size)
-                    raf.readFully(bytes)
-                    val text = String(bytes, Charsets.UTF_8)
-                    if (channelIds != null) {
-                        // Every programme line we write starts with "channelId"; skip the JSON
-                        // parse for channels the caller does not care about (huge XMLTV guides).
-                        val marker = CHANNEL_ID_MARKER
-                        val markerIndex = text.indexOf(marker)
-                        if (markerIndex >= 0) {
-                            val valueStart = markerIndex + marker.length
-                            val valueEnd = text.indexOf('"', valueStart)
-                            if (valueEnd > valueStart && text[valueEnd - 1] != '\\') {
-                                if (text.substring(valueStart, valueEnd) !in channelIds) return@forEach
-                            }
-                        }
-                    }
-                    val program = runCatching {
-                        JsonCodec.programFromJson(JSONObject(text))
-                    }.getOrNull() ?: return@forEach
-                    if (channelIds != null && program.channelId !in channelIds) return@forEach
-                    if (program.stop > from && program.start < to) {
-                        out.getOrPut(program.channelId) { ArrayList() }.add(program)
-                    }
-                }
+            store.loadWindow(source.id, from, to, channelList, isActive) { program ->
+                out.getOrPut(program.channelId) { ArrayList() }.add(program)
             }
         }
         // Sort in place: the lists are freshly built above, and copying them through mapValues
@@ -770,81 +798,23 @@ object AppStorage {
         return out as Map<String, List<Program>>
     }
 
-    private const val CHANNEL_ID_MARKER = "\"channelId\":\""
-
     /**
      * Every stored programme from every source attached to [playlistId], grouped by XMLTV channel
-     * id and sorted by start time. One sequential pass per source file; the TV guide browses the
-     * whole stored guide instead of a fixed time window.
+     * id and sorted by start time.
      */
-    @Synchronized
     fun loadAllGuide(playlistId: String): Map<String, List<Program>> {
+        val store = guide()
         val out = HashMap<String, MutableList<Program>>()
         sourcesForPlaylist(playlistId).forEach { source ->
-            val file = programsFile(source.id)
-            if (!file.exists()) return@forEach
-            runCatching {
-                file.forEachLine { line ->
-                    if (line.isNotBlank()) {
-                        runCatching { JsonCodec.programFromJson(JSONObject(line)) }
-                            .getOrNull()?.let { program ->
-                                out.getOrPut(program.channelId) { ArrayList() }.add(program)
-                            }
-                    }
-                }
+            store.loadAll(source.id) { program ->
+                out.getOrPut(program.channelId) { ArrayList() }.add(program)
             }
         }
-        return out.mapValues { (_, list) -> list.sortedBy { it.start } }
-    }
-
-    private fun readIndexEntries(sourceId: String, dataLength: Long, from: Long, to: Long): LongArray? {
-        val file = programsIndexFile(sourceId)
-        if (!file.exists()) return null
-        return runCatching {
-            DataInputStream(BufferedInputStream(file.inputStream(), 64 * 1024)).use { input ->
-                if (input.readInt() != INDEX_MAGIC) return null
-                if (input.readInt() != INDEX_VERSION) return null
-                if (input.readLong() != dataLength) return null
-                val bucketCount = input.readInt()
-                if (bucketCount < 0 || bucketCount > MAX_BUCKETS) return null
-
-                val firstBucket = Math.floorDiv(from, BUCKET_MS)
-                val lastBucket = Math.floorDiv(maxOf(from, to - 1), BUCKET_MS)
-                val selected = LongList(1024)
-                repeat(bucketCount) {
-                    val bucket = input.readLong()
-                    val count = input.readInt()
-                    if (count < 0 || count > MAX_ENTRIES_PER_BUCKET) return null
-                    val keep = bucket in firstBucket..lastBucket
-                    repeat(count) {
-                        val entry = input.readLong()
-                        if (keep) selected.add(entry)
-                    }
-                }
-                selected.toArray()
-            }
-        }.getOrNull()
-    }
-
-    private fun rebuildIndex(sourceId: String, file: File, isActive: () -> Boolean = { true }) {
-        val builder = GuideIndex()
-        var scanned = 0
-        file.bufferedReader(Charsets.UTF_8).use { reader ->
-            var offset = 0L
-            while (true) {
-                val line = reader.readLine() ?: break
-                if ((scanned++ and 0xFF) == 0 && !isActive()) {
-                    throw CancellationException("Index rebuild cancelled")
-                }
-                val size = line.toByteArray(Charsets.UTF_8).size
-                if (line.isNotBlank() && size.toLong() <= LENGTH_MASK) {
-                    val program = runCatching { JsonCodec.programFromJson(JSONObject(line)) }.getOrNull()
-                    if (program != null) builder.add(program.start, program.stop, offset, size)
-                }
-                offset += size + 1
-            }
+        out.values.forEach { list ->
+            if (list.size > 1) list.sortBy { it.start }
         }
-        builder.write(programsIndexFile(sourceId), file.length())
+        @Suppress("UNCHECKED_CAST")
+        return out as Map<String, List<Program>>
     }
 
     // ---------------------------------------------------------------- recordings
@@ -918,11 +888,13 @@ object AppStorage {
 
     @Synchronized
     fun clearAll() {
-        programStages.clear()
+        storageEpoch++
+        closeGuideStore()
         playlistsCache = null
         playlistOrderCache = null
         epgSourcesCache = null
         epgChannelLogosCache.clear()
+        clearChannelCache()
         rootDir.deleteRecursively()
         rootDir.mkdirs()
         channelsDir.mkdirs()
@@ -972,65 +944,4 @@ object AppStorage {
     }
 }
 
-// Guide index layout: magic, version, byte length of the JSONL it describes, bucket count, then
-// per bucket a start timestamp and the (offset, length) pairs of every line overlapping that hour.
-private const val INDEX_MAGIC = 0x4C545647
-private const val INDEX_VERSION = 1
-private const val BUCKET_MS = 3_600_000L
-private const val LENGTH_BITS = 24
-private const val LENGTH_MASK = 0xFFFFFFL
-private const val MAX_BUCKETS = 1_000_000
-private const val MAX_ENTRIES_PER_BUCKET = 5_000_000
 
-private class LongList(initialCapacity: Int = 16) {
-    private var data = LongArray(initialCapacity)
-    var size = 0
-        private set
-
-    fun add(value: Long) {
-        if (size == data.size) data = data.copyOf(data.size * 2)
-        data[size++] = value
-    }
-
-    operator fun get(index: Int): Long = data[index]
-
-    fun toArray(): LongArray = data.copyOf(size)
-}
-
-/** In-memory bucket map for one guide file; entries pack the line offset and byte length. */
-private class GuideIndex {
-    private val buckets = HashMap<Long, LongList>()
-
-    fun add(start: Long, stop: Long, offset: Long, length: Int) {
-        if (length <= 0 || length.toLong() > LENGTH_MASK) return
-        val first = Math.floorDiv(start, BUCKET_MS)
-        val last = Math.floorDiv(maxOf(stop - 1, start), BUCKET_MS)
-        val entry = (offset shl LENGTH_BITS) or length.toLong()
-        var bucket = first
-        while (bucket <= last) {
-            buckets.getOrPut(bucket) { LongList(8) }.add(entry)
-            bucket++
-        }
-    }
-
-    fun write(target: File, dataLength: Long) {
-        target.parentFile?.mkdirs()
-        val tmp = File(target.parentFile, target.name + ".tmp")
-        DataOutputStream(BufferedOutputStream(tmp.outputStream(), 64 * 1024)).use { out ->
-            out.writeInt(INDEX_MAGIC)
-            out.writeInt(INDEX_VERSION)
-            out.writeLong(dataLength)
-            out.writeInt(buckets.size)
-            buckets.keys.sorted().forEach { bucket ->
-                out.writeLong(bucket)
-                val entries = buckets.getValue(bucket)
-                out.writeInt(entries.size)
-                for (i in 0 until entries.size) out.writeLong(entries[i])
-            }
-        }
-        if (!tmp.renameTo(target)) {
-            target.delete()
-            tmp.renameTo(target)
-        }
-    }
-}

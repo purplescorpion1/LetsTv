@@ -155,10 +155,12 @@ fun PlaylistDetailScreen(
             val list = AppModule.playlists.orderedChannels(playlistId, storedChannels)
             val groupNames = AppModule.playlists.groupsFromChannels(playlistId, storedChannels)
             val anchor = System.currentTimeMillis()
-            val window = AppModule.epg.guide(
+            val guideKeys = list.mapTo(HashSet(list.size)) { it.guideKey }
+            val window = AppModule.epg.guideForChannels(
                 playlistId,
                 anchor - 3 * 60 * 60_000L,
                 anchor + 6 * 60 * 60_000L,
+                guideKeys,
             )
             val sources = AppModule.epg.sources(playlistId)
             if (requestAutoRefresh) {
@@ -209,10 +211,13 @@ fun PlaylistDetailScreen(
         if (epgRevision == loadedEpgRevision) return@LaunchedEffect
         withContext(Dispatchers.IO) {
             val anchor = System.currentTimeMillis()
-            val window = AppModule.epg.guide(
+            val guideKeys = channels.ifEmpty { AppModule.playlists.storedChannels(playlistId) }
+                .mapTo(HashSet()) { it.guideKey }
+            val window = AppModule.epg.guideForChannels(
                 playlistId,
                 anchor - 3 * 60 * 60_000L,
                 anchor + 6 * 60 * 60_000L,
+                guideKeys,
             )
             val sources = AppModule.epg.sources(playlistId)
 
@@ -517,7 +522,12 @@ private fun DayGuideSheet(
 
     LaunchedEffect(channel.id, epgRevision) {
         programs = withContext(Dispatchers.IO) {
-            AppModule.epg.guide(playlistId, dayStart, dayEnd)[channel.guideKey].orEmpty()
+            AppModule.epg.guideForChannels(
+                playlistId,
+                dayStart,
+                dayEnd,
+                setOf(channel.guideKey),
+            )[channel.guideKey].orEmpty()
         }
     }
 

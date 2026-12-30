@@ -895,7 +895,7 @@ internal object AppTvGuideCache {
 
     fun buildEpgSignature(playlistId: String, sources: List<EpgSource>): String =
         TvGuideCache.buildEpgSignature(sources) { sourceId ->
-            AppStorage.programsFileLengthAndModified(sourceId)
+            AppStorage.programsStoreStamp(sourceId)
         }
 
     fun loadPlaylist(playlist: Playlist): TvGuideCache.TvCachedPlaylist {

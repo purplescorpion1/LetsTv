@@ -383,8 +383,12 @@ fun PlayerScreen(
         val resolved = channel ?: return@LaunchedEffect
         liveNow = withContext(Dispatchers.IO) {
             val now = System.currentTimeMillis()
-            AppModule.epg.guide(playlistId, now - 60_000L, now + 60_000L)[resolved.guideKey]
-                ?.any { it.isLiveAt(now) } == true
+            AppModule.epg.guideForChannels(
+                playlistId,
+                now - 60_000L,
+                now + 60_000L,
+                setOf(resolved.guideKey),
+            )[resolved.guideKey]?.any { it.isLiveAt(now) } == true
         }
     }
 

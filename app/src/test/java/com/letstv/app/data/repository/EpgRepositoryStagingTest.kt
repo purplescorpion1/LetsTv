@@ -1,6 +1,7 @@
 package com.letstv.app.data.repository
 
 import com.letstv.app.data.local.AppStorage
+import com.letstv.app.data.local.JdbcGuideSql
 import com.letstv.app.data.model.EpgKind
 import com.letstv.app.data.model.EpgSource
 import com.letstv.app.data.model.Playlist
@@ -41,7 +42,8 @@ class EpgRepositoryStagingTest {
     @Before
     fun setUp() {
         root = tempFolder.newFolder("storage")
-        AppStorage.initForTests(root)
+        AppStorage.initForTests(root, ::JdbcGuideSql)
+        AppStorage.setClockForTests { 1_730_000_000_000L }
         AppStorage.addTvCacheListener(listener)
         AppStorage.savePlaylists(
             listOf(
@@ -71,6 +73,7 @@ class EpgRepositoryStagingTest {
     @After
     fun tearDown() {
         AppStorage.removeTvCacheListener(listener)
+        AppStorage.closeGuideDatabaseForTests()
     }
 
     private fun repository(
@@ -99,8 +102,10 @@ class EpgRepositoryStagingTest {
     @Test
     fun successfulRefreshReplacesOldGuideAndBumpsRevisionOnce() {
         val oldStart = 1_700_000_000_000L
+        AppStorage.setClockForTests { oldStart }
         AppStorage.savePrograms(SOURCE_ID, listOf(Program("one.epg", SOURCE_ID, "Old Show", start = oldStart, stop = oldStart + 3_600_000L)))
         epgEvents.clear()
+        AppStorage.setClockForTests { 1_730_000_000_000L }
         val repo = repository(successFetch())
         val before = repo.guideRevision.value
 
@@ -125,6 +130,7 @@ class EpgRepositoryStagingTest {
     @Test
     fun failedRefreshKeepsOldProgramsLogosAndRevisionButRecordsLastError() {
         val oldStart = 1_700_000_000_000L
+        AppStorage.setClockForTests { oldStart }
         AppStorage.savePrograms(
             SOURCE_ID,
             listOf(
@@ -163,6 +169,7 @@ class EpgRepositoryStagingTest {
     @Test
     fun malformedBulkResponseAfterRowsFailsRefreshAndPreservesPreviousGuide() {
         val oldStart = 1_700_000_000_000L
+        AppStorage.setClockForTests { oldStart }
         AppStorage.savePrograms(
             SOURCE_ID,
             listOf(Program("one.epg", SOURCE_ID, "Keep Me", start = oldStart, stop = oldStart + 3_600_000L)),
@@ -193,6 +200,62 @@ class EpgRepositoryStagingTest {
         assertEquals(before, repo.guideRevision.value)
         assertFalse(File(root, "programs/staging/$SOURCE_ID.jsonl").exists())
         assertFalse(File(root, "programs/staging/$SOURCE_ID.idx").exists())
+    }
+
+    @Test
+    fun refreshAllRefreshesEverySourceAndCountsPartialFailures() {
+        AppStorage.savePlaylists(
+            listOf(
+                Playlist(
+                    id = "p1",
+                    name = "Portal 1",
+                    url = "http://portal1.example",
+                    kind = PlaylistKind.STALKER,
+                    stalkerServer = "http://portal1.example",
+                    stalkerMac = "00:1A:79:12:34:56",
+                ),
+                Playlist(
+                    id = "p2",
+                    name = "Portal 2",
+                    url = "http://portal2.example",
+                    kind = PlaylistKind.STALKER,
+                    stalkerServer = "http://portal2.example",
+                    stalkerMac = "00:1A:79:12:34:57",
+                ),
+            ),
+        )
+        AppStorage.saveEpgSources(
+            listOf(
+                EpgSource(
+                    id = SOURCE_ID,
+                    name = "Working guide",
+                    url = "Portal 1",
+                    playlistIds = listOf("p1"),
+                    kind = EpgKind.STALKER,
+                ),
+                EpgSource(
+                    id = "src-failing",
+                    name = "Failing guide",
+                    url = "Portal 2",
+                    playlistIds = listOf("p2"),
+                    kind = EpgKind.STALKER,
+                ),
+            ),
+        )
+        val okFetch = successFetch()
+        val repo = repository(
+            fetch = { url, headers ->
+                if (url.startsWith("http://portal2.example")) throw IOException("portal2 offline")
+                okFetch(url, headers)
+            },
+        )
+
+        val result = runBlocking { repo.refreshAll() }
+
+        assertEquals(1, result.refreshed)
+        assertEquals(1, result.failures)
+        assertEquals("portal2 offline", result.lastError)
+        assertEquals(listOf("Evening News"), AppStorage.loadPrograms(SOURCE_ID).map { it.title })
     }
 
     private companion object {

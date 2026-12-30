@@ -151,7 +151,9 @@ fun GuideScreen(
     LaunchedEffect(playlistId, windowStart, epgRevision) {
         guideLoading = true
         val data = withContext(Dispatchers.IO) {
-            AppModule.epg.guide(playlistId, windowStart, windowEnd)
+            val playlistChannels = channels.ifEmpty { AppModule.playlists.channels(playlistId) }
+            val guideKeys = playlistChannels.mapTo(HashSet(playlistChannels.size)) { it.guideKey }
+            AppModule.epg.guideForChannels(playlistId, windowStart, windowEnd, guideKeys)
         }
         guide = data
         if (!userPicked) {
