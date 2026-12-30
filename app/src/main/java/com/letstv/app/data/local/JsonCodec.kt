@@ -172,6 +172,7 @@ internal object JsonCodec {
         put("playlistIds", JSONArray(e.playlistIds))
         put("isLocal", e.isLocal)
         put("lastRefresh", e.lastRefresh)
+        put("lastAttempt", e.lastAttempt)
         put("programCount", e.programCount)
         put("lastError", e.lastError ?: JSONObject.NULL)
         put("kind", e.kind.name)
@@ -184,6 +185,7 @@ internal object JsonCodec {
         playlistIds = o.optPlaylistIds(),
         isLocal = o.optBoolean("isLocal", false),
         lastRefresh = o.optLong("lastRefresh", 0L),
+        lastAttempt = o.optLong("lastAttempt", 0L),
         programCount = o.optInt("programCount", 0),
         lastError = o.optNullableString("lastError"),
         kind = EpgKind.entries.firstOrNull { it.name == o.optString("kind") } ?: EpgKind.XMLTV,

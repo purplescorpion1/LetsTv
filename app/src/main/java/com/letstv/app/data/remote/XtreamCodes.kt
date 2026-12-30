@@ -104,14 +104,28 @@ object XtreamCodes {
         return if ("m3u8" in formats && "ts" !in formats) "m3u8" else "ts"
     }
 
-    /** Hides the account password when a guide URL is shown on screen. */
+    /**
+     * Hides credentials when a URL is shown on screen. Query parameters whose name looks like a
+     * password, token, key, secret or auth value are replaced with `***`; the rest of the URL
+     * (including `username`) stays readable so the source can still be recognised.
+     */
     fun redact(url: String): String {
         val parsed = url.toHttpUrlOrNull() ?: return url
-        if ("password" !in parsed.queryParameterNames) return url
-        return parsed.newBuilder()
-            .setQueryParameter("password", "***")
-            .build()
-            .toString()
+        val names = parsed.queryParameterNames
+        if (names.isEmpty()) return url
+        val builder = parsed.newBuilder()
+        var changed = false
+        names.forEach { name ->
+            val lower = name.lowercase()
+            val sensitive = lower == "password" || lower == "pass" || lower == "pwd" ||
+                lower.contains("password") || lower.contains("token") || lower.contains("secret") ||
+                lower.contains("key") || lower.contains("auth")
+            if (sensitive && parsed.queryParameter(name) != "***") {
+                builder.setQueryParameter(name, "***")
+                changed = true
+            }
+        }
+        return if (changed) builder.build().toString() else url
     }
 
     fun parseAccount(responseText: String): XtreamAccount {

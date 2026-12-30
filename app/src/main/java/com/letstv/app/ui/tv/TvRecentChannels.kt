@@ -73,6 +73,11 @@ class TvRecentChannels(context: Context) {
         save(list().filterNot { it.playlistId == playlistId && it.channelId == channelId })
     }
 
+    /** Replaces the whole history (used when a backup is restored). */
+    fun replaceAll(entries: List<TvRecentChannel>) {
+        save(entries.take(MAX_ENTRIES))
+    }
+
     fun clear() {
         prefs.edit().remove(KEY_ENTRIES).apply()
     }

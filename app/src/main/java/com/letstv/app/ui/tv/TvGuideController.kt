@@ -569,6 +569,56 @@ class TvGuideController(
      * channel list once; later calls reuse the cached rows until [invalidatePanelEntries] (or an
      * explicit [force] reload after a sort/favorite/refresh change).
      */
+    /** Builds one panel row from the playlist's cached summary (reads disk; call on IO). */
+    private fun buildPanelEntry(playlist: Playlist): TvPlaylistEntry {
+        val summary = AppTvGuideCache.loadSummary(playlist)
+        val hidden = playlist.hiddenGroups
+        val hiddenChannels = summary.groupNames
+            .filter { it in hidden }
+            .sumOf { summary.groupCounts[it] ?: 0 }
+        val visibleChannels = (summary.channelCount - hiddenChannels).coerceAtLeast(0)
+        val groupEntries = buildList {
+            add(
+                TvGroupEntry(
+                    key = Playlist.GROUP_FAVORITES,
+                    label = Playlist.FAVORITES_LABEL,
+                    count = summary.favoriteCount,
+                ),
+            )
+            add(
+                TvGroupEntry(
+                    key = Playlist.GROUP_ALL,
+                    label = "All channels",
+                    count = visibleChannels,
+                ),
+            )
+            summary.groupNames.forEach { name ->
+                if (name !in hidden) {
+                    add(TvGroupEntry(key = name, label = name, count = summary.groupCounts[name] ?: 0))
+                }
+            }
+        }
+        return TvPlaylistEntry(
+            playlist = playlist,
+            channelCount = summary.channelCount,
+            favoriteCount = summary.favoriteCount,
+            groups = groupEntries,
+            allGroupNames = summary.groupNames,
+        )
+    }
+
+    /**
+     * Re-reads the summary for one playlist after a change that touches only that playlist (for
+     * example a favourite toggle) instead of rebuilding every playlist's panel row.
+     */
+    private suspend fun refreshPanelEntry(playlistId: String) {
+        val playlist = AppModule.playlists.playlist(playlistId) ?: return
+        val entry = withContext(Dispatchers.IO) { buildPanelEntry(playlist) }
+        if (panelEntries.none { it.playlist.id == playlistId }) return
+        panelEntries = panelEntries.map { if (it.playlist.id == playlistId) entry else it }
+        panelRevision++
+    }
+
     suspend fun loadPanelEntries(force: Boolean = true) {
         if (!force && panelEntriesLoaded) return
         panelLoadMutex.withLock {
@@ -578,42 +628,7 @@ class TvGuideController(
                 val ids = playlists.map { it.id }.toSet()
                 tvCache.pruneOrphans(ids)
                 LogoCache.pruneOrphans(ids)
-                val entries = playlists.map { playlist ->
-                    val summary = AppTvGuideCache.loadSummary(playlist)
-                    val hidden = playlist.hiddenGroups
-                    val hiddenChannels = summary.groupNames
-                        .filter { it in hidden }
-                        .sumOf { summary.groupCounts[it] ?: 0 }
-                    val visibleChannels = (summary.channelCount - hiddenChannels).coerceAtLeast(0)
-                    val groupEntries = buildList {
-                        add(
-                            TvGroupEntry(
-                                key = Playlist.GROUP_FAVORITES,
-                                label = Playlist.FAVORITES_LABEL,
-                                count = summary.favoriteCount,
-                            ),
-                        )
-                        add(
-                            TvGroupEntry(
-                                key = Playlist.GROUP_ALL,
-                                label = "All channels",
-                                count = visibleChannels,
-                            ),
-                        )
-                        summary.groupNames.forEach { name ->
-                            if (name !in hidden) {
-                                add(TvGroupEntry(key = name, label = name, count = summary.groupCounts[name] ?: 0))
-                            }
-                        }
-                    }
-                    TvPlaylistEntry(
-                        playlist = playlist,
-                        channelCount = summary.channelCount,
-                        favoriteCount = summary.favoriteCount,
-                        groups = groupEntries,
-                        allGroupNames = summary.groupNames,
-                    )
-                }
+                val entries = playlists.map(::buildPanelEntry)
                 entries to AppModule.playlists.playlistLibraryOrder()
             }
             panelEntries = loaded.first
@@ -868,7 +883,9 @@ class TvGuideController(
     suspend fun setFavorite(channelId: String, favorite: Boolean) {
         val pid = playlistId ?: return
         withContext(Dispatchers.IO) { AppModule.playlists.setFavorite(pid, channelId, favorite) }
-        if (panel == TvPanel.GROUPS || panel == TvPanel.PLAYLIST_SETTINGS) loadPanelEntries()
+        // Only the favourite counts in that one playlist changed; refresh its panel row in place
+        // instead of re-reading every playlist's summary.
+        if (panel == TvPanel.GROUPS || panel == TvPanel.PLAYLIST_SETTINGS) refreshPanelEntry(pid)
         requestLoad(pid, groupKey, keepFocus = true)
     }
 

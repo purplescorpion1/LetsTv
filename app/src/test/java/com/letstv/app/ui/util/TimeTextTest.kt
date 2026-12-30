@@ -27,6 +27,18 @@ class TimeTextTest {
     }
 
     @Test
+    fun formatClockAndRangesHonour24HourSetting() {
+        val zone = ZoneId.systemDefault()
+        val start = LocalDateTime.of(2026, 12, 15, 19, 5).atZone(zone).toInstant().toEpochMilli()
+        val stop = LocalDateTime.of(2026, 12, 15, 20, 0).atZone(zone).toInstant().toEpochMilli()
+
+        assertEquals("19:05", formatClock(start, hour24 = true))
+        assertEquals("19:05 – 20:00", formatRange(start, stop, hour24 = true))
+        assertEquals("19:05 – 20:00", formatRangeCompact(start, stop, hour24 = true))
+        assertEquals("19:05–20:00", formatRangeTerse(start, stop, hour24 = true))
+    }
+
+    @Test
     fun formatRefreshTimeIncludesDateForPreviousDays() {
         val zone = ZoneId.systemDefault()
         val now = LocalDateTime.of(2026, 12, 15, 18, 30).atZone(zone).toInstant().toEpochMilli()

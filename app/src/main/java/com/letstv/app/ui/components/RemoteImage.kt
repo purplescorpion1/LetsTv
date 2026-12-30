@@ -27,6 +27,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.letstv.app.data.local.AppStorage
+import com.letstv.app.data.local.safeStorageFileId
 import com.letstv.app.di.AppModule
 import java.io.File
 import java.security.MessageDigest
@@ -55,6 +56,9 @@ internal object LogoCache : AppStorage.TvCacheListener {
     private const val DISK_BUDGET_BYTES = 64L * 1024L * 1024L
     private const val DISK_BUDGET_FILES = 4096
     private const val SWEEP_EVERY_WRITES = 24
+    /** Hard ceiling for one logo download; a larger response is rejected before it reaches the heap. */
+    private const val MAX_LOGO_BYTES = 2L * 1024L * 1024L
+    private const val FETCH_BUFFER_BYTES = 16_384
 
     private val entries = object : LinkedHashMap<String, Bitmap>(64, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Bitmap>?) =
@@ -142,11 +146,30 @@ internal object LogoCache : AppStorage.TvCacheListener {
         }
     }
 
+    /**
+     * Downloads a logo with a hard byte ceiling. The Content-Type header is deliberately not
+     * enforced: plenty of IPTV providers serve valid PNG/JPEG logos as application/octet-stream.
+     * The bytes are validated by [decodeLogo] instead; an oversize response is dropped unread past
+     * the cap so one bad URL cannot push megabytes through the heap.
+     */
     private fun fetchBytes(url: String): ByteArray? = try {
         val request = Request.Builder().url(url).header("User-Agent", "LetsTv/1.0").build()
         AppModule.httpClient().newCall(request).execute().use { response ->
             if (!response.isSuccessful) return null
-            response.body?.bytes()
+            val body = response.body ?: return null
+            if (body.contentLength() > MAX_LOGO_BYTES) return null
+            val source = body.source()
+            val out = java.io.ByteArrayOutputStream()
+            val buffer = ByteArray(FETCH_BUFFER_BYTES)
+            var total = 0L
+            while (true) {
+                val read = source.read(buffer)
+                if (read <= 0) break
+                total += read
+                if (total > MAX_LOGO_BYTES) return null
+                out.write(buffer, 0, read)
+            }
+            if (total == 0L) null else out.toByteArray()
         }
     } catch (e: Exception) {
         null
@@ -285,8 +308,7 @@ internal object LogoCache : AppStorage.TvCacheListener {
             .joinToString("") { "%02x".format(it) }
     }
 
-    private fun safeId(id: String): String =
-        id.replace('/', '_').replace('\\', '_').replace("..", "_").ifBlank { SHARED_OWNER }
+    private fun safeId(id: String): String = safeStorageFileId(id).ifBlank { SHARED_OWNER }
 }
 
 @Composable

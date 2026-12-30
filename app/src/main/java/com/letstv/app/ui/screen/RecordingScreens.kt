@@ -3,6 +3,7 @@ package com.letstv.app.ui.screen
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings as AndroidSettings
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -38,9 +39,11 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -50,10 +53,14 @@ import com.letstv.app.data.model.RecordingStatus
 import com.letstv.app.data.model.RecordingTask
 import com.letstv.app.data.recording.RecordingStorage
 import com.letstv.app.di.AppModule
+import com.letstv.app.ui.components.playRecording
 import com.letstv.app.ui.theme.TvBackground
 import com.letstv.app.ui.util.formatDay
 import com.letstv.app.ui.util.formatRangeCompact
 import java.util.Locale
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /** Settings → Recording options: storage folder, padding steppers, exact-alarm access and the list entry. */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -245,10 +252,13 @@ private fun PadStepper(label: String, value: Int, onChange: (Int) -> Unit) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun RecordingsScreen(onBack: () -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val recordings by AppModule.recordings.recordings.collectAsState()
     val active = recordings.filter { it.isActive }.sortedBy { it.startAt }
     val finished = recordings.filter { it.isFinished }
         .sortedByDescending { if (it.completedAt > 0L) it.completedAt else it.startAt }
+    var pendingDelete by remember { mutableStateOf<RecordingTask?>(null) }
 
     Scaffold(
         containerColor = TvBackground,
@@ -293,6 +303,8 @@ fun RecordingsScreen(onBack: () -> Unit) {
                         task = task,
                         onStop = { AppModule.recordings.stop(task.id) },
                         onRemove = null,
+                        onPlay = null,
+                        onDeleteFile = null,
                     )
                 }
                 Spacer(Modifier.height(8.dp))
@@ -304,10 +316,51 @@ fun RecordingsScreen(onBack: () -> Unit) {
                         task = task,
                         onStop = null,
                         onRemove = { AppModule.recordings.remove(task.id) },
+                        onPlay = if (task.status == RecordingStatus.COMPLETED && !task.fileUri.isNullOrBlank()) {
+                            {
+                                if (!playRecording(context, task)) {
+                                    Toast.makeText(
+                                        context,
+                                        "No app on this device can play that recording.",
+                                        Toast.LENGTH_SHORT,
+                                    ).show()
+                                }
+                            }
+                        } else null,
+                        onDeleteFile = if (!task.fileUri.isNullOrBlank()) {
+                            { pendingDelete = task }
+                        } else null,
                     )
                 }
             }
         }
+    }
+
+    pendingDelete?.let { task ->
+        AlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            title = { Text("Delete recording file?") },
+            text = {
+                Text(
+                    "The file for ${task.channel.name} will be removed from storage and its entry " +
+                        "taken off this list. This cannot be undone.",
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingDelete = null
+                        scope.launch {
+                            withContext(Dispatchers.IO) {
+                                RecordingStorage.delete(context, task.fileUri)
+                            }
+                            AppModule.recordings.remove(task.id)
+                        }
+                    },
+                ) { Text("Delete file", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { pendingDelete = null }) { Text("Cancel") } },
+        )
     }
 }
 
@@ -316,6 +369,8 @@ private fun RecordingTaskRow(
     task: RecordingTask,
     onStop: (() -> Unit)?,
     onRemove: (() -> Unit)?,
+    onPlay: (() -> Unit)?,
+    onDeleteFile: (() -> Unit)?,
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -364,6 +419,18 @@ private fun RecordingTaskRow(
                 maxLines = 3,
                 overflow = TextOverflow.Ellipsis,
             )
+            if (onPlay != null || onDeleteFile != null) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (onPlay != null) {
+                        TextButton(onClick = onPlay) { Text("Play") }
+                    }
+                    if (onDeleteFile != null) {
+                        TextButton(onClick = onDeleteFile) {
+                            Text("Delete file", color = MaterialTheme.colorScheme.error)
+                        }
+                    }
+                }
+            }
         }
         if (onStop != null) {
             TextButton(onClick = onStop) {

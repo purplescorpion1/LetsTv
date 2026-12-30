@@ -48,6 +48,29 @@ class RecordingManager internal constructor(
                 .sortedWith(compareBy({ it.startAt }, { it.createdAt }))
             _recordings.value = loaded
         }
+        installLoadedTasks(loaded)
+    }
+
+    /**
+     * Replaces the whole task list (used when a backup is restored). Old alarms are disarmed, the
+     * replacement is persisted, stale windows are settled and alarms / the recording service are
+     * re-synced exactly as on a fresh start, so disk, memory and AlarmManager always agree.
+     */
+    fun replaceAll(tasks: List<RecordingTask>) {
+        snapshot().forEach { RecordingAlarms.cancel(context, it.id) }
+        val loaded = tasks.sortedWith(compareBy({ it.startAt }, { it.createdAt }))
+        synchronized(lock) {
+            _recordings.value = loaded
+            AppStorage.saveRecordings(loaded)
+        }
+        installLoadedTasks(loaded)
+    }
+
+    /**
+     * Settles tasks whose window passed while the process was dead, re-arms every pending alarm
+     * and wakes the service when something is due right now.
+     */
+    private fun installLoadedTasks(loaded: List<RecordingTask>) {
         val now = clock()
         // A process death or a missed alarm leaves a task in RECORDING/SCHEDULED past its window.
         // Settle those on the first load: a running recording keeps its file, a scheduled window

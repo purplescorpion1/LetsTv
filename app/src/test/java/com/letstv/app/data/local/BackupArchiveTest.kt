@@ -4,6 +4,10 @@ import com.letstv.app.data.model.Channel
 import com.letstv.app.data.model.EpgSource
 import com.letstv.app.data.model.Playlist
 import com.letstv.app.data.model.PlaylistKind
+import com.letstv.app.data.model.PlaylistLibraryOrder
+import com.letstv.app.data.model.RecordingStatus
+import com.letstv.app.data.model.RecordingTask
+import com.letstv.app.ui.tv.TvRecentChannel
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -177,6 +181,80 @@ class BackupArchiveTest {
 
         assertThrows(IOException::class.java) {
             BackupArchive.readZip(ByteArrayInputStream(futureZip))
+        }
+    }
+
+    @Test
+    fun roundTripsLibraryOrderTvStateRecentChannelsAndRecordings() {
+        val channel = Channel(
+            id = "c1",
+            playlistId = "p1",
+            name = "News",
+            url = "https://example.com/1.m3u8",
+        )
+        val recording = RecordingTask(
+            id = "r1",
+            playlistId = "p1",
+            channel = channel,
+            title = "News at 6",
+            programTitle = "News at 6",
+            startAt = 1_700_000_000_000L,
+            stopAt = 1_700_003_600_000L,
+            createdAt = 1_699_999_000_000L,
+            status = RecordingStatus.COMPLETED,
+            fileName = "News_20261114-221320.ts",
+            fileUri = "content://doc/1",
+            bytesWritten = 4096L,
+            completedAt = 1_700_003_600_000L,
+        )
+        val payload = BackupPayload(
+            playlists = listOf(Playlist(id = "p1", name = "Live", url = "https://example.com/live.m3u")),
+            libraryOrder = PlaylistLibraryOrder.MANUAL,
+            manualPlaylistOrder = listOf("p1"),
+            tvCollapsedPlaylists = listOf("p1"),
+            tvLastPlaylistId = "p1",
+            tvLastGroupKey = "News",
+            recentChannels = listOf(
+                TvRecentChannel(
+                    playlistId = "p1",
+                    channelId = "c1",
+                    name = "News",
+                    logoUrl = "https://example.com/logo.png",
+                    groupTitle = "News",
+                    guideKey = "news",
+                ),
+            ),
+            recordings = listOf(recording),
+        )
+
+        val zipped = ByteArrayOutputStream().use { out ->
+            BackupArchive.writeZip(payload, out)
+            out.toByteArray()
+        }
+        val restored = BackupArchive.readZip(ByteArrayInputStream(zipped))
+
+        assertEquals(PlaylistLibraryOrder.MANUAL, restored.libraryOrder)
+        assertEquals(listOf("p1"), restored.manualPlaylistOrder)
+        assertEquals(listOf("p1"), restored.tvCollapsedPlaylists)
+        assertEquals("p1", restored.tvLastPlaylistId)
+        assertEquals("News", restored.tvLastGroupKey)
+        assertEquals(payload.recentChannels, restored.recentChannels)
+        assertEquals(listOf(recording), restored.recordings)
+    }
+
+    @Test
+    fun rejectsArchiveWithoutManifestOrPlaylistsSoRestoreCannotWipeLibrary() {
+        val prefsOnly = ByteArrayOutputStream().use { out ->
+            ZipOutputStream(out).use { zos ->
+                zos.putNextEntry(ZipEntry("preferences.json"))
+                zos.write("""{"subtitlesEnabled":true}""".toByteArray())
+                zos.closeEntry()
+            }
+            out.toByteArray()
+        }
+
+        assertThrows(IOException::class.java) {
+            BackupArchive.readZip(ByteArrayInputStream(prefsOnly))
         }
     }
 }

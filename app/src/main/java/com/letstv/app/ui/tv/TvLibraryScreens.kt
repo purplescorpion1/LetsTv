@@ -3,6 +3,7 @@ package com.letstv.app.ui.tv
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings as AndroidSettings
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -55,12 +56,14 @@ import com.letstv.app.data.local.BackupPayload
 import com.letstv.app.data.local.RecordingPreferences
 import com.letstv.app.data.model.Channel
 import com.letstv.app.data.model.EpgSource
+import com.letstv.app.data.model.Playlist
 import com.letstv.app.data.model.RecordingStatus
 import com.letstv.app.data.model.RecordingTask
 import com.letstv.app.data.recording.RecordingStorage
 import com.letstv.app.data.remote.XtreamCodes
 import com.letstv.app.di.AppModule
 import com.letstv.app.ui.components.ChannelLogo
+import com.letstv.app.ui.components.playRecording
 import com.letstv.app.ui.components.rememberChannelLogoContexts
 import com.letstv.app.ui.components.resolveFor
 import com.letstv.app.ui.screen.formatBytes
@@ -259,10 +262,13 @@ fun TvVodScreen(
 
 @Composable
 fun TvRecordingsScreen(onBack: () -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val recordings by AppModule.recordings.recordings.collectAsState()
     val active = recordings.filter { it.isActive }.sortedBy { it.startAt }
     val finished = recordings.filter { it.isFinished }
         .sortedByDescending { if (it.completedAt > 0L) it.completedAt else it.startAt }
+    var pendingDelete by remember { mutableStateOf<RecordingTask?>(null) }
 
     Column(
         modifier = Modifier
@@ -286,6 +292,46 @@ fun TvRecordingsScreen(onBack: () -> Unit) {
             TvButton(text = "Back", onClick = onBack, primary = false)
         }
         Spacer(Modifier.height(12.dp))
+
+        pendingDelete?.let { task ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(TvSurface)
+                    .border(1.dp, MaterialTheme.colorScheme.error, RoundedCornerShape(10.dp))
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Delete the recording file for ${task.channel.name}? The file is removed from storage.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.weight(1f),
+                )
+                TvButton(
+                    text = "Delete file",
+                    onClick = {
+                        pendingDelete = null
+                        scope.launch {
+                            withContext(Dispatchers.IO) {
+                                RecordingStorage.delete(context, task.fileUri)
+                            }
+                            AppModule.recordings.remove(task.id)
+                        }
+                    },
+                    compact = true,
+                )
+                Spacer(Modifier.width(8.dp))
+                TvButton(
+                    text = "Cancel",
+                    onClick = { pendingDelete = null },
+                    primary = false,
+                    compact = true,
+                )
+            }
+            Spacer(Modifier.height(10.dp))
+        }
 
         if (active.isEmpty() && finished.isEmpty()) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -312,6 +358,8 @@ fun TvRecordingsScreen(onBack: () -> Unit) {
                         task = task,
                         actionLabel = if (task.status == RecordingStatus.RECORDING) "Stop" else "Cancel",
                         onAction = { AppModule.recordings.stop(task.id) },
+                        onPlay = null,
+                        onDeleteFile = null,
                     )
                 }
             }
@@ -325,6 +373,20 @@ fun TvRecordingsScreen(onBack: () -> Unit) {
                         task = task,
                         actionLabel = "Remove",
                         onAction = { AppModule.recordings.remove(task.id) },
+                        onPlay = if (task.status == RecordingStatus.COMPLETED && !task.fileUri.isNullOrBlank()) {
+                            {
+                                if (!playRecording(context, task)) {
+                                    Toast.makeText(
+                                        context,
+                                        "No app on this device can play that recording.",
+                                        Toast.LENGTH_SHORT,
+                                    ).show()
+                                }
+                            }
+                        } else null,
+                        onDeleteFile = if (!task.fileUri.isNullOrBlank()) {
+                            { pendingDelete = task }
+                        } else null,
                     )
                 }
             }
@@ -337,6 +399,8 @@ private fun TvRecordingRow(
     task: RecordingTask,
     actionLabel: String,
     onAction: () -> Unit,
+    onPlay: (() -> Unit)?,
+    onDeleteFile: (() -> Unit)?,
 ) {
     Row(
         modifier = Modifier
@@ -393,6 +457,24 @@ private fun TvRecordingRow(
             )
         }
         Spacer(Modifier.width(12.dp))
+        if (onPlay != null) {
+            TvButton(
+                text = "Play",
+                onClick = onPlay,
+                primary = false,
+                compact = true,
+            )
+            Spacer(Modifier.width(6.dp))
+        }
+        if (onDeleteFile != null) {
+            TvButton(
+                text = "Delete file",
+                onClick = onDeleteFile,
+                primary = false,
+                compact = true,
+            )
+            Spacer(Modifier.width(6.dp))
+        }
         TvButton(
             text = actionLabel,
             onClick = onAction,
@@ -524,7 +606,7 @@ fun TvSettingsScreen(
             TvSettingsInfo(
                 title = "Playback",
                 lines = listOf(
-                    "HLS · DASH · SmoothStreaming · RTSP · progressive MP4",
+                    "HLS · DASH · SmoothStreaming · RTSP · progressive MP4/WebM",
                     "Widevine and ClearKey DRM via inputstream.adaptive properties",
                     "Per-channel referrer, origin and user-agent headers",
                 ),
@@ -533,7 +615,7 @@ fun TvSettingsScreen(
                 title = "Storage",
                 lines = listOf(
                     "Playlists, channels and guides are stored on this device only.",
-                    "Guide files are streamed to disk; nothing is uploaded anywhere.",
+                    "Guide programmes live in a local SQLite database; nothing is uploaded anywhere.",
                     "LetsTv is licensed under GPL-3.0. Licences and NextLib notices are bundled in the app.",
                 ),
             )
@@ -558,14 +640,22 @@ fun TvSettingsScreen(
                         text = "Clear",
                         onClick = {
                             if (!backupBusy) {
-                                AppModule.epg.cancelActiveRefreshes()
-                                AppModule.recordings.resetAll()
-                                AppStorage.clearAll()
-                                AppModule.epg.notifyLibraryChanged()
                                 confirmClear = false
-                                cleared = true
-                                statusMessage = null
-                                onLibraryChanged()
+                                backupBusy = true
+                                scope.launch {
+                                    // Library wipe deletes guide.db, caches and recordings.json;
+                                    // keep it off the main thread.
+                                    withContext(Dispatchers.IO) {
+                                        AppModule.epg.cancelActiveRefreshes()
+                                        AppModule.recordings.resetAll()
+                                        AppStorage.clearAll()
+                                        AppModule.epg.notifyLibraryChanged()
+                                    }
+                                    backupBusy = false
+                                    cleared = true
+                                    statusMessage = null
+                                    onLibraryChanged()
+                                }
                             }
                         },
                         enabled = !backupBusy,
@@ -860,9 +950,13 @@ fun TvEpgSourcesScreen(
     val guideRevision by AppModule.epg.guideRevision.collectAsState()
     val sourcesRevision by AppModule.epg.sourcesRevision.collectAsState()
     val refreshingIds by AppModule.epg.refreshingSourceIds.collectAsState()
-    var sources by remember { mutableStateOf(AppModule.epg.allSources()) }
-    var playlists by remember { mutableStateOf(AppModule.playlists.playlists()) }
+    // Read from disk on the IO dispatcher: a cold cache parses sources.json/playlists.json, which
+    // must never happen inside composition on the main thread.
+    var sources by remember { mutableStateOf<List<EpgSource>>(emptyList()) }
+    var playlists by remember { mutableStateOf<List<Playlist>>(emptyList()) }
+    var loaded by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
+    var pendingDelete by remember { mutableStateOf<EpgSource?>(null) }
     var formOpen by remember { mutableStateOf(false) }
     var editTarget by remember { mutableStateOf<EpgSource?>(null) }
     var formName by remember { mutableStateOf("") }
@@ -872,20 +966,29 @@ fun TvEpgSourcesScreen(
     var refreshingAll by remember { mutableStateOf(false) }
 
     LaunchedEffect(guideRevision, sourcesRevision) {
-        val loaded = runCatching {
+        val loadedState = runCatching {
             withContext(Dispatchers.IO) {
                 AppModule.epg.allSources() to AppModule.playlists.playlists()
             }
         }.getOrNull()
-        if (loaded != null) {
-            sources = loaded.first
-            playlists = loaded.second
+        if (loadedState != null) {
+            sources = loadedState.first
+            playlists = loadedState.second
         }
+        loaded = true
     }
 
     fun reload() {
-        sources = AppModule.epg.allSources()
-        playlists = AppModule.playlists.playlists()
+        scope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    AppModule.epg.allSources() to AppModule.playlists.playlists()
+                }
+            }.onSuccess { (updatedSources, updatedPlaylists) ->
+                sources = updatedSources
+                playlists = updatedPlaylists
+            }
+        }
     }
 
     fun refreshAllSources() {
@@ -912,14 +1015,19 @@ fun TvEpgSourcesScreen(
         message = null
         if (source.isLinkedTo(targetPlaylistId)) {
             if (source.playlistIds.size > 1) {
-                AppModule.epg.detach(source.id, targetPlaylistId)
+                scope.launch {
+                    withContext(Dispatchers.IO) { AppModule.epg.detach(source.id, targetPlaylistId) }
+                    reload()
+                }
             } else {
                 message = "A guide needs at least one playlist - use Delete to remove it entirely."
             }
         } else {
-            AppModule.epg.attach(source.id, targetPlaylistId)
+            scope.launch {
+                withContext(Dispatchers.IO) { AppModule.epg.attach(source.id, targetPlaylistId) }
+                reload()
+            }
         }
-        reload()
     }
 
     fun openForm(target: EpgSource?) {
@@ -1037,13 +1145,15 @@ fun TvEpgSourcesScreen(
                                     formBusy = true
                                     scope.launch {
                                         runCatching {
-                                            AppModule.epg.add(
-                                                playlistId = pid,
-                                                name = formName,
-                                                url = formUrl,
-                                                isLocal = formUrl.startsWith("content://", true) ||
-                                                    formUrl.startsWith("file://", true),
-                                            )
+                                            withContext(Dispatchers.IO) {
+                                                AppModule.epg.add(
+                                                    playlistId = pid,
+                                                    name = formName,
+                                                    url = formUrl,
+                                                    isLocal = formUrl.startsWith("content://", true) ||
+                                                        formUrl.startsWith("file://", true),
+                                                )
+                                            }
                                         }.onSuccess {
                                             formBusy = false
                                             formOpen = false
@@ -1055,17 +1165,27 @@ fun TvEpgSourcesScreen(
                                     }
                                 }
                             } else {
-                                if (formName.isNotBlank()) AppModule.epg.rename(target, formName)
-                                val latest = AppModule.epg.allSources().firstOrNull { it.id == target.id } ?: target
-                                if (!target.isStalker && formUrl.isNotBlank() && formUrl != latest.url) {
-                                    runCatching { AppModule.epg.changeUrl(latest, formUrl) }
-                                        .onFailure {
-                                            formError = it.message ?: "Couldn't update the URL"
-                                            return@TvButton
+                                formBusy = true
+                                scope.launch {
+                                    val failure = runCatching {
+                                        withContext(Dispatchers.IO) {
+                                            if (formName.isNotBlank()) AppModule.epg.rename(target, formName)
+                                            val latest = AppModule.epg.allSources()
+                                                .firstOrNull { it.id == target.id } ?: target
+                                            if (!target.isStalker && formUrl.isNotBlank() && formUrl != latest.url) {
+                                                AppModule.epg.changeUrl(latest, formUrl)
+                                            }
                                         }
+                                    }.exceptionOrNull()
+                                    formBusy = false
+                                    if (failure != null) {
+                                        formError = failure.message ?: "Couldn't update the guide"
+                                    } else {
+                                        formOpen = false
+                                        editTarget = null
+                                        reload()
+                                    }
                                 }
-                                formOpen = false
-                                reload()
                             }
                         },
                         enabled = !formBusy,
@@ -1088,6 +1208,69 @@ fun TvEpgSourcesScreen(
             Spacer(Modifier.height(6.dp))
         }
 
+        pendingDelete?.let { target ->
+            val linkedHere = activePlaylistId != null && target.isLinkedTo(activePlaylistId)
+            val otherPlaylists = target.playlistIds.count { it != activePlaylistId }
+            val detachOnly = linkedHere && otherPlaylists > 0
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(TvSurface)
+                    .border(1.dp, MaterialTheme.colorScheme.error, RoundedCornerShape(10.dp))
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                val detail = when {
+                    detachOnly ->
+                        "${target.name} stays in the library for $otherPlaylists other playlist${if (otherPlaylists == 1) "" else "s"}."
+                    linkedHere ->
+                        "${target.name} and its ${target.programCount} programmes will be deleted."
+                    otherPlaylists > 0 ->
+                        "${target.name} is also used by $otherPlaylists other playlist${if (otherPlaylists == 1) "" else "s"}; deleting it removes their guide too."
+                    else ->
+                        "${target.name} and its ${target.programCount} programmes will be deleted from the guide library."
+                }
+                Text(
+                    text = "$detail Continue?",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.weight(1f),
+                )
+                TvButton(
+                    text = if (detachOnly) "Detach" else "Delete",
+                    onClick = {
+                        pendingDelete = null
+                        scope.launch {
+                            withContext(Dispatchers.IO) {
+                                if (detachOnly && activePlaylistId != null) {
+                                    AppModule.epg.detach(target.id, activePlaylistId)
+                                } else {
+                                    AppModule.epg.delete(target)
+                                }
+                            }
+                            reload()
+                        }
+                    },
+                    compact = true,
+                )
+                Spacer(Modifier.width(8.dp))
+                TvButton(
+                    text = "Cancel",
+                    onClick = { pendingDelete = null },
+                    primary = false,
+                    compact = true,
+                )
+            }
+            Spacer(Modifier.height(10.dp))
+        }
+
+        if (!loaded && sources.isEmpty()) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator()
+            }
+            return@Column
+        }
         if (sources.isEmpty()) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Text(
@@ -1191,14 +1374,7 @@ fun TvEpgSourcesScreen(
                             )
                             TvButton(
                                 text = if (linkedHere && source.playlistIds.size > 1) "Detach" else "Delete",
-                                onClick = {
-                                    if (linkedHere && source.playlistIds.size > 1 && activePlaylistId != null) {
-                                        AppModule.epg.detach(source.id, activePlaylistId)
-                                    } else {
-                                        AppModule.epg.delete(source)
-                                    }
-                                    reload()
-                                },
+                                onClick = { pendingDelete = source },
                                 primary = false,
                                 compact = true,
                             )

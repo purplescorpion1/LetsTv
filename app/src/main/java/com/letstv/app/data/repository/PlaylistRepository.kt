@@ -365,7 +365,7 @@ class PlaylistRepository(
             PlaylistKind.M3U -> loader.loadChannels(playlist, m3uParser)
         }
 
-    private suspend fun attachXtreamEpg(playlist: Playlist) {
+    private fun attachXtreamEpg(playlist: Playlist) {
         val repository = epgRepository ?: return
         val server = playlist.xtreamServer ?: return
         val guideUrl = XtreamCodes.xmltvUrl(
@@ -373,35 +373,29 @@ class PlaylistRepository(
             playlist.xtreamUsername.orEmpty(),
             playlist.xtreamPassword.orEmpty(),
         )
-        try {
-            repository.add(
+        // Registers the guide source and downloads it in the background: adding an account must
+        // not wait on a full XMLTV download. A failure is stored on the source as lastError.
+        runCatching {
+            repository.addDeferred(
                 playlistId = playlist.id,
                 name = "${playlist.name} EPG",
                 url = guideUrl,
                 isLocal = false,
             )
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            // EpgRepository.add stores the source before downloading, so the guide stays linked
-            // with lastError set and autoRefreshIfNeeded retries it when the playlist is opened.
         }
     }
 
-    private suspend fun attachStalkerEpg(playlist: Playlist) {
+    private fun attachStalkerEpg(playlist: Playlist) {
         val repository = epgRepository ?: return
         val root = playlist.stalkerServer ?: return
-        try {
-            repository.addStalker(
+        // The portal guide is fetched asynchronously; a portal that serves no guide keeps a
+        // visible source with lastError set instead of delaying the playlist add.
+        runCatching {
+            repository.addStalkerDeferred(
                 playlistId = playlist.id,
                 name = "${playlist.name} EPG",
                 portalLabel = root,
             )
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            // addStalker stores the source before the first refresh, so a portal that serves no
-            // guide keeps a visible source with lastError set instead of failing the playlist.
         }
     }
 
@@ -560,15 +554,32 @@ class PlaylistRepository(
      */
     private fun derivedName(url: String): String {
         val trimmed = url.trim().substringBefore('?').substringBefore('#')
-        val segment = trimmed.trimEnd('/').substringAfterLast('/').substringBeforeLast('.')
+        val rawSegment = trimmed.trimEnd('/').substringAfterLast('/')
+        val segment = rawSegment.substringBeforeLast('.')
         val cleaned = segment.replace('_', ' ').replace('-', ' ').replace('+', ' ').trim()
-        if (cleaned.isEmpty() || cleaned.contains("://", ignoreCase = false)) return "Playlist"
+        // Provider links end in endpoints (get.php, player_api.php, xmltv.php) or portal paths
+        // like /c/, whose last segment makes a useless name ("Get", "c"). Use the host instead.
+        if (cleaned.isEmpty() || cleaned.contains("://") || cleaned.lowercase() in ENDPOINT_LIKE_SEGMENTS) {
+            val host = runCatching { java.net.URI(trimmed) }.getOrNull()
+                ?.host
+                ?.takeIf { it.isNotBlank() }
+                ?: return "Playlist"
+            return host.removePrefix("www.").replaceFirstChar { it.uppercase() }
+        }
         return cleaned.replaceFirstChar { it.uppercase() }
+    }
+
+    private companion object {
+        val ENDPOINT_LIKE_SEGMENTS = setOf(
+            "get", "get php", "player api", "player", "xmltv", "c", "portal", "stalker", "index",
+        )
     }
 }
 
 internal const val EPG_AUTO_REFRESH_INTERVAL_MS = 24L * 60L * 60L * 1_000L
 internal const val EPG_AUTO_REFRESH_WINDOW_MS = 6L * 60L * 60L * 1_000L
+/** Automatic refreshes skip a source that failed less than this long ago; manual refresh ignores it. */
+internal const val EPG_AUTO_REFRESH_RETRY_INTERVAL_MS = 15L * 60L * 1_000L
 
 /**
  * Password hashing for per-playlist locks. A fresh 16-byte salt is drawn for every password and
@@ -637,6 +648,17 @@ internal object EpgRefreshPolicy {
         guideWindow[channel.guideKey]?.any { it.stop > now } == true
     }
 
+    /**
+     * True when the source's last refresh attempt failed recently, so automatic refreshes stay
+     * quiet for [EPG_AUTO_REFRESH_RETRY_INTERVAL_MS] instead of hammering a dead or hung server
+     * on every playlist open. A source that was never attempted (`lastAttempt == 0`) is not held.
+     */
+    fun isCoolingDownAfterFailure(source: EpgSource, now: Long): Boolean {
+        if (source.lastError.isNullOrBlank()) return false
+        if (source.lastAttempt <= 0L) return false
+        return now - source.lastAttempt < EPG_AUTO_REFRESH_RETRY_INTERVAL_MS
+    }
+
     fun sourcesToRefresh(
         sources: List<EpgSource>,
         channels: List<Channel>,
@@ -645,10 +667,12 @@ internal object EpgRefreshPolicy {
         hasStoredPrograms: (String) -> Boolean,
     ): List<EpgSource> {
         if (sources.isEmpty()) return emptyList()
+        val eligible = sources.filterNot { isCoolingDownAfterFailure(it, now) }
+        if (eligible.isEmpty()) return emptyList()
         if (channels.isNotEmpty() && !hasAnyChannelEpgData(channels, guideWindow, now)) {
-            return sources
+            return eligible
         }
-        return sources.filter { isStaleOrEmpty(it, now, hasStoredPrograms(it.id)) }
+        return eligible.filter { isStaleOrEmpty(it, now, hasStoredPrograms(it.id)) }
     }
 }
 
@@ -704,6 +728,25 @@ class EpgRepository(
     }
 
     /**
+     * Registers a guide source and downloads it in the background, so callers that are adding a
+     * playlist return as soon as the source is linked. Progress is visible through
+     * [refreshingSourceIds]; a failure is recorded on the source as `lastError`.
+     */
+    fun addDeferred(playlistId: String, name: String, url: String, isLocal: Boolean): EpgSource {
+        val source = EpgSource(
+            id = UUID.randomUUID().toString(),
+            name = name.ifBlank { derivedGuideName(url) },
+            url = url.trim(),
+            playlistIds = listOf(playlistId),
+            isLocal = isLocal,
+        )
+        AppStorage.upsertEpgSource(source)
+        _guideRevision.update { it + 1 }
+        scope.launch { runCatching { refresh(source) } }
+        return source
+    }
+
+    /**
      * Creates the guide a Stalker portal publishes over its own API. There is no XMLTV file to
      * fetch: [EpgSource.url] only names the portal for display, and every refresh reads programmes
      * through the portal session of [playlistId], so the source is bound to that one playlist.
@@ -719,6 +762,21 @@ class EpgRepository(
         AppStorage.upsertEpgSource(source)
         _guideRevision.update { it + 1 }
         return refresh(source)
+    }
+
+    /** Non-blocking variant of [addStalker]: links the portal guide and refreshes it in the background. */
+    fun addStalkerDeferred(playlistId: String, name: String, portalLabel: String): EpgSource {
+        val source = EpgSource(
+            id = UUID.randomUUID().toString(),
+            name = name.ifBlank { "Portal guide" },
+            url = portalLabel.trim(),
+            playlistIds = listOf(playlistId),
+            kind = EpgKind.STALKER,
+        )
+        AppStorage.upsertEpgSource(source)
+        _guideRevision.update { it + 1 }
+        scope.launch { runCatching { refresh(source) } }
+        return source
     }
 
     data class RefreshAllResult(
@@ -767,6 +825,9 @@ class EpgRepository(
         var committed = false
         return try {
             var count = 0
+            // Record when this attempt started before any network work, so automatic refreshes
+            // can honour the post-failure cooldown even if the process dies mid-download.
+            runCatching { AppStorage.updateEpgSourceAttempt(source.id, clock()) }
             // Every refresh stages rows in invisible generations and only replaces the committed
             // guide on success, so a failed/cancelled refresh never leaves a partial guide or
             // strips the previous one from browse.
@@ -813,6 +874,7 @@ class EpgRepository(
             }
             val updated = latest.copy(
                 lastRefresh = clock(),
+                lastAttempt = clock(),
                 programCount = count,
                 lastError = null,
             )
@@ -872,7 +934,13 @@ class EpgRepository(
             hasStoredPrograms = AppStorage::hasPrograms,
         )
         toRefresh.forEach { source ->
-            runCatching { refresh(source) }
+            try {
+                refresh(source)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Recorded on the source as lastError; the remaining sources still get their turn.
+            }
         }
     }
 

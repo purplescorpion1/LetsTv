@@ -369,7 +369,7 @@ fun PlaylistDetailScreen(
                     title = "No channels",
                     message = when {
                         channels.isEmpty() ->
-                            "This playlist returned no channels. Pull to refresh or check the subscription."
+                            "This playlist returned no channels. Use the refresh button in the top bar or check the subscription."
                         hiddenGroups.isNotEmpty() && query.isBlank() && selectedGroup == null ->
                             "All channels are in hidden groups. Show them again from Playlist settings → Hide/unhide groups."
                         else -> "Nothing matches that filter."
@@ -398,9 +398,23 @@ fun PlaylistDetailScreen(
                             onClick = { onPlay(channel.id) },
                             onLongClick = { dayChannel = channel },
                             onToggleFavorite = {
-                                AppModule.playlists.setFavorite(playlistId, channel.id, !channel.favorite)
+                                val next = !channel.favorite
                                 channels = channels.map {
-                                    if (it.id == channel.id) it.copy(favorite = !it.favorite) else it
+                                    if (it.id == channel.id) it.copy(favorite = next) else it
+                                }
+                                scope.launch {
+                                    val saved = runCatching {
+                                        withContext(Dispatchers.IO) {
+                                            AppModule.playlists.setFavorite(playlistId, channel.id, next)
+                                        }
+                                    }.isSuccess
+                                    if (!saved) {
+                                        // Restore the previous star when the write failed.
+                                        channels = channels.map {
+                                            if (it.id == channel.id) it.copy(favorite = !next) else it
+                                        }
+                                        error = "Couldn't update favourites"
+                                    }
                                 }
                             },
                         )
@@ -575,7 +589,13 @@ private fun DayGuideSheet(
                 )
             }
         }
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(4.dp))
+        Text(
+            text = "Tap a programme to record it or stop its recording.",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(8.dp))
 
         val loaded = programs
         when {
@@ -601,7 +621,7 @@ private fun DayGuideSheet(
                             program = program,
                             live = program.isLiveAt(now),
                             recordingTask = findActiveProgramTask(recordings, playlistId, channel, program),
-                            onLongPress = { onLongPressProgram(program) },
+                            onClick = { onLongPressProgram(program) },
                         )
                     }
                 }
@@ -616,13 +636,14 @@ private fun DayProgramRow(
     program: Program,
     live: Boolean,
     recordingTask: RecordingTask?,
-    onLongPress: () -> Unit,
+    onClick: () -> Unit,
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(8.dp))
-            .combinedClickable(onClick = {}, onLongClick = onLongPress)
+            // Tap and long-press both open the record dialog so the row never looks inert.
+            .combinedClickable(onClick = onClick, onLongClick = onClick)
             .background(if (live) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f) else Color.Transparent)
             .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,

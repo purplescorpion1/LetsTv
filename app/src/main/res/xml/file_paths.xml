@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Paths the app's own completed recordings live under, shared read-only through FileProvider so an
+  external player can open a file:// recording (Android 7+ rejects raw file:// URIs across apps).
+  Mirrors RecordingStorage.defaultDirectory(): externalFilesDir/Movies/Recordings or filesDir/recordings.
+-->
+<paths>
+    <external-files-path name="recordings_external" path="Movies/Recordings/" />
+    <files-path name="recordings_internal" path="recordings/" />
+</paths>

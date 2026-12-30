@@ -68,7 +68,9 @@ import com.letstv.app.ui.theme.TvBackground
 import com.letstv.app.ui.theme.TvGreen
 import com.letstv.app.ui.util.formatAgo
 import com.letstv.app.ui.util.formatRefreshTime
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -80,8 +82,10 @@ fun EpgManagerScreen(
     val scope = rememberCoroutineScope()
 
     // The guide library is global. Showing every source here makes it possible to inspect and edit
-    // an EPG without first attaching it to this playlist.
-    var sources by remember { mutableStateOf(AppModule.epg.allSources()) }
+    // an EPG without first attaching it to this playlist. Read on the IO dispatcher: a cold
+    // sources cache means parsing sources.json, which must not happen inside composition.
+    var sources by remember { mutableStateOf<List<EpgSource>>(emptyList()) }
+    var loaded by remember { mutableStateOf(false) }
     val guideRevision by AppModule.epg.guideRevision.collectAsState()
     val sourcesRevision by AppModule.epg.sourcesRevision.collectAsState()
     val refreshingIds by AppModule.epg.refreshingSourceIds.collectAsState()
@@ -96,7 +100,8 @@ fun EpgManagerScreen(
     val attachedCount = sources.count { it.isLinkedTo(playlistId) }
 
     LaunchedEffect(guideRevision, sourcesRevision) {
-        sources = AppModule.epg.allSources()
+        sources = withContext(Dispatchers.IO) { AppModule.epg.allSources() }
+        loaded = true
     }
 
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
@@ -109,7 +114,10 @@ fun EpgManagerScreen(
     }
 
     fun reload() {
-        sources = AppModule.epg.allSources()
+        scope.launch {
+            sources = withContext(Dispatchers.IO) { AppModule.epg.allSources() }
+            loaded = true
+        }
     }
 
     fun refreshAllSources() {
@@ -182,6 +190,12 @@ fun EpgManagerScreen(
             }
         },
     ) { padding ->
+        if (!loaded && sources.isEmpty()) {
+            Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator()
+            }
+            return@Scaffold
+        }
         if (sources.isEmpty()) {
             EmptyState(
                 title = "No guide data",
@@ -213,8 +227,12 @@ fun EpgManagerScreen(
                         onRename = { renameTarget = source },
                         onChangeUrl = { urlTarget = source },
                         onAttach = {
-                            AppModule.epg.attach(source.id, playlistId)
-                            reload()
+                            scope.launch {
+                                sources = withContext(Dispatchers.IO) {
+                                    AppModule.epg.attach(source.id, playlistId)
+                                    AppModule.epg.allSources()
+                                }
+                            }
                         },
                         onDelete = { deleteTarget = source },
                     )
@@ -266,13 +284,15 @@ fun EpgManagerScreen(
                         adding = true
                         scope.launch {
                             runCatching {
-                                AppModule.epg.add(
-                                    playlistId = playlistId,
-                                    name = name,
-                                    url = url,
-                                    isLocal = url.startsWith("content://", ignoreCase = true) ||
-                                        url.startsWith("file://", ignoreCase = true),
-                                )
+                                withContext(Dispatchers.IO) {
+                                    AppModule.epg.add(
+                                        playlistId = playlistId,
+                                        name = name,
+                                        url = url,
+                                        isLocal = url.startsWith("content://", ignoreCase = true) ||
+                                            url.startsWith("file://", ignoreCase = true),
+                                    )
+                                }
                             }.onSuccess {
                                 showAdd = false
                                 pendingFileUri = null
@@ -322,9 +342,11 @@ fun EpgManagerScreen(
                 TextButton(
                     enabled = value.isNotBlank(),
                     onClick = {
-                        AppModule.epg.rename(target, value)
                         renameTarget = null
-                        reload()
+                        scope.launch {
+                            withContext(Dispatchers.IO) { AppModule.epg.rename(target, value) }
+                            reload()
+                        }
                     },
                 ) { Text("Save") }
             },
@@ -362,9 +384,11 @@ fun EpgManagerScreen(
                 TextButton(
                     enabled = value.isNotBlank(),
                     onClick = {
-                        AppModule.epg.changeUrl(target, value)
                         urlTarget = null
-                        reload()
+                        scope.launch {
+                            withContext(Dispatchers.IO) { AppModule.epg.changeUrl(target, value) }
+                            reload()
+                        }
                     },
                 ) { Text("Save") }
             },
@@ -386,6 +410,10 @@ fun EpgManagerScreen(
                             "${target.name} stays in the library for $otherPlaylists other playlist${if (otherPlaylists == 1) "" else "s"}. Nothing is downloaded again."
                         attachedHere ->
                             "${target.name} and its ${target.programCount} programmes will be deleted."
+                        otherPlaylists > 0 ->
+                            "${target.name} is not linked here but is used by $otherPlaylists other " +
+                                "playlist${if (otherPlaylists == 1) "" else "s"}. Deleting it removes " +
+                                "their guide too, along with its ${target.programCount} programmes."
                         else ->
                             "${target.name} is not attached to this playlist. It and its ${target.programCount} programmes will be deleted from the guide library."
                     },
@@ -393,13 +421,17 @@ fun EpgManagerScreen(
             },
             confirmButton = {
                 TextButton(onClick = {
-                    if (detachOnly) {
-                        AppModule.epg.detach(target.id, playlistId)
-                    } else {
-                        AppModule.epg.delete(target)
-                    }
                     deleteTarget = null
-                    reload()
+                    scope.launch {
+                        withContext(Dispatchers.IO) {
+                            if (detachOnly) {
+                                AppModule.epg.detach(target.id, playlistId)
+                            } else {
+                                AppModule.epg.delete(target)
+                            }
+                        }
+                        reload()
+                    }
                 }) {
                     Text(if (detachOnly) "Detach" else "Remove", color = MaterialTheme.colorScheme.error)
                 }

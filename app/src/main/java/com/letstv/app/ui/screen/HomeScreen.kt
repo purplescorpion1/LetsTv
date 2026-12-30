@@ -1,8 +1,7 @@
 package com.letstv.app.ui.screen
 
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -62,6 +61,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import com.letstv.app.data.model.Playlist
 import com.letstv.app.data.model.PlaylistOrder
+import com.letstv.app.data.remote.XtreamCodes
 import com.letstv.app.di.AppModule
 import com.letstv.app.ui.components.EmptyState
 import com.letstv.app.ui.components.accentFor
@@ -325,7 +325,7 @@ fun HomeScreen(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun PlaylistCard(
     playlist: Playlist,
@@ -346,7 +346,7 @@ private fun PlaylistCard(
             .fillMaxWidth()
             .clip(RoundedCornerShape(14.dp))
             .background(MaterialTheme.colorScheme.surface)
-            .combinedClickable(onClick = onClick, onLongClick = onRefresh)
+            .clickable(onClick = onClick)
             .padding(12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -388,7 +388,7 @@ private fun PlaylistCard(
             )
             Spacer(Modifier.height(2.dp))
             Text(
-                text = playlist.url,
+                text = XtreamCodes.redact(playlist.url),
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
                 maxLines = 1,

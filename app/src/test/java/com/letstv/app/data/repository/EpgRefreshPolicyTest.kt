@@ -134,4 +134,27 @@ class EpgRefreshPolicyTest {
 
         assertEquals(emptyList<EpgSource>(), selected)
     }
+
+    @Test
+    fun skipsFailedSourceDuringAutomaticRetryCooldownAndRetriesAfterIt() {
+        val failedRecently = source("recent", lastRefresh = 0L, programCount = 0).copy(
+            lastError = "offline",
+            lastAttempt = now - 60_000L,
+        )
+        val failedLongAgo = source("old", lastRefresh = 0L, programCount = 0).copy(
+            lastError = "offline",
+            lastAttempt = now - EPG_AUTO_REFRESH_RETRY_INTERVAL_MS - 1L,
+        )
+        val channels = listOf(channel("c1"))
+
+        val selected = EpgRefreshPolicy.sourcesToRefresh(
+            sources = listOf(failedRecently, failedLongAgo),
+            channels = channels,
+            guideWindow = emptyMap(),
+            now = now,
+            hasStoredPrograms = { false },
+        )
+
+        assertEquals(listOf(failedLongAgo), selected)
+    }
 }

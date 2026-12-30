@@ -671,7 +671,9 @@ fun PlayerScreen(
             PlayerAdjustHudOverlay(hud)
         }
 
-        if (buffering && error == null && controlsVisible) {
+        // A stall must stay visible even after the control overlay has auto-hidden, otherwise a
+        // buffering stream looks like a frozen picture with no indication anything is happening.
+        if (buffering && error == null) {
             CircularProgressIndicator(
                 modifier = Modifier.align(Alignment.Center),
                 color = MaterialTheme.colorScheme.secondary,

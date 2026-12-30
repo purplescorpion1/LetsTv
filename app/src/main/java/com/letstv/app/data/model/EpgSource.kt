@@ -27,6 +27,11 @@ data class EpgSource(
     val playlistIds: List<String> = emptyList(),
     val isLocal: Boolean = false,
     val lastRefresh: Long = 0L,
+    /**
+     * When the last refresh attempt started (successful or not). Used to throttle automatic
+     * refreshes after a failure; `0` means no attempt was recorded yet.
+     */
+    val lastAttempt: Long = 0L,
     val programCount: Int = 0,
     val lastError: String? = null,
     val kind: EpgKind = EpgKind.XMLTV,

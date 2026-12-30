@@ -32,6 +32,10 @@ class TvUiPreferences(context: Context) {
             .commit()
     }
 
+    fun clearLastView() {
+        prefs.edit().remove(KEY_LAST_PLAYLIST).remove(KEY_LAST_GROUP).commit()
+    }
+
     private companion object {
         const val PREFS_NAME = "letstv_tv_ui"
         const val KEY_COLLAPSED = "collapsed_playlists"

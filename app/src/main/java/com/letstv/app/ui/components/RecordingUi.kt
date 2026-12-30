@@ -3,8 +3,11 @@ package com.letstv.app.ui.components
 import android.Manifest
 import android.app.DatePickerDialog
 import android.app.TimePickerDialog
+import android.content.ClipData
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -41,12 +44,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import com.letstv.app.data.model.Channel
 import com.letstv.app.data.model.Program
 import com.letstv.app.data.model.RecordingStatus
 import com.letstv.app.data.model.RecordingTask
 import com.letstv.app.data.recording.RecordingPlanner
 import com.letstv.app.data.recording.RecordingScheduleOutcome
+import com.letstv.app.data.recording.RecordingStorage
 import com.letstv.app.di.AppModule
 import com.letstv.app.ui.screen.formatBytes
 import com.letstv.app.ui.theme.TvLive
@@ -54,6 +59,7 @@ import com.letstv.app.ui.theme.TvOnSurfaceVariant
 import com.letstv.app.ui.util.formatClock
 import com.letstv.app.ui.util.formatDay
 import com.letstv.app.ui.util.formatRange
+import java.io.File
 import java.time.LocalDate
 import java.time.LocalTime
 import java.time.ZoneId
@@ -339,7 +345,13 @@ internal fun ManualRecordDialog(
     val initialStart = remember { LocalTime.now(zone).withSecond(0).withNano(0) }
     var start by remember { mutableStateOf(initialStart) }
     var end by remember { mutableStateOf(initialStart.plusHours(1)) }
-    val timeFormat = remember { DateTimeFormatter.ofPattern("h:mm a", Locale.getDefault()) }
+    // Follow the device's 12/24-hour setting in both the label and the time picker dial.
+    val hour24 = remember {
+        runCatching { android.text.format.DateFormat.is24HourFormat(context) }.getOrDefault(false)
+    }
+    val timeFormat = remember(hour24) {
+        DateTimeFormatter.ofPattern(if (hour24) "HH:mm" else "h:mm a", Locale.getDefault())
+    }
     val dateFormat = remember {
         DateTimeFormatter.ofLocalizedDate(FormatStyle.MEDIUM).withLocale(Locale.getDefault())
     }
@@ -391,7 +403,7 @@ internal fun ManualRecordDialog(
                             { _, hour, minute -> start = LocalTime.of(hour, minute) },
                             start.hour,
                             start.minute,
-                            false,
+                            hour24,
                         ).show()
                     },
                 )
@@ -404,7 +416,7 @@ internal fun ManualRecordDialog(
                             { _, hour, minute -> end = LocalTime.of(hour, minute) },
                             end.hour,
                             end.minute,
-                            false,
+                            hour24,
                         ).show()
                     },
                 )
@@ -438,4 +450,44 @@ private fun RecordFieldRow(label: String, value: String, onClick: () -> Unit) {
         Text(label, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.width(52.dp))
         OutlinedButton(onClick = onClick, modifier = Modifier.weight(1f)) { Text(value) }
     }
+}
+
+/**
+ * Resolves a finished recording to a URI another app may read. SAF `content://` documents are
+ * handed out directly (the VIEW intent carries a read grant); `file://` paths inside the app's
+ * recordings folder go through the app's FileProvider, because Android 7+ rejects raw file:// URIs
+ * shared across processes.
+ */
+private fun recordingPlaybackUri(context: Context, task: RecordingTask): Uri? {
+    val raw = task.fileUri?.takeIf { it.isNotBlank() } ?: return null
+    val uri = Uri.parse(raw)
+    if (uri.scheme != "file") return uri
+    val path = uri.path ?: return null
+    val file = File(path)
+    if (!file.exists()) return null
+    return runCatching {
+        FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+    }.getOrNull()
+}
+
+/**
+ * Opens a finished recording in an external player. Returns false when there is no readable file
+ * or no app can handle the intent, so the caller can show a message instead of failing silently.
+ */
+internal fun playRecording(context: Context, task: RecordingTask): Boolean {
+    val uri = recordingPlaybackUri(context, task) ?: return false
+    val extension = (task.fileName ?: uri.toString())
+        .substringBefore('?')
+        .substringAfterLast('.', "")
+        .lowercase()
+    val mime = RecordingStorage.mimeForExtension(extension)
+    val intent = Intent(Intent.ACTION_VIEW).apply {
+        setDataAndType(uri, mime)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        clipData = ClipData.newRawUri(task.fileName ?: "recording", uri)
+    }
+    return runCatching {
+        context.startActivity(Intent.createChooser(intent, "Play recording").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        true
+    }.getOrDefault(false)
 }

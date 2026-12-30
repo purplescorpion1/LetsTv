@@ -48,7 +48,9 @@ import com.letstv.app.ui.theme.TvBackground
 import com.letstv.app.ui.theme.TvGreen
 import com.letstv.app.ui.util.formatRefreshTime
 import java.time.LocalDate
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -134,7 +136,7 @@ fun SettingsScreen(
             InfoCard(
                 title = "Playback",
                 lines = listOf(
-                    "HLS · DASH · SmoothStreaming · RTSP · progressive MP4",
+                    "HLS · DASH · SmoothStreaming · RTSP · progressive MP4/WebM",
                     "Widevine and ClearKey DRM via inputstream.adaptive properties",
                     "Per-channel referrer, origin and user-agent headers",
                 ),
@@ -170,7 +172,7 @@ fun SettingsScreen(
                 title = "Storage",
                 lines = listOf(
                     "Playlists, channels and guides are stored on this device only.",
-                    "Guide files are streamed to disk; nothing is uploaded anywhere.",
+                    "Guide programmes live in a local SQLite database; nothing is uploaded anywhere.",
                 ),
             )
 
@@ -297,13 +299,21 @@ fun SettingsScreen(
             text = { Text("Every playlist, channel and guide on this device will be deleted.") },
             confirmButton = {
                 TextButton(onClick = {
-                    AppModule.epg.cancelActiveRefreshes()
-                    AppModule.recordings.resetAll()
-                    AppStorage.clearAll()
-                    AppModule.epg.notifyLibraryChanged()
                     confirmClear = false
-                    cleared = true
-                    statusMessage = null
+                    backupBusy = true
+                    scope.launch {
+                        // Deleting the library removes guide.db, caches and recordings.json; do that
+                        // off the main thread so a large guide never freezes the UI.
+                        withContext(Dispatchers.IO) {
+                            AppModule.epg.cancelActiveRefreshes()
+                            AppModule.recordings.resetAll()
+                            AppStorage.clearAll()
+                            AppModule.epg.notifyLibraryChanged()
+                        }
+                        backupBusy = false
+                        cleared = true
+                        statusMessage = null
+                    }
                 }) { Text("Clear", color = MaterialTheme.colorScheme.error) }
             },
             dismissButton = { TextButton(onClick = { confirmClear = false }) { Text("Cancel") } },

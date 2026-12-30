@@ -136,4 +136,23 @@ class M3uParserTest {
 
         assertTrue(error.message.orEmpty().contains("safety limit"))
     }
+
+    @Test
+    fun dropsExactDuplicateEntriesSoChannelIdsStayUnique() {
+        val content = """
+            #EXTM3U
+            #EXTINF:-1 tvg-id="news" group-title="News",News One
+            https://provider.example/live/news.m3u8
+            #EXTINF:-1 tvg-id="news" group-title="News",News One
+            https://provider.example/live/news.m3u8
+            #EXTINF:-1 group-title="News",News Two
+            https://provider.example/live/news2.m3u8
+        """.trimIndent()
+
+        val channels = parser.parse(content, "playlist")
+
+        assertEquals(2, channels.size)
+        assertEquals(listOf("News One", "News Two"), channels.map { it.name })
+        assertEquals(2, channels.map { it.id }.distinct().size)
+    }
 }

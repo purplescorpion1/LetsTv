@@ -53,6 +53,8 @@ import com.letstv.app.data.model.EpgSource
 import com.letstv.app.data.model.LogoPreference
 import com.letstv.app.data.model.Playlist
 import com.letstv.app.data.model.PlaylistKind
+import com.letstv.app.data.remote.StalkerPortal
+import com.letstv.app.data.remote.XtreamCodes
 import com.letstv.app.di.AppModule
 import com.letstv.app.ui.theme.TvBackground
 import com.letstv.app.ui.theme.TvOnSurfaceVariant
@@ -246,22 +248,29 @@ fun TvAddPlaylistScreen(
                                 withContext(Dispatchers.IO) { AppModule.epg.attach(reuseId, playlist.id) }
                             } else {
                                 epgUrl.takeIf { it.isNotBlank() }?.let { guide ->
+                                    // Link the guide and download it in the background, so a large
+                                    // XMLTV file never keeps "Add playlist" spinning.
                                     runCatching {
-                                        AppModule.epg.add(
-                                            playlistId = playlist.id,
-                                            name = "Guide",
-                                            url = guide,
-                                            isLocal = false,
-                                        )
+                                        withContext(Dispatchers.IO) {
+                                            AppModule.epg.addDeferred(
+                                                playlistId = playlist.id,
+                                                name = "Guide",
+                                                url = guide,
+                                                isLocal = false,
+                                            )
+                                        }
                                     }
                                 }
                             }
                             playlist.id
                         } else {
+                            val changedUrl = url.trim() != existing.url
                             AppModule.playlists.rename(existing, name)
-                            val renamed = AppModule.playlists.playlist(existing.id) ?: existing
-                            AppModule.playlists.changeUrl(renamed, url)
-                            AppModule.playlists.refresh(existing.id)
+                            if (changedUrl) {
+                                val renamed = AppModule.playlists.playlist(existing.id) ?: existing
+                                AppModule.playlists.changeUrl(renamed, url)
+                                AppModule.playlists.refresh(existing.id)
+                            }
                             existing.id
                         }
                     }.onSuccess { id ->
@@ -290,10 +299,25 @@ fun TvAddPlaylistScreen(
                                 password = password,
                             ).id
                         } else {
+                            // Only a changed login needs a network refresh; a name-only edit saves
+                            // immediately and never fails because the provider is unreachable.
+                            val normalizedServer = XtreamCodes.normalizeServer(server)
+                            val normalizedUser = username.trim()
+                            val normalizedPass = password.trim()
+                            val sourceChanged = normalizedServer != (existing.xtreamServer ?: existing.url) ||
+                                normalizedUser != existing.xtreamUsername.orEmpty() ||
+                                normalizedPass != existing.xtreamPassword.orEmpty()
                             AppModule.playlists.rename(existing, name)
-                            val renamed = AppModule.playlists.playlist(existing.id) ?: existing
-                            AppModule.playlists.changeXtream(renamed, server, username, password)
-                            AppModule.playlists.refresh(existing.id)
+                            if (sourceChanged) {
+                                val renamed = AppModule.playlists.playlist(existing.id) ?: existing
+                                AppModule.playlists.changeXtream(
+                                    renamed,
+                                    normalizedServer,
+                                    normalizedUser,
+                                    normalizedPass,
+                                )
+                                AppModule.playlists.refresh(existing.id)
+                            }
                             existing.id
                         }
                     }.onSuccess { id ->
@@ -327,20 +351,39 @@ fun TvAddPlaylistScreen(
                                 includeEpg = portalEpg,
                             ).id
                         } else {
+                            val root = StalkerPortal.normalizePortal(portal)
+                            val normalizedMac = StalkerPortal.normalizeMac(mac)
+                            val normalizedUser = stalkerUser.trim().takeIf { it.isNotEmpty() }
+                            val normalizedPass = stalkerPass.trim().takeIf { it.isNotEmpty() }
+                            val normalizedDeviceId = deviceId.trim().takeIf { it.isNotEmpty() }
+                            val normalizedDeviceId2 = deviceId2.trim().takeIf { it.isNotEmpty() }
+                            val normalizedSerial = serial.trim().takeIf { it.isNotEmpty() }
+                            val identityChanged = root != (existing.stalkerServer ?: existing.url) ||
+                                normalizedMac != existing.stalkerMac.orEmpty() ||
+                                normalizedUser != existing.stalkerUsername ||
+                                normalizedPass != existing.stalkerPassword ||
+                                normalizedDeviceId != existing.stalkerDeviceId ||
+                                normalizedDeviceId2 != existing.stalkerDeviceId2 ||
+                                normalizedSerial != existing.stalkerSerial
+                            val epgChanged = portalEpg != existing.stalkerEpg
                             AppModule.playlists.rename(existing, name)
-                            val renamed = AppModule.playlists.playlist(existing.id) ?: existing
-                            AppModule.playlists.changeStalker(
-                                playlist = renamed,
-                                portal = portal,
-                                mac = mac,
-                                username = stalkerUser,
-                                password = stalkerPass,
-                                deviceId = deviceId,
-                                deviceId2 = deviceId2,
-                                serial = serial,
-                                includeEpg = portalEpg,
-                            )
-                            AppModule.playlists.refresh(existing.id)
+                            if (identityChanged || epgChanged) {
+                                val renamed = AppModule.playlists.playlist(existing.id) ?: existing
+                                AppModule.playlists.changeStalker(
+                                    playlist = renamed,
+                                    portal = portal,
+                                    mac = mac,
+                                    username = stalkerUser,
+                                    password = stalkerPass,
+                                    deviceId = deviceId,
+                                    deviceId2 = deviceId2,
+                                    serial = serial,
+                                    includeEpg = portalEpg,
+                                )
+                                // The portal guide follows the identity; only a changed identity
+                                // requires reloading the channel list from the portal.
+                                if (identityChanged) AppModule.playlists.refresh(existing.id)
+                            }
                             existing.id
                         }
                     }.onSuccess { id ->
@@ -376,7 +419,11 @@ fun TvAddPlaylistScreen(
     fun selectLogoPreference(preference: LogoPreference) {
         val playlist = existing ?: return
         logoPreference = preference
-        AppModule.playlists.setLogoPreference(playlist.id, preference)
+        scope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) { AppModule.playlists.setLogoPreference(playlist.id, preference) }
+            }
+        }
     }
 
     Column(

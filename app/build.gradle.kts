@@ -17,8 +17,8 @@ android {
         applicationId = "com.letstv.app"
         minSdk = 26
         targetSdk = 37
-        versionCode = 24
-        versionName = "2.0.9"
+        versionCode = 25
+        versionName = "2.1.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
             useSupportLibrary = true

@@ -44,6 +44,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -83,6 +84,7 @@ import com.letstv.app.ui.util.formatHourLabel
 import com.letstv.app.ui.util.startOfHour
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 private val CHANNEL_COLUMN = 176.dp
@@ -109,6 +111,7 @@ fun GuideScreen(
     var userPicked by remember { mutableStateOf(false) }
     var recordProgram by remember { mutableStateOf<Pair<Channel, Program>?>(null) }
     var manualRecordChannel by remember { mutableStateOf<Channel?>(null) }
+    val scope = rememberCoroutineScope()
 
     val epgRevision by AppModule.epg.guideRevision.collectAsState()
     val refreshingEpgIds by AppModule.epg.refreshingSourceIds.collectAsState()
@@ -186,7 +189,9 @@ fun GuideScreen(
                                 when {
                                     epgRefreshing -> append(" · updating guide…")
                                     guideLoading -> append(" · loading guide…")
-                                    else -> append(" · ${guide.values.sumOf { it.size }} programmes")
+                                    else -> append(
+                                        " · ${guide.values.sumOf { it.size }} programmes · hold a programme to record",
+                                    )
                                 }
                             },
                             style = MaterialTheme.typography.labelMedium,
@@ -232,8 +237,19 @@ fun GuideScreen(
                 onToggleFavorite = {
                     val target = selectedChannel ?: return@HeroPanel
                     val next = !target.favorite
-                    AppModule.playlists.setFavorite(playlistId, target.id, next)
                     channels = channels.map { if (it.id == target.id) it.copy(favorite = next) else it }
+                    scope.launch {
+                        val saved = runCatching {
+                            withContext(Dispatchers.IO) {
+                                AppModule.playlists.setFavorite(playlistId, target.id, next)
+                            }
+                        }.isSuccess
+                        if (!saved) {
+                            channels = channels.map {
+                                if (it.id == target.id) it.copy(favorite = !next) else it
+                            }
+                        }
+                    }
                 },
                 onLongPressProgram = {
                     val channel = selectedChannel

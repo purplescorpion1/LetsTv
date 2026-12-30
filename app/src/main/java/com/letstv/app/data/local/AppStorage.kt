@@ -137,8 +137,9 @@ object AppStorage {
         programsDir.mkdirs()
         // Legacy JSONL staging files from older builds are always abandoned refresh artifacts.
         File(programsDir, "staging").deleteRecursively()
+        // One-time v1 guide-library fold stays ordered before the UI can read sources; the
+        // recurring orphan-logo sweep runs on the background guide-init thread below.
         migrateLegacyEpgLibrary()
-        pruneOrphanLogoCache()
         // Open/upgrade/migrate the guide database off the main thread so a one-time v1->v2
         // compaction or legacy JSONL import never blocks app startup. Any guide query waits on
         // the store lock from its own IO dispatcher instead of blocking the UI thread.
@@ -150,6 +151,11 @@ object AppStorage {
     }
 
     private fun ensureGuideReadyForEpoch(epoch: Long) {
+        // Remove logo-cache owner folders left behind by playlists deleted while the app was
+        // closed. Done here so listing/deleting cache files never touches the main thread.
+        if (synchronized(this) { storageEpoch == epoch }) {
+            pruneOrphanLogoCache()
+        }
         val store = synchronized(this) {
             if (storageEpoch != epoch) return
             guide()
@@ -410,12 +416,13 @@ object AppStorage {
         val file = File(channelsDir, "$playlistId.jsonl")
         val loaded: List<Channel> = if (file.exists()) {
             val channels = ArrayList<Channel>()
+            val seenIds = HashSet<String>()
             file.bufferedReader(Charsets.UTF_8, CHANNEL_STREAM_BUFFER_BYTES).useLines { lines ->
                 lines.forEach { line ->
                     if (line.isNotBlank()) {
                         runCatching { JsonCodec.channelFromJson(JSONObject(line)) }
                             .getOrNull()
-                            ?.let(channels::add)
+                            ?.let { channel -> if (seenIds.add(channel.id)) channels.add(channel) }
                     }
                 }
             }
@@ -428,7 +435,7 @@ object AppStorage {
             } else {
                 runCatching {
                     JsonCodec.channelsFromJson(JSONArray(legacy.readText()))
-                }.getOrElse { emptyList() }
+                }.getOrElse { emptyList() }.distinctBy { it.id }
             }
         }
         putCachedChannels(playlistId, loaded)
@@ -538,6 +545,21 @@ object AppStorage {
         saveEpgSources(all)
     }
 
+    /**
+     * Records when a refresh attempt started so automatic refreshes can honour a failure
+     * cooldown without invalidating any guide cache. Silent: no listener is notified.
+     */
+    @Synchronized
+    fun updateEpgSourceAttempt(sourceId: String, at: Long) {
+        val all = loadEpgSources().toMutableList()
+        val idx = all.indexOfFirst { it.id == sourceId }
+        if (idx < 0) return
+        val current = all[idx]
+        if (current.lastAttempt == at) return
+        all[idx] = current.copy(lastAttempt = at)
+        saveEpgSources(all)
+    }
+
     /** Attaches an existing guide to another playlist without re-downloading it. */
     @Synchronized
     fun attachEpgSource(sourceId: String, playlistId: String): EpgSource? {
@@ -627,8 +649,7 @@ object AppStorage {
         epgChannelLogosCache.remove(epgSourceId)
     }
 
-    private fun safeFileId(id: String): String =
-        id.replace('/', '_').replace('\\', '_').replace("..", "_")
+    private fun safeFileId(id: String): String = safeStorageFileId(id)
 
     /**
      * v1 stored one `epg/<playlistId>.json` per playlist. Fold every one of those into the global
@@ -943,5 +964,13 @@ object AppStorage {
         }
     }
 }
+
+/**
+ * Single filename rule for playlist/source ids used as files or zip entries. Shared by the channel
+ * store, the logo cache and backup archives so every place rejects path separators consistently.
+ */
+internal fun safeStorageFileId(id: String): String =
+    id.replace('/', '_').replace('\\', '_').replace("..", "_")
+
 
 

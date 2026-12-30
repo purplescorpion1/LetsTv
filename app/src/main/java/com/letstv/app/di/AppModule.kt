@@ -71,9 +71,10 @@ object AppModule {
         val epgRepository = EpgRepository(loader, xmltvParser, stalkerClient)
         epg = epgRepository
         playlists = PlaylistRepository(loader, m3uParser, xtreamClient, stalkerClient, epgRepository)
-        backup = BackupManager(appContext, epg, playerPreferences, recordingPreferences)
-        recordings = RecordingManager(appContext, recordingPreferences)
-        recordings.initialize()
+        val recordingManager = RecordingManager(appContext, recordingPreferences)
+        recordings = recordingManager
+        recordingManager.initialize()
+        backup = BackupManager(appContext, epg, playerPreferences, recordingPreferences, recordingManager)
     }
 
     fun context(): Context = appContext

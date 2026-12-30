@@ -61,6 +61,9 @@ class M3uParser {
         baseUrl: String?,
     ): List<Channel> {
         val channels = ArrayList<Channel>(512)
+        // A repeated entry (same resolved URL and name) would otherwise reuse the stable channel id
+        // and break list keys and favourites, so only the first occurrence is kept.
+        val seenIds = HashSet<String>(512)
         var pending: Pending? = null
         val orphanProps = LinkedHashMap<String, String>()
         val orphanVlcOptions = LinkedHashMap<String, String>()
@@ -158,19 +161,17 @@ class M3uParser {
                     counter++
 
                     val entry = pending
-                    if (entry != null) {
-                        channels.add(
-                            buildChannel(
-                                playlistId = playlistId,
-                                p = entry,
-                                url = resolvedUrl,
-                                index = counter,
-                                defaultHeaders = defaultHeaders,
-                                inlineHeaders = inlineHeaders,
-                                baseUrl = baseUrl,
-                            ),
-                        )
+                    val built = if (entry != null) {
                         pending = null
+                        buildChannel(
+                            playlistId = playlistId,
+                            p = entry,
+                            url = resolvedUrl,
+                            index = counter,
+                            defaultHeaders = defaultHeaders,
+                            inlineHeaders = inlineHeaders,
+                            baseUrl = baseUrl,
+                        )
                     } else {
                         // Some hand-written playlists contain only URLs. Treat those as channels
                         // instead of silently returning an empty playlist.
@@ -179,18 +180,17 @@ class M3uParser {
                             name = nameFromUrl(resolvedUrl).orEmpty(),
                             durationOnly = false,
                         )
-                        channels.add(
-                            buildChannel(
-                                playlistId = playlistId,
-                                p = fallback,
-                                url = resolvedUrl,
-                                index = counter,
-                                defaultHeaders = defaultHeaders,
-                                inlineHeaders = inlineHeaders,
-                                baseUrl = baseUrl,
-                            ),
+                        buildChannel(
+                            playlistId = playlistId,
+                            p = fallback,
+                            url = resolvedUrl,
+                            index = counter,
+                            defaultHeaders = defaultHeaders,
+                            inlineHeaders = inlineHeaders,
+                            baseUrl = baseUrl,
                         )
                     }
+                    if (seenIds.add(built.id)) channels.add(built)
                     if (channels.size > MAX_CHANNELS) {
                         throw M3uParseException(
                             "The playlist contains more than $MAX_CHANNELS channel entries. The " +

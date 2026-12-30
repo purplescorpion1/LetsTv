@@ -436,13 +436,18 @@ fun AddPlaylistScreen(
                                         withContext(Dispatchers.IO) { AppModule.epg.attach(reuseId, playlist.id) }
                                     } else {
                                         epgUrl.takeIf { it.isNotBlank() }?.let { guide ->
+                                            // Link the guide and let it download in the background so a
+                                            // large XMLTV file never holds the Add button open. Failures
+                                            // are recorded on the source and shown in EPG sources.
                                             runCatching {
-                                                AppModule.epg.add(
-                                                    playlistId = playlist.id,
-                                                    name = "Guide",
-                                                    url = guide,
-                                                    isLocal = false,
-                                                )
+                                                withContext(Dispatchers.IO) {
+                                                    AppModule.epg.addDeferred(
+                                                        playlistId = playlist.id,
+                                                        name = "Guide",
+                                                        url = guide,
+                                                        isLocal = false,
+                                                    )
+                                                }
                                             }
                                         }
                                     }
