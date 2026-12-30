@@ -103,7 +103,7 @@ import kotlinx.coroutines.withContext
 private val CHANNEL_COLUMN = 220.dp
 private val ROW_HEIGHT = 52.dp
 private val PX_PER_MINUTE = 5.dp
-private val RULER_HEIGHT = 30.dp
+private val RULER_HEIGHT = 32.dp
 private val HERO_HEIGHT = 148.dp
 private val MINI_WIDTH = 262.dp
 private val PANEL_WIDTH = 312.dp
@@ -1401,10 +1401,14 @@ private fun GuideContent(
                                 .padding(top = 4.dp),
                         )
                     }
+                    // The live marker's top end (dot) sits in the free band under the time
+                    // labels so it never covers the "02:30 am" text; the line continues down
+                    // through the channel rows.
                     NowMarker(
                         now = controller.now,
                         origin = controller.timelineOrigin,
                         showDot = true,
+                        dotTop = RULER_HEIGHT - 10.dp,
                     )
                 }
             }
@@ -1645,24 +1649,30 @@ private fun GuideGridRow(
 }
 
 @Composable
-private fun NowMarker(now: Long, origin: Long, showDot: Boolean) {
+private fun NowMarker(now: Long, origin: Long, showDot: Boolean, dotTop: Dp = 7.dp) {
     val minutes = (now - origin) / 60_000.0
     if (minutes < 0) return
     val x = PX_PER_MINUTE * minutes.toFloat()
     if (showDot) {
         Box(
             Modifier
-                .offset(x = x - 4.dp, y = 7.dp)
+                .offset(x = x - 4.dp, y = dotTop)
                 .size(8.dp)
                 .clip(CircleShape)
                 .background(NOW_LINE),
         )
     }
+    // In the ruler (showDot) the line starts at the dot instead of the very top of the row, so
+    // nothing is drawn across the clock label.
+    val lineStart = if (showDot) dotTop + 4.dp else 0.dp
     Box(
         Modifier
-            .offset(x = x)
+            .offset(x = x, y = lineStart)
             .width(1.5.dp)
-            .fillMaxHeight()
+            .then(
+                if (showDot) Modifier.height((RULER_HEIGHT - lineStart).coerceAtLeast(0.dp))
+                else Modifier.fillMaxHeight(),
+            )
             .background(NOW_LINE.copy(alpha = 0.75f)),
     )
 }
