@@ -331,7 +331,7 @@ class StalkerClient(
         hours: Int,
         onResult: (String, List<StalkerProgramme>) -> Unit,
     ): ShortEpgOutcome {
-        val size = (hours * 2).coerceIn(24, 240)
+        val size = (hours * 2).coerceIn(24, MAX_SHORT_EPG_SLOTS)
         var emptyChunks = 0
         var attempts = 0
         var anySuccess = false
@@ -415,9 +415,11 @@ class StalkerClient(
         /** Portal tokens are good for hours, but a short reuse window avoids stale-token 401s. */
         private const val SESSION_TTL_MS = 25L * 60L * 1_000L
 
-        /** Hours of guide requested from `get_epg_info` / `get_short_epg`. */
-        const val DEFAULT_EPG_HOURS = 24
+        /** Hours of guide requested from `get_epg_info` / `get_short_epg` (7 days ahead). */
+        const val DEFAULT_EPG_HOURS = 168
 
+        /** `get_short_epg` size is slot count; 168h at 30-minute slots is 336. */
+        internal const val MAX_SHORT_EPG_SLOTS = 336
         private const val MAX_PAGES = 200
         private const val PAGE_FALLBACK_SIZE = 1000
         private const val BATCH_SIZE = 512

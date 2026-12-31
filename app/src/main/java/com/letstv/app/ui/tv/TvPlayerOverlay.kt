@@ -88,6 +88,7 @@ import com.letstv.app.ui.util.formatClock
 import com.letstv.app.ui.util.formatDay
 import com.letstv.app.ui.util.formatDuration
 import com.letstv.app.ui.util.formatRangeCompact
+import com.letstv.app.ui.util.formatRulerHeader
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import java.util.Locale
@@ -857,6 +858,7 @@ internal fun TvGuideOverlay(
     modifier: Modifier = Modifier,
 ) {
     val focusRequester = remember { FocusRequester() }
+    val leftHold = remember { TvGuideMath.LeftHoldTracker() }
     LaunchedEffect(Unit) {
         runCatching { focusRequester.requestFocus() }
     }
@@ -894,7 +896,14 @@ internal fun TvGuideOverlay(
                     }
 
                     Key.DirectionLeft -> {
-                        controller.stepProgram(-1)
+                        if (repeat == 0) {
+                            leftHold.begin(controller.isAtLivePosition())
+                            controller.stepProgram(-1)
+                            leftHold.recordStep(controller.isAtLivePosition())
+                        } else if (leftHold.allowRepeat(controller.isAtLivePosition())) {
+                            controller.stepProgram(-1)
+                            leftHold.recordStep(controller.isAtLivePosition())
+                        }
                         true
                     }
 
@@ -1015,7 +1024,13 @@ internal fun TvGuideOverlay(
                     modifier = Modifier.weight(1f),
                 )
                 Text(
-                    text = "${formatDay(controller.now)}, ${formatClock(controller.now)}",
+                    text = formatRulerHeader(
+                        TvGuideMath.rulerHeaderTime(
+                            atLive = controller.atLive,
+                            now = controller.now,
+                            focusTime = controller.focusTime,
+                        ),
+                    ),
                     style = MaterialTheme.typography.bodyMedium,
                     color = Color.White.copy(alpha = 0.9f),
                 )

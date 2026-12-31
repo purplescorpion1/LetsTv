@@ -628,7 +628,7 @@ fun TvFullscreenPlayer(
                 withContext(Dispatchers.IO) {
                     val jobContext = coroutineContext
                     // Only this channel's programmes are needed here. Reading them straight from
-                    // the guide index avoids materialising the whole playlist's 48h guide map (and
+                    // the guide index avoids materialising the whole playlist's 9-day guide map (and
                     // clipping a full copy of it) inside the fullscreen player.
                     AppModule.epg.guideForChannels(
                         playlistId = pid,

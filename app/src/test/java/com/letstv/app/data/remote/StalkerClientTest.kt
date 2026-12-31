@@ -172,6 +172,42 @@ class StalkerClientTest {
     }
 
     @Test
+    fun loadProgramsRequestsSevenDayHorizonAndFallsBackToFullShortEpgSlots() {
+        val seen = mutableListOf<String>()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val url = request.requestUrl ?: return MockResponse().setResponseCode(400)
+                return when (url.queryParameter("action")) {
+                    "handshake" -> MockResponse().setBody("""{"js":{"token":"tok123","random":"7"}}""")
+                    "get_profile" -> MockResponse().setBody("""{"js":{"id":"42","status":"Active"}}""")
+                    "get_all_channels" -> MockResponse().setBody(CHANNELS)
+                    "get_epg_info" -> {
+                        seen += "info period=${url.queryParameter("period")}"
+                        MockResponse().setBody("""{"js":{"data":{}}}""")
+                    }
+                    "get_short_epg" -> {
+                        seen += "short size=${url.queryParameter("size")}"
+                        MockResponse().setBody(
+                            """{"js":{"data":[{"name":"Now","time":"1730000000","time_to":"1730003600"}]}}""",
+                        )
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        val programs = mutableListOf<Program>()
+
+        val count = runBlocking {
+            client().loadPrograms(playlist(), "src1") { batch -> programs += batch }
+        }
+
+        assertEquals(1, count)
+        assertEquals("Now", programs.single().title)
+        assertTrue(seen.contains("info period=168"))
+        assertTrue(seen.contains("short size=336"))
+    }
+
+    @Test
     fun loadProgramsStoresProgrammesUnderTheGuideKey() {
         server.dispatcher = dispatcher()
         val batches = mutableListOf<List<Program>>()

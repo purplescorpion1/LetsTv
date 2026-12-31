@@ -1,5 +1,7 @@
 package com.letstv.app.ui.tv
 
+import com.letstv.app.data.local.GUIDE_RETENTION_FUTURE_MS
+import com.letstv.app.data.local.GUIDE_RETENTION_PAST_MS
 import com.letstv.app.data.model.Channel
 import com.letstv.app.data.model.EpgSource
 import com.letstv.app.data.model.Playlist
@@ -185,8 +187,8 @@ class TvGuideCacheTest {
         val dir = tempFolder.newFolder("tv_cache_epg")
         val hour = 60 * 60_000L
         var now = 1_800_000_000_000L
-        val windowStart = Math.floorDiv(now - 12 * hour, hour) * hour
-        val windowEnd = windowStart + 48 * hour
+        val windowStart = Math.floorDiv(now - GUIDE_RETENTION_PAST_MS, hour) * hour
+        val windowEnd = -Math.floorDiv(-(now + GUIDE_RETENTION_FUTURE_MS), hour) * hour
 
         val cache1 = TvGuideCache(dir, clock = { now })
         val pl = playlist()
@@ -205,7 +207,7 @@ class TvGuideCacheTest {
                 "bbc1" to listOf(
                     program("bbc1", windowStart - 2 * hour, windowStart - hour, "Old Expired"),
                     program("bbc1", now, now + hour, "Current News", desc = longDesc),
-                    program("bbc1", windowStart + 40 * hour, windowStart + 41 * hour, "Horizon Show"),
+                    program("bbc1", windowStart + 215 * hour, windowStart + 216 * hour, "Horizon Show"),
                 ),
                 "unrelated_channel" to listOf(
                     program("unrelated_channel", now, now + hour, "Should Not Be Cached"),
@@ -214,7 +216,7 @@ class TvGuideCacheTest {
         }
         assertEquals(1, guideLoads)
         assertEquals(setOf("bbc1"), guide1.keys)
-        // Both programmes inside the 48h display window stay; the expired one before it is dropped.
+        // Both programmes inside the 9-day display window stay; the expired one before it is dropped.
         assertEquals(listOf("Current News", "Horizon Show"), guide1["bbc1"]!!.map { it.title })
         assertEquals(longDesc, guide1["bbc1"]!!.first { it.title == "Current News" }.description)
 
@@ -230,7 +232,7 @@ class TvGuideCacheTest {
 
         // Advancing time 13 hours triggers automatic pruning of stale past EPG data.
         val laterStart = windowStart + 13 * hour
-        val laterEnd = laterStart + 48 * hour
+        val laterEnd = laterStart + GUIDE_RETENTION_PAST_MS + GUIDE_RETENTION_FUTURE_MS
         cache2.loadGuide("p1", cachedPl, epgSig1, laterStart, laterEnd, hasSources = true) { _, _, _ ->
             coldEpgLoads++
             mapOf("bbc1" to listOf(program("bbc1", laterStart + 12 * hour, laterStart + 13 * hour, "Fresh")))
@@ -248,12 +250,66 @@ class TvGuideCacheTest {
     }
 
     @Test
+    fun epgCacheReusesWindowAsClockAdvancesUntilPruneLag() {
+        val dir = tempFolder.newFolder("tv_cache_epg_reuse")
+        val hour = 60 * 60_000L
+        var now = 1_800_000_000_000L
+        fun windowFor(anchor: Long): Pair<Long, Long> {
+            val start = Math.floorDiv(anchor - GUIDE_RETENTION_PAST_MS, hour) * hour
+            val end = -Math.floorDiv(-(anchor + GUIDE_RETENTION_FUTURE_MS), hour) * hour
+            return start to end
+        }
+
+        val cache = TvGuideCache(dir, clock = { now })
+        val pl = playlist()
+        val channels = listOf(channel("c1", "BBC One", tvgId = "bbc1"))
+        val cachedPl = cache.loadPlaylist(pl, 10L, 10L) { channels }
+        var loads = 0
+        val (start0, end0) = windowFor(now)
+        val initial = cache.loadGuide("p1", cachedPl, "sig", start0, end0, hasSources = true) { _, _, _ ->
+            loads++
+            mapOf(
+                "bbc1" to listOf(
+                    program("bbc1", now, now + hour, "Now"),
+                    program("bbc1", now + 167 * hour, now + 168 * hour, "Late"),
+                ),
+            )
+        }
+        assertEquals(1, loads)
+        assertEquals(listOf("Now", "Late"), initial["bbc1"]!!.map { it.title })
+
+        // Eleven hourly shifts stay inside the 12h prune lag and reuse the cached map.
+        repeat(11) {
+            now += hour
+            val (start, end) = windowFor(now)
+            val guide = cache.loadGuide("p1", cachedPl, "sig", start, end, hasSources = true) { _, _, _ ->
+                loads++
+                emptyMap()
+            }
+            assertEquals(1, loads)
+            assertEquals(listOf("Now", "Late"), guide["bbc1"]!!.map { it.title })
+        }
+
+        // At the 12h prune lag the window rebuilds from the loader.
+        now += hour
+        val (start12, end12) = windowFor(now)
+        var rebuiltFrom = 0L
+        cache.loadGuide("p1", cachedPl, "sig", start12, end12, hasSources = true) { from, _, _ ->
+            loads++
+            rebuiltFrom = from
+            mapOf("bbc1" to listOf(program("bbc1", now, now + hour, "Rebuilt")))
+        }
+        assertEquals(2, loads)
+        assertEquals(start12, rebuiltFrom)
+    }
+
+    @Test
     fun cacheEnforcesBudgetAndPrunesDeletedOrCorruptedFiles() {
         val dir = tempFolder.newFolder("tv_cache_budget")
         var now = 1_800_000_000_000L
         val hour = 60 * 60_000L
-        val windowStart = Math.floorDiv(now - 12 * hour, hour) * hour
-        val windowEnd = windowStart + 48 * hour
+        val windowStart = Math.floorDiv(now - GUIDE_RETENTION_PAST_MS, hour) * hour
+        val windowEnd = -Math.floorDiv(-(now + GUIDE_RETENTION_FUTURE_MS), hour) * hour
         // Small total budget so caching a second playlist evicts the older playlist's cache file.
         val cache = TvGuideCache(dir, clock = { now }, maxEpgFileBytes = 500_000L, maxTotalBytes = 700L)
 

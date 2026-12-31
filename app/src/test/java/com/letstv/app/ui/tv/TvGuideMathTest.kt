@@ -116,6 +116,38 @@ class TvGuideMathTest {
     }
 
     @Test
+    fun leftHoldFromFutureScrollsBackThenStopsAtNowUntilFreshPress() {
+        val hold = TvGuideMath.LeftHoldTracker()
+        hold.begin(atLive = false)
+        val seen = mutableListOf<Boolean>()
+
+        // Two repeats while still browsing the future keep stepping backward.
+        seen += hold.allowRepeat(atLive = false)
+        hold.recordStep(atLive = false)
+        seen += hold.allowRepeat(atLive = false)
+        // The next step lands on live/now; the same hold must not continue into past.
+        hold.recordStep(atLive = true)
+        seen += hold.allowRepeat(atLive = true)
+        seen += hold.allowRepeat(atLive = true)
+        assertEquals(listOf(true, true, false, false), seen)
+
+        // Releasing and pressing Left again at live can enter the past, then keep scrolling.
+        hold.end()
+        hold.begin(atLive = true)
+        assertTrue(hold.allowRepeat(atLive = true))
+        hold.recordStep(atLive = false)
+        assertTrue(hold.allowRepeat(atLive = false))
+    }
+
+    @Test
+    fun rulerHeaderTimeTracksNowAtLiveAndCursorWhenBrowsing() {
+        val now = 1_800_000_000_000L
+        val cursor = now + 24 * 60 * 60_000L
+        assertEquals(now, TvGuideMath.rulerHeaderTime(atLive = true, now = now, focusTime = cursor))
+        assertEquals(cursor, TvGuideMath.rulerHeaderTime(atLive = false, now = now, focusTime = cursor))
+    }
+
+    @Test
     fun horizontalStepJumpsToAdjacentProgrammeWhenWithinHour() {
         val programs = listOf(
             program(now - 70 * 60_000L, now - 60 * 60_000L, "A"),
@@ -148,7 +180,7 @@ class TvGuideMathTest {
     }
 
     @Test
-    fun timelineBoundsClampsWildEpgTimestamps() {
+    fun timelineBoundsClampsWildEpgTimestampsToTwoDaysPastAndSevenDaysAhead() {
         val channel = Channel(
             id = "c1",
             playlistId = "p1",
@@ -162,12 +194,26 @@ class TvGuideMathTest {
                 program(70_000L, 4_000_000_000_000L, "Junk span"),
             ),
         )
+        val day = 24 * 60 * 60_000L
 
         val (origin, end) = TvGuideMath.timelineBounds(listOf(channel), guide, now)
 
-        assertTrue(origin <= now - 60 * 60_000L)
-        assertTrue(end >= now + 6 * 60 * 60_000L)
-        assertTrue((end - origin) <= 12 * 24 * 60 * 60_000L)
+        assertEquals(now - 2 * day, origin)
+        assertEquals(now + 7 * day, end)
+        assertEquals(9 * day, end - origin)
+    }
+
+    @Test
+    fun dummyProgramsCoverTheFullNineDayTimeline() {
+        val day = 24 * 60 * 60_000L
+        val origin = now - 2 * day
+        val end = now + 7 * day
+
+        val dummy = TvGuideMath.dummyPrograms("ch1", origin, end)
+
+        assertEquals(9 * 24, dummy.size)
+        assertEquals(origin, dummy.first().start)
+        assertEquals(end, dummy.last().stop)
     }
 
     @Test

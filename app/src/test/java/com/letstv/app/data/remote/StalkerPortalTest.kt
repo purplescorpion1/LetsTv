@@ -189,6 +189,20 @@ class StalkerPortalTest {
     }
 
     @Test
+    fun epgUrlsCarryTheSevenDayHorizonAndFullShortEpgSlotCount() {
+        val endpoint = "http://example.com/server/load.php"
+        val info = StalkerPortal.epgInfoUrl(endpoint, StalkerClient.DEFAULT_EPG_HOURS)
+        assertEquals(168, StalkerClient.DEFAULT_EPG_HOURS)
+        assertTrue(info.contains("action=get_epg_info"))
+        assertTrue(info.contains("period=168"))
+
+        val short = StalkerPortal.shortEpgUrl(endpoint, "101", StalkerClient.MAX_SHORT_EPG_SLOTS)
+        assertEquals(336, StalkerClient.MAX_SHORT_EPG_SLOTS)
+        assertTrue(short.contains("action=get_short_epg"))
+        assertTrue(short.contains("size=336"))
+    }
+
+    @Test
     fun parseShortEpgReadsTheFlatArray() {
         val programmes = StalkerPortal.parseShortEpg(
             """{"js":{"data":[{"name":"Now","time":"1730000000","time_to":"1730001800"}]}}""",

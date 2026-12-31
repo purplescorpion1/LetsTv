@@ -42,10 +42,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -53,6 +55,8 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -81,7 +85,7 @@ import com.letstv.app.ui.util.formatClock
 import com.letstv.app.ui.util.formatDay
 import com.letstv.app.ui.util.formatDuration
 import com.letstv.app.ui.util.formatHourLabel
-import com.letstv.app.ui.util.startOfHour
+import com.letstv.app.ui.util.startOfDay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -90,7 +94,6 @@ import kotlinx.coroutines.withContext
 private val CHANNEL_COLUMN = 176.dp
 private val ROW_HEIGHT = 68.dp
 private val PX_PER_MINUTE = 2.6.dp
-private const val WINDOW_MINUTES = 360
 private const val SLOT_MINUTES = 30
 private val NOW_LINE = Color(0xFFE3E7EE)
 
@@ -108,6 +111,8 @@ fun GuideScreen(
     var selectedChannelId by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(true) }
     var guideLoading by remember { mutableStateOf(true) }
+    var loadedWindowStart by remember { mutableStateOf<Long?>(null) }
+    var selectedDayOffset by remember { mutableStateOf(0) }
     var userPicked by remember { mutableStateOf(false) }
     var recordProgram by remember { mutableStateOf<Pair<Channel, Program>?>(null) }
     var manualRecordChannel by remember { mutableStateOf<Channel?>(null) }
@@ -119,9 +124,25 @@ fun GuideScreen(
     val logoContext = rememberChannelLogoContext(playlistId)
     val epgRefreshing = linkedEpgIds.any { it in refreshingEpgIds }
 
-    val windowStart = remember(now) { startOfHour(now) }
-    val windowEnd = windowStart + WINDOW_MINUTES * 60_000L
+    val todayStart = startOfDay(now)
+    val windowStart = remember(todayStart, selectedDayOffset) {
+        MobileGuideWindow.dayStart(todayStart, selectedDayOffset)
+    }
+    val windowEnd = remember(todayStart, selectedDayOffset) {
+        MobileGuideWindow.dayStart(todayStart, selectedDayOffset + 1)
+    }
+    val windowMinutes = remember(windowStart) {
+        MobileGuideWindow.dayMinutes(windowStart)
+    }
+    val dayStarts = remember(todayStart) {
+        MobileGuideWindow.DAY_OFFSETS.map { offset ->
+            offset to MobileGuideWindow.dayStart(todayStart, offset)
+        }
+    }
     val hScroll = rememberScrollState()
+    val dayScroll = rememberScrollState()
+    val density = LocalDensity.current
+    var viewportWidthPx by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(Unit) {
         while (true) {
@@ -152,13 +173,24 @@ fun GuideScreen(
     }
 
     LaunchedEffect(playlistId, windowStart, epgRevision) {
+        if (loadedWindowStart != null && loadedWindowStart != windowStart) guide = emptyMap()
         guideLoading = true
         val data = withContext(Dispatchers.IO) {
             val playlistChannels = channels.ifEmpty { AppModule.playlists.channels(playlistId) }
             val guideKeys = playlistChannels.mapTo(HashSet(playlistChannels.size)) { it.guideKey }
-            AppModule.epg.guideForChannels(playlistId, windowStart, windowEnd, guideKeys)
+            val (from, to) = MobileGuideWindow.queryBounds(
+                windowStart,
+                windowEnd,
+                System.currentTimeMillis(),
+            )
+            if (from >= to) {
+                emptyMap()
+            } else {
+                AppModule.epg.guideForChannels(playlistId, from, to, guideKeys)
+            }
         }
         guide = data
+        loadedWindowStart = windowStart
         if (!userPicked) {
             selectedChannelId = channels.firstOrNull { ch ->
                 data[ch.guideKey]?.any { it.isLiveAt(now) } == true
@@ -167,8 +199,19 @@ fun GuideScreen(
         guideLoading = false
     }
 
-    // windowStart is the current hour, so the live block always starts at the column edge on open.
-    // No auto-scroll: parking mid-block only clips the first word of every row.
+    // Today opens scrolled to the live position; past/future days start at their first hour.
+    LaunchedEffect(windowStart, viewportWidthPx) {
+        if (viewportWidthPx <= 0) return@LaunchedEffect
+        val pxPerMinute = with(density) { PX_PER_MINUTE.toPx() }
+        val raw = if (now in windowStart until windowEnd) {
+            val minute = ((now - windowStart) / 60_000L).toFloat()
+            (minute * pxPerMinute - viewportWidthPx * 0.15f).toInt().coerceAtLeast(0)
+        } else {
+            0
+        }
+        withFrameNanos { }
+        hScroll.scrollTo(raw.coerceIn(0, hScroll.maxValue))
+    }
 
     val selectedChannel = channels.firstOrNull { it.id == selectedChannelId }
     val selectedPrograms = selectedChannel?.let { guide[it.guideKey] }.orEmpty()
@@ -258,6 +301,36 @@ fun GuideScreen(
                 },
             )
 
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(40.dp)
+                    .horizontalScroll(dayScroll)
+                    .padding(horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                dayStarts.forEach { (offset, dayStart) ->
+                    val selected = offset == selectedDayOffset
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(if (selected) TvBlue else TvSurface)
+                            .clickable { selectedDayOffset = offset }
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        Text(
+                            text = if (offset == 0) "Today" else formatDay(dayStart),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (selected) Color.White
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+
             // Ruler: date/clock pinned to the channel column, half-hour marks scroll with the grid.
             Row(Modifier.fillMaxWidth().height(38.dp)) {
                 Box(
@@ -274,9 +347,13 @@ fun GuideScreen(
                     )
                 }
                 Box(
-                    Modifier.fillMaxHeight().horizontalScroll(hScroll).width(totalGridWidth()),
+                    Modifier
+                        .fillMaxHeight()
+                        .onSizeChanged { viewportWidthPx = it.width }
+                        .horizontalScroll(hScroll)
+                        .width(totalGridWidth(windowMinutes)),
                 ) {
-                    for (minuteOffset in 0 until WINDOW_MINUTES step SLOT_MINUTES) {
+                    for (minuteOffset in 0 until windowMinutes step SLOT_MINUTES) {
                         Text(
                             text = formatHourLabel(windowStart + minuteOffset * 60_000L),
                             style = MaterialTheme.typography.labelMedium,
@@ -286,7 +363,12 @@ fun GuideScreen(
                                 .padding(start = 8.dp),
                         )
                     }
-                    nowMarker(now = now, windowStart = windowStart, showDot = true)
+                    nowMarker(
+                        now = now,
+                        windowStart = windowStart,
+                        windowMinutes = windowMinutes,
+                        showDot = true,
+                    )
                 }
             }
 
@@ -298,6 +380,7 @@ fun GuideScreen(
                         programs = guide[channel.guideKey].orEmpty(),
                         recordings = recordings,
                         windowStart = windowStart,
+                        windowMinutes = windowMinutes,
                         now = now,
                         selected = channel.id == selectedChannelId,
                         scrollState = hScroll,
@@ -336,13 +419,13 @@ fun GuideScreen(
     }
 }
 
-private fun totalGridWidth(): Dp = PX_PER_MINUTE * WINDOW_MINUTES
+private fun totalGridWidth(windowMinutes: Int): Dp = PX_PER_MINUTE * windowMinutes
 
 /** Thin vertical "now" rule; the dot only renders once, under the ruler. */
 @Composable
-private fun nowMarker(now: Long, windowStart: Long, showDot: Boolean) {
+private fun nowMarker(now: Long, windowStart: Long, windowMinutes: Int, showDot: Boolean) {
     val minutes = ((now - windowStart) / 60_000L).toInt()
-    if (minutes !in 0..WINDOW_MINUTES) return
+    if (minutes !in 0..windowMinutes) return
     val x = PX_PER_MINUTE * minutes
     if (showDot) {
         Box(
@@ -525,6 +608,7 @@ private fun GuideRow(
     programs: List<Program>,
     recordings: List<RecordingTask>,
     windowStart: Long,
+    windowMinutes: Int,
     now: Long,
     selected: Boolean,
     scrollState: androidx.compose.foundation.ScrollState,
@@ -581,7 +665,7 @@ private fun GuideRow(
             Modifier
                 .fillMaxHeight()
                 .horizontalScroll(scrollState)
-                .width(totalGridWidth())
+                .width(totalGridWidth(windowMinutes))
                 .clip(RoundedCornerShape(0.dp)),
         ) {
             if (programs.isEmpty()) {
@@ -597,7 +681,7 @@ private fun GuideRow(
                 val startMinutes = ((program.start - windowStart) / 60_000L).toInt()
                 val endMinutes = ((program.stop - windowStart) / 60_000L).toInt()
                 val visibleStart = startMinutes.coerceAtLeast(0)
-                val visibleEnd = endMinutes.coerceAtMost(WINDOW_MINUTES)
+                val visibleEnd = endMinutes.coerceAtMost(windowMinutes)
                 if (visibleEnd <= visibleStart) return@forEach
 
                 val live = program.isLiveAt(now)
@@ -646,7 +730,12 @@ private fun GuideRow(
                 }
             }
 
-            nowMarker(now = now, windowStart = windowStart, showDot = false)
+            nowMarker(
+                now = now,
+                windowStart = windowStart,
+                windowMinutes = windowMinutes,
+                showDot = false,
+            )
         }
     }
 }

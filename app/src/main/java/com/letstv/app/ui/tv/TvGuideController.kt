@@ -5,6 +5,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import com.letstv.app.data.local.GUIDE_RETENTION_FUTURE_MS
+import com.letstv.app.data.local.GUIDE_RETENTION_PAST_MS
 import com.letstv.app.data.model.Channel
 import com.letstv.app.data.model.LogoPreference
 import com.letstv.app.data.model.Playlist
@@ -280,7 +282,9 @@ class TvGuideController(
         val anchorNow = System.currentTimeMillis()
         val windowStart = Math.floorDiv(anchorNow - GUIDE_WINDOW_PAST_MS, GUIDE_WINDOW_STEP_MS) *
             GUIDE_WINDOW_STEP_MS
-        val windowEnd = windowStart + GUIDE_WINDOW_PAST_MS + GUIDE_WINDOW_FUTURE_MS
+        // Ceil the future edge so the full 7-day horizon stays visible past the hour boundary.
+        val windowEnd = -Math.floorDiv(-(anchorNow + GUIDE_WINDOW_FUTURE_MS), GUIDE_WINDOW_STEP_MS) *
+            GUIDE_WINDOW_STEP_MS
         val epgRev = AppModule.epg.guideRevision.value
         val prefRev = AppModule.playlists.preferencesRevision.value
         val canFastSwitchGroup = reuseCache &&
@@ -484,10 +488,11 @@ class TvGuideController(
             maxTime = timelineEnd,
         )
         if (targetRaw == currentTime) return
-        val targetIndex = TvGuideMath.nearestProgramIndex(programs, targetRaw)
+        var targetIndex = TvGuideMath.nearestProgramIndex(programs, targetRaw)
         val liveIndex = programs.indexOfFirst { it.isLiveAt(now) }
         var targetTime = targetRaw
         var targetAtLive = false
+        val crossedBackFromFuture = delta < 0 && !atLive && currentTime > now && targetRaw <= now
         if (liveIndex >= 0) {
             val targetIsLiveProgram = targetIndex == liveIndex
             val enteringLiveProgram = targetIsLiveProgram && currentIndex != liveIndex &&
@@ -502,8 +507,15 @@ class TvGuideController(
                 targetAtLive = true
             }
         }
+        // Leftward movement from the future always stops at the current time, even when the
+        // programme step skips over the live block or the channel has a gap around now.
+        if (crossedBackFromFuture && !targetAtLive) {
+            targetTime = now
+            targetAtLive = true
+            targetIndex = TvGuideMath.nearestProgramIndex(programs, now)
+        }
         focusTime = if (targetAtLive) now else targetTime
-        focusProgram = if (targetAtLive) liveIndex else targetIndex
+        focusProgram = if (targetAtLive) liveIndex.takeIf { it >= 0 } ?: targetIndex else targetIndex
         atLive = targetAtLive
         pastBrowse = !targetAtLive && focusTime < now
     }
@@ -897,9 +909,9 @@ class TvGuideController(
     }
 }
 
-/** Guide window loaded around now: 12 hours back, 36 hours ahead, hour-aligned start. */
-private const val GUIDE_WINDOW_PAST_MS = 12 * 60 * 60_000L
-private const val GUIDE_WINDOW_FUTURE_MS = 36 * 60 * 60_000L
+/** Guide window loaded around now: 2 days back, 7 days ahead, hour-aligned edges. */
+private const val GUIDE_WINDOW_PAST_MS = GUIDE_RETENTION_PAST_MS
+private const val GUIDE_WINDOW_FUTURE_MS = GUIDE_RETENTION_FUTURE_MS
 private const val GUIDE_WINDOW_STEP_MS = 60 * 60_000L
 
 /** PLAYLIST_SETTINGS fixed rows before playlist entries: Add, Refresh all, Playlist Order. */

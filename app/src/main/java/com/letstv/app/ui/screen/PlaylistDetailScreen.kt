@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -35,6 +36,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -89,7 +91,6 @@ import com.letstv.app.ui.theme.TvSurface
 import com.letstv.app.ui.util.formatDay
 import com.letstv.app.ui.util.formatRange
 import com.letstv.app.ui.util.formatRangeTerse
-import com.letstv.app.ui.util.startOfDay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -516,7 +517,10 @@ fun PlaylistDetailScreen(
     }
 }
 
-/** Full-day guide for one channel, loaded only when the sheet opens. */
+/**
+ * Channel guide sheet: today's already-aired programmes plus the next 7 days. Loaded only when
+ * the sheet opens, with the window fixed for that open so the list does not shift under a tap.
+ */
 @Composable
 private fun DayGuideSheet(
     playlistId: String,
@@ -525,8 +529,8 @@ private fun DayGuideSheet(
     onManualRecord: () -> Unit,
 ) {
     val context = LocalContext.current
-    val dayStart = remember { startOfDay(System.currentTimeMillis()) }
-    val dayEnd = dayStart + 24 * 60 * 60_000L
+    var now by remember { mutableStateOf(System.currentTimeMillis()) }
+    val (windowStart, windowEnd) = remember { MobileGuideWindow.popupBounds(now) }
     val epgRevision by AppModule.epg.guideRevision.collectAsState()
     val recordings by AppModule.recordings.recordings.collectAsState()
     val activeManual = remember(recordings, playlistId, channel.id) {
@@ -534,12 +538,19 @@ private fun DayGuideSheet(
     }
     var programs by remember(channel.id) { mutableStateOf<List<Program>?>(null) }
 
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(30_000)
+            now = System.currentTimeMillis()
+        }
+    }
+
     LaunchedEffect(channel.id, epgRevision) {
         programs = withContext(Dispatchers.IO) {
             AppModule.epg.guideForChannels(
                 playlistId,
-                dayStart,
-                dayEnd,
+                windowStart,
+                windowEnd,
                 setOf(channel.guideKey),
             )[channel.guideKey].orEmpty()
         }
@@ -563,7 +574,7 @@ private fun DayGuideSheet(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = formatDay(dayStart),
+                    text = "Today through ${formatDay(windowEnd)}",
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -598,31 +609,65 @@ private fun DayGuideSheet(
         Spacer(Modifier.height(8.dp))
 
         val loaded = programs
+        val shown = loaded?.let { MobileGuideWindow.popupPrograms(it, now) }.orEmpty()
+        val todayKey = MobileGuideWindow.dayKey(now)
         when {
             loaded == null -> Box(
                 Modifier.fillMaxWidth().height(120.dp),
                 contentAlignment = Alignment.Center,
             ) { CircularProgressIndicator() }
 
-            loaded.isEmpty() -> Text(
-                text = "No guide data for this channel today.",
+            shown.isEmpty() -> Text(
+                text = "No guide data for this channel in the next 7 days.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
 
             else -> {
-                val now = System.currentTimeMillis()
                 LazyColumn(
                     modifier = Modifier.fillMaxWidth().heightIn(max = 460.dp),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    items(loaded) { program ->
-                        DayProgramRow(
-                            program = program,
-                            live = program.isLiveAt(now),
-                            recordingTask = findActiveProgramTask(recordings, playlistId, channel, program),
-                            onClick = { onLongPressProgram(program) },
-                        )
+                    itemsIndexed(shown) { index, program ->
+                        val day = MobileGuideWindow.dayKey(program.start)
+                        val previousDay = if (index == 0) {
+                            null
+                        } else {
+                            MobileGuideWindow.dayKey(shown[index - 1].start)
+                        }
+                        Column {
+                            if (day != previousDay) {
+                                // Day boundary: a divider, then the date header for the new day.
+                                if (previousDay != null) {
+                                    HorizontalDivider(
+                                        modifier = Modifier.padding(top = 10.dp, bottom = 2.dp),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.25f),
+                                    )
+                                }
+                                Text(
+                                    text = if (day == todayKey) {
+                                        "Today · ${formatDay(program.start)}"
+                                    } else {
+                                        formatDay(program.start)
+                                    },
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = TvBlue,
+                                    modifier = Modifier.padding(
+                                        start = 10.dp,
+                                        end = 10.dp,
+                                        top = if (previousDay == null) 4.dp else 8.dp,
+                                        bottom = 4.dp,
+                                    ),
+                                )
+                            }
+                            DayProgramRow(
+                                program = program,
+                                live = program.isLiveAt(now),
+                                recordingTask = findActiveProgramTask(recordings, playlistId, channel, program),
+                                onClick = { onLongPressProgram(program) },
+                            )
+                        }
                     }
                 }
             }

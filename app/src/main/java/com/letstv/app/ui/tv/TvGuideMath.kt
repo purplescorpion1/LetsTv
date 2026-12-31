@@ -1,5 +1,7 @@
 package com.letstv.app.ui.tv
 
+import com.letstv.app.data.local.GUIDE_RETENTION_FUTURE_MS
+import com.letstv.app.data.local.GUIDE_RETENTION_PAST_MS
 import com.letstv.app.data.model.Channel
 import com.letstv.app.data.model.Program
 
@@ -9,9 +11,9 @@ internal object TvGuideMath {
     private const val DEFAULT_PAST_MINUTES = 6 * 60
     private const val DEFAULT_FUTURE_MINUTES = 24 * 60
     private const val STEP_MS = 30 * 60_000L
-    private const val MAX_TIMELINE_PAST_MS = 48 * 60 * 60_000L
-    private const val MAX_TIMELINE_FUTURE_MS = 8 * 24 * 60 * 60_000L
-    private const val MAX_DUMMY_PROGRAMMES = 336
+    private const val MAX_TIMELINE_PAST_MS = GUIDE_RETENTION_PAST_MS
+    private const val MAX_TIMELINE_FUTURE_MS = GUIDE_RETENTION_FUTURE_MS
+    private const val MAX_DUMMY_PROGRAMMES = 240
 
     private const val HOUR_MS = 60 * 60_000L
     const val DUMMY_EPG_SOURCE = "__no_epg__"
@@ -102,6 +104,53 @@ internal object TvGuideMath {
     /** Ruler label spacing: always half-hour ticks, including on multi-day timelines. */
     @Suppress("UNUSED_PARAMETER")
     fun tickStepMinutes(totalMinutes: Int): Int = 30
+
+    /**
+     * Timestamp shown in the TV guide ruler header: the wall clock at live, otherwise the
+     * timeline cursor so the date label rolls over when browsing crosses midnight.
+     */
+    fun rulerHeaderTime(atLive: Boolean, now: Long, focusTime: Long): Long =
+        if (atLive) now else focusTime
+
+    /**
+     * Tracks one D-pad Left hold. A hold that starts in the future keeps stepping backward until
+     * it reaches live (now), then stops; a fresh press is required before the hold can enter the
+     * past. A hold that starts at live may still enter and scroll through the past.
+     */
+    internal class LeftHoldTracker {
+        var active: Boolean = false
+            private set
+        var startedAtLive: Boolean = false
+            private set
+        var stoppedAtLive: Boolean = false
+            private set
+
+        fun begin(atLive: Boolean) {
+            active = true
+            startedAtLive = atLive
+            stoppedAtLive = false
+        }
+
+        /** True when a repeat event should perform another backward step. */
+        fun allowRepeat(atLive: Boolean): Boolean {
+            if (!active) return false
+            if (!startedAtLive && atLive) {
+                stoppedAtLive = true
+                return false
+            }
+            return !stoppedAtLive
+        }
+
+        /** Record the cursor state after a step; reaching live ends a future-started hold. */
+        fun recordStep(atLive: Boolean) {
+            if (active && !startedAtLive && atLive) stoppedAtLive = true
+        }
+
+        fun end() {
+            active = false
+            stoppedAtLive = false
+        }
+    }
 
     /**
      * Left/Right EPG cursor movement: jump to the next/previous programme when that boundary is

@@ -38,6 +38,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -91,9 +92,9 @@ import com.letstv.app.ui.theme.TvSurface
 import com.letstv.app.ui.theme.TvSurfaceHigh
 import com.letstv.app.ui.theme.TvSurfaceHighest
 import com.letstv.app.ui.util.formatClock
-import com.letstv.app.ui.util.formatDay
 import com.letstv.app.ui.util.formatDuration
 import com.letstv.app.ui.util.formatHourLabel
+import com.letstv.app.ui.util.formatRulerHeader
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -359,6 +360,7 @@ fun TvGuideScreen(
     var leftHoldJob by remember { mutableStateOf<Job?>(null) }
     var centerHoldJob by remember { mutableStateOf<Job?>(null) }
     var panelHoldJob by remember { mutableStateOf<Job?>(null) }
+    val leftHold = remember { TvGuideMath.LeftHoldTracker() }
 
     fun startPlaylistReorderFromFocus() {
         val entryIndex = controller.panelFocus - PLAYLIST_SETTINGS_FIXED_ROWS
@@ -872,16 +874,18 @@ fun TvGuideScreen(
                         if (repeat == 0) {
                             leftDown = true
                             leftLongFired = false
-                            if (!controller.isAtLivePosition()) {
+                            leftHoldJob?.cancel()
+                            leftHold.begin(controller.isAtLivePosition())
+                            if (!leftHold.startedAtLive) {
                                 controller.stepProgram(-1)
-                                leftDown = false
+                                leftHold.recordStep(controller.isAtLivePosition())
                             } else {
                                 // Some remotes stop repeating while held; the timer backs up the
-                                // repeat-count long press so holding Left always enters past browsing.
-                                leftHoldJob?.cancel()
+                                // repeat-count long press so holding Left at live enters past browsing.
                                 leftHoldJob = scope.launch {
                                     delay(550)
-                                    if (leftDown && !leftLongFired && controller.isAtLivePosition() &&
+                                    if (leftDown && !leftLongFired && leftHold.startedAtLive &&
+                                        controller.isAtLivePosition() &&
                                         controller.panel == TvPanel.NONE && controller.actionTarget == null
                                     ) {
                                         leftLongFired = true
@@ -889,25 +893,28 @@ fun TvGuideScreen(
                                     }
                                 }
                             }
-                        } else if (controller.isAtLivePosition() && !controller.pastBrowse) {
-                            if (!leftLongFired) {
+                        } else if (leftDown && leftHold.allowRepeat(controller.isAtLivePosition())) {
+                            if (controller.isAtLivePosition()) {
+                                // Holding Left from live enters past browsing, then keeps stepping.
                                 leftHoldJob?.cancel()
                                 leftLongFired = true
-                                controller.enterPastBrowseLeft()
                             }
-                        } else if (controller.pastBrowse) {
                             controller.stepProgram(-1)
+                            leftHold.recordStep(controller.isAtLivePosition())
                         }
                         true
                     }
 
                     event.key == Key.DirectionLeft && up -> {
                         leftHoldJob?.cancel()
-                        if (leftDown && !leftLongFired && controller.isAtLivePosition()) {
+                        if (leftDown && !leftLongFired && leftHold.startedAtLive &&
+                            controller.isAtLivePosition()
+                        ) {
                             controller.openGroupsPanel()
                         }
                         leftDown = false
                         leftLongFired = false
+                        leftHold.end()
                         true
                     }
 
@@ -1365,14 +1372,20 @@ private fun GuideContent(
 
         Spacer(Modifier.height(8.dp))
 
-        // Ruler: date/clock pinned to the channel column, half-hour labels scroll with the grid.
+        // Ruler: time + date header pinned to the channel column, half-hour labels scroll with
+        // the grid. The pinned date follows the timeline cursor so it rolls over at midnight.
+        val rulerHeaderTime = TvGuideMath.rulerHeaderTime(
+            atLive = controller.atLive,
+            now = controller.now,
+            focusTime = controller.focusTime,
+        )
         Row(Modifier.fillMaxWidth().height(RULER_HEIGHT)) {
             Box(
                 modifier = Modifier.width(CHANNEL_COLUMN).fillMaxHeight().padding(start = 4.dp),
                 contentAlignment = Alignment.CenterStart,
             ) {
                 Text(
-                    text = "${formatDay(controller.now)}, ${formatClock(controller.now)}",
+                    text = formatRulerHeader(rulerHeaderTime),
                     style = MaterialTheme.typography.labelMedium.copy(fontSize = 12.sp),
                     fontWeight = FontWeight.Bold,
                     color = TvBlue,
@@ -1390,8 +1403,34 @@ private fun GuideContent(
                 Box(Modifier.width(gridWidth).fillMaxHeight()) {
                     val gridMinutes = ((controller.timelineEnd - controller.timelineOrigin) / 60_000L).toInt()
                     val tickStep = TvGuideMath.tickStepMinutes(gridMinutes)
-                    val tickMinutes = 0..gridMinutes step tickStep
-                    tickMinutes.forEach { minute ->
+                    val pxPerMinute = with(density) { PX_PER_MINUTE.toPx() }
+                    // A 9-day ruler has ~432 half-hour labels; only compose the ones inside the
+                    // viewport (with one tick of overscan) so scrolling never carries the full set.
+                    val tickBounds by remember(
+                        controller.timelineOrigin,
+                        controller.timelineEnd,
+                        tickStep,
+                        viewportWidthPx,
+                        pxPerMinute,
+                        hScroll,
+                    ) {
+                        derivedStateOf {
+                            if (viewportWidthPx <= 0) {
+                                0 to minOf(gridMinutes, tickStep * 4)
+                            } else {
+                                val leftMinutes = (hScroll.value / pxPerMinute).toInt()
+                                val rightMinutes = ((hScroll.value + viewportWidthPx) / pxPerMinute).toInt()
+                                val first = ((leftMinutes / tickStep) - 1).coerceAtLeast(0) * tickStep
+                                val last = minOf(
+                                    gridMinutes,
+                                    ((rightMinutes / tickStep) + 1) * tickStep,
+                                )
+                                first to last
+                            }
+                        }
+                    }
+                    var minute = tickBounds.first
+                    while (minute <= tickBounds.second) {
                         Text(
                             text = formatHourLabel(controller.timelineOrigin + minute * 60_000L),
                             style = MaterialTheme.typography.labelMedium,
@@ -1400,6 +1439,7 @@ private fun GuideContent(
                                 .offset(x = PX_PER_MINUTE * minute.toFloat() + 8.dp)
                                 .padding(top = 4.dp),
                         )
+                        minute += tickStep
                     }
                     // The live marker's top end (dot) sits in the free band under the time
                     // labels so it never covers the "02:30 am" text; the line continues down
@@ -1455,6 +1495,40 @@ private fun GuideGridRow(
     val density = LocalDensity.current
     val isFocusedChannel = controller.focusChannel == index
     val playingThisChannel = playback.channel?.id == channel.id && (playback.session != null || playback.loading)
+    val pxPerMinute = with(density) { PX_PER_MINUTE.toPx() }
+    val timelineOrigin = controller.timelineOrigin
+    // Only compose programme blocks intersecting the viewport (plus half an hour of overscan).
+    // A 9-day guide carries hundreds of blocks per row and the grid is only ~5 dvp wide per minute.
+    val visibleProgramRange by remember(
+        programs,
+        timelineOrigin,
+        viewportWidthPx,
+        pxPerMinute,
+        hScroll,
+    ) {
+        derivedStateOf {
+            if (programs.isEmpty()) {
+                0 to 0
+            } else {
+                val leftPx = hScroll.value.toFloat()
+                val rightPx = if (viewportWidthPx > 0) {
+                    leftPx + viewportWidthPx
+                } else {
+                    leftPx + pxPerMinute * 120f
+                }
+                val marginMs = 30 * 60_000L
+                val visibleStartMs = timelineOrigin +
+                    (leftPx / pxPerMinute * 60_000f).toLong() - marginMs
+                val visibleEndMs = timelineOrigin +
+                    (rightPx / pxPerMinute * 60_000f).toLong() + marginMs
+                var first = 0
+                while (first < programs.size && programs[first].stop <= visibleStartMs) first++
+                var last = first
+                while (last < programs.size && programs[last].start < visibleEndMs) last++
+                first to last
+            }
+        }
+    }
     Row(Modifier.fillMaxWidth().height(ROW_HEIGHT)) {
         Row(
             modifier = Modifier
@@ -1541,13 +1615,14 @@ private fun GuideGridRow(
                     }
                 }
 
-                programs.forEachIndexed { programIndex, program ->
+                for (programIndex in visibleProgramRange.first until visibleProgramRange.second) {
+                    val program = programs[programIndex]
                     val span = TvGuideMath.clippedProgramMinutes(
                         origin = controller.timelineOrigin,
                         timelineEnd = controller.timelineEnd,
                         programStart = program.start,
                         programStop = program.stop,
-                    ) ?: return@forEachIndexed
+                    ) ?: continue
                     val startMinutes = span.first.toDouble()
                     val endMinutes = span.second.toDouble()
                     val left = PX_PER_MINUTE * startMinutes.toFloat() + 2.dp
@@ -1573,7 +1648,6 @@ private fun GuideGridRow(
                             program,
                         )
                     }
-                    val pxPerMinute = with(density) { PX_PER_MINUTE.toPx() }
                     val blockLeftPx = startMinutes.toFloat() * pxPerMinute + with(density) { 2.dp.toPx() }
                     val blockWidthPx = (endMinutes - startMinutes).toFloat() * pxPerMinute -
                         with(density) { 4.dp.toPx() }

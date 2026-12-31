@@ -1,6 +1,8 @@
 package com.letstv.app.ui.tv
 
 import com.letstv.app.data.local.AppStorage
+import com.letstv.app.data.local.GUIDE_RETENTION_FUTURE_MS
+import com.letstv.app.data.local.GUIDE_RETENTION_PAST_MS
 import com.letstv.app.data.model.Channel
 import com.letstv.app.data.model.EpgSource
 import com.letstv.app.data.model.Playlist
@@ -118,8 +120,15 @@ internal class TvGuideCache(
          */
         fun slice(windowStart: Long, windowEnd: Long): Map<String, List<Program>> {
             if (windowStart <= cacheFrom && windowEnd >= cacheTo) return guideByChannel
-            val out = HashMap<String, List<Program>>(minOf(guideByChannel.size, 32))
+            val out = HashMap<String, List<Program>>(minOf(guideByChannel.size, 64))
             guideByChannel.forEach { (channelId, programs) ->
+                if (programs.isEmpty()) return@forEach
+                // At the cache head (windowStart == cacheFrom) every entry already has stop > start
+                // of the cache; a sorted list whose last start is before windowEnd needs no copy.
+                if (windowStart <= cacheFrom && programs.last().start < windowEnd) {
+                    out[channelId] = programs
+                    return@forEach
+                }
                 val clipped = programs.filter { it.stop > windowStart && it.start < windowEnd }
                 if (clipped.isNotEmpty()) out[channelId] = clipped
             }
@@ -229,9 +238,9 @@ internal class TvGuideCache(
         // resident while its replacement is being built or both guide maps sit in the heap at once.
         synchronized(lock) { epgMemory.remove(playlistId) }
 
-        // Build the rolling cache for the same 48h display window the grid shows (12h past +
-        // 36h ahead, hour-aligned start), so the in-memory map is exactly what gets drawn instead
-        // of an oversized 84h copy. Hour-aligned starts make same-hour group switches hit it.
+        // Build the rolling cache across the display window plus a forward prune-lag tail so the
+        // 2-day-past / 7-day-ahead map is reused as the window slides forward instead of rebuilding
+        // on every hourly shift. Hour-aligned starts make same-hour group switches hit it.
         val cacheFrom = windowStart
         val wideTo = windowStart + CACHE_FORWARD_MS
         var cleaned = pruneAndSortGuide(
@@ -807,8 +816,17 @@ internal class TvGuideCache(
         private const val MAX_MEMORY_EPG = 1
         private const val MAX_COLLECTIONS = 1_000_000
         private const val MAX_STRING_BYTES = 4 * 1024 * 1024
-        internal const val CACHE_FORWARD_MS = 48L * 60L * 60_000L
         private const val PRUNE_LAG_MS = 12L * 60L * 60_000L
+
+        /**
+         * Two hour-aligned edges (floor past, ceil future) can add up to 2h to the 2d + 7d
+         * retention span; the prune lag tail keeps the hourly cache usable for its full reuse
+         * window before rebuilding.
+         */
+        private const val WINDOW_ALIGN_SLACK_MS = 2L * 60L * 60_000L
+        internal const val CACHE_FORWARD_MS =
+            GUIDE_RETENTION_PAST_MS + GUIDE_RETENTION_FUTURE_MS +
+                WINDOW_ALIGN_SLACK_MS + PRUNE_LAG_MS
         private const val MAX_EPG_CACHE_BYTES = 24L * 1024L * 1024L
         private const val MAX_TOTAL_CACHE_BYTES = 48L * 1024L * 1024L
 

@@ -39,6 +39,23 @@ class TimeTextTest {
     }
 
     @Test
+    fun formatRulerHeaderPutsTimeFirstAndDateAfter() {
+        val zone = ZoneId.systemDefault()
+        val beforeMidnight = LocalDateTime.of(2026, 12, 31, 23, 30)
+            .atZone(zone).toInstant().toEpochMilli()
+        val afterMidnight = LocalDateTime.of(2027, 1, 1, 0, 30)
+            .atZone(zone).toInstant().toEpochMilli()
+
+        val before = formatRulerHeader(beforeMidnight, hour24 = true)
+        val after = formatRulerHeader(afterMidnight, hour24 = true)
+
+        assertEquals("23:30 · ${formatDay(beforeMidnight)}", before)
+        assertEquals("00:30 · ${formatDay(afterMidnight)}", after)
+        assertFalse(before == after)
+        assertTrue(after.endsWith(formatDay(afterMidnight)))
+    }
+
+    @Test
     fun formatRefreshTimeIncludesDateForPreviousDays() {
         val zone = ZoneId.systemDefault()
         val now = LocalDateTime.of(2026, 12, 15, 18, 30).atZone(zone).toInstant().toEpochMilli()

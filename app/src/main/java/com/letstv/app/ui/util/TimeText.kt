@@ -52,6 +52,10 @@ fun formatHourLabel(epochMillis: Long, hour24: Boolean = is24HourClock()): Strin
 fun formatDay(epochMillis: Long): String =
     Instant.ofEpochMilli(epochMillis).atZone(zone()).format(dayFmt)
 
+/** TV guide ruler header: time at the far left, then the day header (`Fri, Jan 1`). */
+fun formatRulerHeader(epochMillis: Long, hour24: Boolean = is24HourClock()): String =
+    "${formatClock(epochMillis, hour24)} · ${formatDay(epochMillis)}"
+
 fun formatRange(start: Long, stop: Long, hour24: Boolean = is24HourClock()): String =
     "${formatClock(start, hour24)} – ${formatClock(stop, hour24)}"
 
