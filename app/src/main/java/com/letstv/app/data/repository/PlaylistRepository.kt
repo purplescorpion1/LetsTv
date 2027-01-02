@@ -823,6 +823,7 @@ class EpgRepository(
 
     private suspend fun runRefresh(source: EpgSource): EpgSource {
         var committed = false
+        var guideChanged = false
         return try {
             var count = 0
             // Record when this attempt started before any network work, so automatic refreshes
@@ -878,7 +879,9 @@ class EpgRepository(
                 programCount = count,
                 lastError = null,
             )
-            committed = AppStorage.commitProgramRefresh(source.id, channelLogos, updated)
+            val result = AppStorage.commitProgramRefreshResult(source.id, channelLogos, updated)
+            committed = result.committed
+            guideChanged = result.guideChanged
             if (committed) {
                 updated.copy(programCount = AppStorage.storedProgramCount(source.id))
             } else {
@@ -900,8 +903,10 @@ class EpgRepository(
                 inFlightRefreshes.remove(source.id)
             }
             _refreshingSourceIds.update { it - source.id }
-            if (committed) {
+            if (guideChanged) {
                 _guideRevision.update { it + 1 }
+            }
+            if (committed) {
                 _sourcesRevision.update { it + 1 }
             }
         }

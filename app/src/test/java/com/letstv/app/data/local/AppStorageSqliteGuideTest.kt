@@ -300,6 +300,72 @@ class AppStorageSqliteGuideTest {
         assertTrue(AppStorage.loadChannels("p1").isEmpty())
     }
 
+    @Test
+    fun refreshReconcilesDeletedAmendedAddedAndUnchangedRowsInPlace() {
+        AppStorage.saveEpgSources(listOf(source()))
+        AppStorage.savePrograms(
+            SOURCE_ID,
+            listOf(
+                program("c1", now, "Keep Unchanged"),
+                program("c1", now + HOUR, "Old Title", durationMs = HOUR).copy(description = "Before"),
+                program("c2", now, "Removed Slot"),
+                program("old.tvgid", now, "Old Channel Id"),
+            ),
+        )
+        val unchangedRowId = dbLong(
+            "SELECT p.rowid FROM programs p JOIN guide_channels c ON c.channel_key = p.channel_key " +
+                "WHERE c.channel_id = 'c1' AND p.start_ms = $now",
+        )
+        assertTrue(unchangedRowId > 0L)
+
+        // Advance past retention for one row? Simulate refresh amending title/desc, dropping c2 and
+        // old.tvgid, adding new.tvgid + extra c1 slot, while keeping c1@now identical.
+        val commit = run {
+            AppStorage.beginProgramRefresh(SOURCE_ID)
+            AppStorage.appendProgramsBatch(
+                SOURCE_ID,
+                listOf(
+                    program("c1", now, "Keep Unchanged"),
+                    program("c1", now + HOUR, "Amended Title", durationMs = 2 * HOUR).copy(description = "After"),
+                    program("c1", now + 3 * HOUR, "Added Show"),
+                    program("new.tvgid", now, "New Channel Id"),
+                ),
+            )
+            AppStorage.commitProgramRefreshResult(SOURCE_ID)
+        }
+        assertTrue(commit.committed)
+        assertTrue(commit.guideChanged)
+
+        // Unchanged row kept its exact SQLite rowid without being deleted and re-inserted.
+        val unchangedRowIdAfter = dbLong(
+            "SELECT p.rowid FROM programs p JOIN guide_channels c ON c.channel_key = p.channel_key " +
+                "WHERE c.channel_id = 'c1' AND p.start_ms = $now",
+        )
+        assertEquals(unchangedRowId, unchangedRowIdAfter)
+
+        val loaded = AppStorage.loadPrograms(SOURCE_ID)
+        assertEquals(
+            listOf("Keep Unchanged", "New Channel Id", "Amended Title", "Added Show"),
+            loaded.map { it.title },
+        )
+        val amended = loaded.first { it.title == "Amended Title" }
+        assertEquals("After", amended.description)
+        assertEquals(now + 3 * HOUR, amended.stop)
+        assertEquals(4, AppStorage.storedProgramCount(SOURCE_ID))
+        // Removed c2 and old.tvgid were pruned from guide_channels too; only c1 and new.tvgid remain.
+        assertEquals(2L, dbLong("SELECT COUNT(*) FROM guide_channels"))
+        assertEquals(0L, dbLong("PRAGMA freelist_count"))
+
+        // Identical refresh reports guideChanged = false and keeps revision unchanged.
+        val revBefore = dbLong("SELECT revision FROM guide_meta WHERE source_id = '$SOURCE_ID'")
+        AppStorage.beginProgramRefresh(SOURCE_ID)
+        AppStorage.appendProgramsBatch(SOURCE_ID, loaded)
+        val noOp = AppStorage.commitProgramRefreshResult(SOURCE_ID)
+        assertTrue(noOp.committed)
+        assertFalse(noOp.guideChanged)
+        assertEquals(revBefore, dbLong("SELECT revision FROM guide_meta WHERE source_id = '$SOURCE_ID'"))
+    }
+
     private fun createV1Database() {
         val file = guideDbFile()
         file.parentFile?.mkdirs()

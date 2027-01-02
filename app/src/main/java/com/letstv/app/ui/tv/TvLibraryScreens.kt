@@ -66,6 +66,7 @@ import com.letstv.app.data.recording.RecordingStorage
 import com.letstv.app.data.recording.exactAlarmAccess
 import com.letstv.app.data.remote.XtreamCodes
 import com.letstv.app.di.AppModule
+import com.letstv.app.ui.components.AboutAppInfo
 import com.letstv.app.ui.components.ChannelLogo
 import com.letstv.app.ui.components.playRecording
 import com.letstv.app.ui.components.rememberChannelLogoContexts
@@ -497,6 +498,7 @@ fun TvSettingsScreen(
     onBack: () -> Unit,
     onRecordingOptions: () -> Unit,
     onEpgSources: () -> Unit,
+    onAboutApp: () -> Unit,
     onLibraryChanged: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
@@ -607,23 +609,6 @@ fun TvSettingsScreen(
                 )
             }
 
-            TvSettingsInfo(
-                title = "Playback",
-                lines = listOf(
-                    "HLS · DASH · SmoothStreaming · RTSP · progressive MP4/WebM",
-                    "Widevine and ClearKey DRM via inputstream.adaptive properties",
-                    "Per-channel referrer, origin and user-agent headers",
-                ),
-            )
-            TvSettingsInfo(
-                title = "Storage",
-                lines = listOf(
-                    "Playlists, channels and guides are stored on this device only.",
-                    "Guide programmes live in a local SQLite database; nothing is uploaded anywhere.",
-                    "LetsTv is licensed under GPL-3.0. Licences and NextLib notices are bundled in the app.",
-                ),
-            )
-
             if (confirmClear) {
                 Row(
                     modifier = Modifier
@@ -676,13 +661,27 @@ fun TvSettingsScreen(
                     )
                 }
             } else {
-                TvButton(
-                    text = "Clear all library data",
-                    onClick = { confirmClear = true },
-                    enabled = !backupBusy,
-                    primary = false,
-                    compact = true,
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    TvButton(
+                        text = "About app",
+                        onClick = onAboutApp,
+                        enabled = !backupBusy,
+                        modifier = Modifier.weight(1f),
+                        primary = false,
+                        compact = true,
+                    )
+                    TvButton(
+                        text = "Clear all library data",
+                        onClick = { confirmClear = true },
+                        enabled = !backupBusy,
+                        modifier = Modifier.weight(1f),
+                        primary = false,
+                        compact = true,
+                    )
+                }
             }
 
             pendingRestore?.let { payload ->
@@ -758,6 +757,49 @@ private fun TvSettingsInfo(title: String, lines: List<String>) {
         Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurface)
         lines.forEach { line ->
             Text(line, style = MaterialTheme.typography.bodyMedium, color = TvOnSurfaceVariant)
+        }
+    }
+}
+
+@Composable
+fun TvAboutAppScreen(
+    onBack: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(TvBackground)
+            .padding(horizontal = 26.dp, vertical = 18.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = "About app",
+                style = MaterialTheme.typography.headlineMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.weight(1f),
+            )
+            TvButton(text = "Back", onClick = onBack, primary = false)
+        }
+        Spacer(Modifier.height(12.dp))
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            TvSettingsInfo(
+                title = "Playback",
+                lines = AboutAppInfo.playback,
+            )
+            TvSettingsInfo(
+                title = "Open-source licences",
+                lines = AboutAppInfo.openSourceLicences,
+            )
+            TvSettingsInfo(
+                title = "Storage",
+                lines = AboutAppInfo.storage,
+            )
         }
     }
 }

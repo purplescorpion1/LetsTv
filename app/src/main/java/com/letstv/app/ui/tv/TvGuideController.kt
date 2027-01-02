@@ -17,9 +17,14 @@ import com.letstv.app.di.AppModule
 import com.letstv.app.ui.components.LogoCache
 import com.letstv.app.ui.components.resolveLogoUrls
 import kotlin.coroutines.coroutineContext
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -216,6 +221,8 @@ class TvGuideController(
         val dummyPrograms: List<Program>,
         val groupKey: String,
         val epgLogos: Map<String, String>,
+        val cachedPlaylist: TvGuideCache.TvCachedPlaylist? = null,
+        val needsFullHydration: Boolean = false,
     )
 
     fun currentChannel(): Channel? = channels.getOrNull(focusChannel)
@@ -233,6 +240,8 @@ class TvGuideController(
 
     fun isAtLivePosition(): Boolean = atLive
 
+    private val controllerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var hydrationJob: Job? = null
     private val loadMutex = Mutex()
     private val loadStateLock = Any()
     private var loadGeneration = 0L
@@ -241,6 +250,13 @@ class TvGuideController(
     private var loadedPlaylistStamp: String? = null
     private var loadedWindowStart = Long.MIN_VALUE
     private var loadedHasSources = false
+    private var fullWindowHydrated = false
+
+    fun dispose() {
+        hydrationJob?.cancel()
+        hydrationJob = null
+        controllerScope.cancel()
+    }
 
     private fun currentLoadGeneration(): Long = synchronized(loadStateLock) { loadGeneration }
 
@@ -285,6 +301,10 @@ class TvGuideController(
         // Ceil the future edge so the full 7-day horizon stays visible past the hour boundary.
         val windowEnd = -Math.floorDiv(-(anchorNow + GUIDE_WINDOW_FUTURE_MS), GUIDE_WINDOW_STEP_MS) *
             GUIDE_WINDOW_STEP_MS
+        val fastStart = Math.floorDiv(anchorNow - FAST_WINDOW_PAST_MS, GUIDE_WINDOW_STEP_MS) *
+            GUIDE_WINDOW_STEP_MS
+        val fastEnd = -Math.floorDiv(-(anchorNow + FAST_WINDOW_FUTURE_MS), GUIDE_WINDOW_STEP_MS) *
+            GUIDE_WINDOW_STEP_MS
         val epgRev = AppModule.epg.guideRevision.value
         val prefRev = AppModule.playlists.preferencesRevision.value
         val canFastSwitchGroup = reuseCache &&
@@ -294,10 +314,13 @@ class TvGuideController(
             loadedEpgRevision == epgRev &&
             loadedPreferencesRevision == prefRev &&
             (guide.isNotEmpty() || !loadedHasSources)
-        // Release the previous guide map before the replacement is allocated. Keeping the old
-        // window live while parsing the new one doubles the largest object in the app and is what
-        // tips a TV box near its heap limit during an EPG refresh or a large playlist switch.
-        if (!canFastSwitchGroup && guide.isNotEmpty()) guide = emptyMap()
+        if (!canFastSwitchGroup) {
+            hydrationJob?.cancel()
+            hydrationJob = null
+        }
+        // Only clear the previous playlist's map when switching playlists so two large guides do
+        // not coexist in heap; same-playlist updates keep the visible guide intact until swap.
+        if (initial && guide.isNotEmpty()) guide = emptyMap()
         val loaded = withContext(Dispatchers.IO) {
             val jobContext = coroutineContext
             loadMutex.withLock {
@@ -330,6 +353,8 @@ class TvGuideController(
                         dummyPrograms = dummy,
                         groupKey = resolvedGroupKey,
                         epgLogos = this@TvGuideController.epgLogos,
+                        cachedPlaylist = null,
+                        needsFullHydration = false,
                     )
                 }
                 val cachedPlaylist = playlist?.let { AppTvGuideCache.loadPlaylist(it) }
@@ -337,27 +362,79 @@ class TvGuideController(
                 val names = cachedPlaylist?.groupNames ?: emptyList()
                 val filtered = cachedPlaylist?.channelsForGroup(resolvedGroupKey) ?: emptyList()
                 jobContext.ensureActive()
-                val hasSources = AppModule.epg.sources(playlistId).isNotEmpty()
-                val windowGuide = if (cachedPlaylist != null) {
-                    AppTvGuideCache.loadGuide(playlistId, cachedPlaylist, windowStart, windowEnd) {
+                val sources = AppModule.epg.sources(playlistId)
+                val hasSources = sources.isNotEmpty()
+                val coldStart = initial && guide.isEmpty()
+                val windowGuide: Map<String, List<Program>>
+                val needsHydration: Boolean
+                if (cachedPlaylist == null || !hasSources || cachedPlaylist.guideKeys.isEmpty()) {
+                    windowGuide = AppTvGuideCache.loadGuide(playlistId, cachedPlaylist ?: return@withLock Loaded(
+                        playlist, all, filtered, names, emptyMap(), anchorNow, anchorNow, emptyList(), resolvedGroupKey, emptyMap(),
+                    ), windowStart, windowEnd) {
                         jobContext.isActive && generation == currentLoadGeneration()
                     }
+                    needsHydration = false
                 } else {
-                    emptyMap()
+                    val warm = AppTvGuideCache.loadWarmGuideIfAvailable(
+                        playlistId = playlistId,
+                        cachedPlaylist = cachedPlaylist,
+                        fastStart = fastStart,
+                        fastEnd = fastEnd,
+                        windowStart = windowStart,
+                        windowEnd = windowEnd,
+                        preferFastColdSlice = coldStart,
+                    ) {
+                        jobContext.isActive && generation == currentLoadGeneration()
+                    }
+                    if (warm != null) {
+                        windowGuide = warm.guide
+                        needsHydration = coldStart || !warm.coversFullWindow
+                    } else if (coldStart) {
+                        // Do not hold the initial spinner behind SQLite: render channels right away
+                        // and stream the fast + full EPG windows cleanly in the background.
+                        windowGuide = emptyMap()
+                        needsHydration = true
+                    } else {
+                        // Cold SQLite query: load only the near-term 24h slice first so the TV
+                        // guide renders immediately, then hydrate the full 9-day rolling cache.
+                        windowGuide = AppModule.epg.guideForChannels(
+                            playlistId = playlistId,
+                            from = fastStart,
+                            to = fastEnd,
+                            channelIds = cachedPlaylist.guideKeys,
+                        ) {
+                            jobContext.isActive && generation == currentLoadGeneration()
+                        }
+                        needsHydration = true
+                    }
                 }
                 jobContext.ensureActive()
                 val (origin, end, dummy) = timelineFor(filtered, windowGuide, anchorNow)
-                val epgLogos = if (playlist != null) {
-                    runCatching { AppModule.epg.channelLogos(playlistId) }.getOrDefault(emptyMap())
-                } else {
+                val epgLogos = if (coldStart && needsHydration) {
                     emptyMap()
+                } else {
+                    runCatching { AppModule.epg.channelLogos(playlistId) }.getOrDefault(emptyMap())
                 }
                 loadedEpgRevision = epgRev
                 loadedPreferencesRevision = prefRev
                 loadedPlaylistStamp = stamp
                 loadedWindowStart = windowStart
                 loadedHasSources = hasSources
-                Loaded(playlist, all, filtered, names, windowGuide, origin, end, dummy, resolvedGroupKey, epgLogos)
+                fullWindowHydrated = !needsHydration
+                Loaded(
+                    playlist = playlist,
+                    allChannels = all,
+                    filtered = filtered,
+                    groupNames = names,
+                    guide = windowGuide,
+                    origin = origin,
+                    end = end,
+                    dummyPrograms = dummy,
+                    groupKey = resolvedGroupKey,
+                    epgLogos = epgLogos,
+                    cachedPlaylist = cachedPlaylist,
+                    needsFullHydration = needsHydration,
+                )
             }
         } ?: return
         // Never let a superseded or cancelled load overwrite a newer one's state.
@@ -419,9 +496,113 @@ class TvGuideController(
         requestedKeepFocus = true
         requestedFocusChannelId = null
         loading = false
-        if (initial) {
+        if (loaded.needsFullHydration && loaded.cachedPlaylist != null) {
+            scheduleFullWindowHydration(
+                targetPlaylistId = playlistId,
+                cachedPlaylist = loaded.cachedPlaylist,
+                fastStart = fastStart,
+                fastEnd = fastEnd,
+                windowStart = windowStart,
+                windowEnd = windowEnd,
+                expectedEpgRev = epgRev,
+                runAutoRefreshAfter = initial,
+                needsInitialFastSlice = loaded.guide.isEmpty(),
+            )
+        } else if (initial) {
             // Pass the already-loaded channels and guide window so autoRefreshIfNeeded skips a redundant disk scan.
             AppModule.epg.autoRefreshIfNeeded(playlistId, loaded.allChannels, loaded.guide)
+        }
+    }
+
+    private fun scheduleFullWindowHydration(
+        targetPlaylistId: String,
+        cachedPlaylist: TvGuideCache.TvCachedPlaylist,
+        fastStart: Long,
+        fastEnd: Long,
+        windowStart: Long,
+        windowEnd: Long,
+        expectedEpgRev: Long,
+        runAutoRefreshAfter: Boolean,
+        needsInitialFastSlice: Boolean,
+    ) {
+        hydrationJob?.cancel()
+        hydrationJob = controllerScope.launch {
+            suspend fun publish(newGuide: Map<String, List<Program>>, newLogos: Map<String, String>?, fullDone: Boolean) {
+                withContext(Dispatchers.Main) {
+                    if (this@TvGuideController.playlistId != targetPlaylistId ||
+                        loadedEpgRevision != expectedEpgRev
+                    ) {
+                        return@withContext
+                    }
+                    val currentAnchor = System.currentTimeMillis()
+                    val (origin, end, dummy) = timelineFor(channels, newGuide, currentAnchor)
+                    timelineOrigin = origin
+                    timelineEnd = end
+                    emptyChannelPrograms = dummy
+                    guide = newGuide
+                    if (newLogos != null && epgLogos != newLogos) {
+                        epgLogos = newLogos
+                    }
+                    if (fullDone) fullWindowHydrated = true
+                    val focused = currentChannel()
+                    if (focused != null) {
+                        val targetAt = if (atLive) now else focusTime
+                        val programs = programsFor(focused)
+                        focusProgram = if (programs.isEmpty()) -1
+                        else TvGuideMath.nearestProgramIndex(programs, targetAt)
+                    }
+                }
+            }
+
+            if (needsInitialFastSlice) {
+                val fastPair = loadMutex.withLock {
+                    if (this@TvGuideController.playlistId != targetPlaylistId ||
+                        loadedEpgRevision != expectedEpgRev
+                    ) {
+                        return@withLock null
+                    }
+                    val fastGuide = runCatching {
+                        AppModule.epg.guideForChannels(
+                            playlistId = targetPlaylistId,
+                            from = fastStart,
+                            to = fastEnd,
+                            channelIds = cachedPlaylist.guideKeys,
+                        ) {
+                            coroutineContext.isActive &&
+                                this@TvGuideController.playlistId == targetPlaylistId &&
+                                loadedEpgRevision == expectedEpgRev
+                        }
+                    }.getOrNull() ?: return@withLock null
+                    val logos = runCatching { AppModule.epg.channelLogos(targetPlaylistId) }.getOrDefault(emptyMap())
+                    fastGuide to logos
+                }
+                if (fastPair != null && fastPair.first.isNotEmpty()) {
+                    publish(fastPair.first, fastPair.second, fullDone = false)
+                }
+            }
+
+            val fullResult = loadMutex.withLock {
+                if (this@TvGuideController.playlistId != targetPlaylistId ||
+                    loadedEpgRevision != expectedEpgRev ||
+                    fullWindowHydrated
+                ) {
+                    return@withLock null
+                }
+                val fullGuide = runCatching {
+                    AppTvGuideCache.loadGuide(targetPlaylistId, cachedPlaylist, windowStart, windowEnd) {
+                        coroutineContext.isActive &&
+                            this@TvGuideController.playlistId == targetPlaylistId &&
+                            loadedEpgRevision == expectedEpgRev
+                    }
+                }.getOrNull() ?: return@withLock null
+                val logos = runCatching { AppModule.epg.channelLogos(targetPlaylistId) }.getOrDefault(emptyMap())
+                fullGuide to logos
+            } ?: return@launch
+
+            publish(fullResult.first, fullResult.second, fullDone = true)
+            if (runAutoRefreshAfter) {
+                AppModule.epg.autoRefreshIfNeeded(targetPlaylistId, cachedPlaylist.orderedAllChannels, fullResult.first)
+            }
         }
     }
 
@@ -637,9 +818,6 @@ class TvGuideController(
             if (!force && panelEntriesLoaded) return
             val loaded = withContext(Dispatchers.IO) {
                 val playlists = AppModule.playlists.playlists()
-                val ids = playlists.map { it.id }.toSet()
-                tvCache.pruneOrphans(ids)
-                LogoCache.pruneOrphans(ids)
                 val entries = playlists.map(::buildPanelEntry)
                 entries to AppModule.playlists.playlistLibraryOrder()
             }
@@ -912,6 +1090,8 @@ class TvGuideController(
 /** Guide window loaded around now: 2 days back, 7 days ahead, hour-aligned edges. */
 private const val GUIDE_WINDOW_PAST_MS = GUIDE_RETENTION_PAST_MS
 private const val GUIDE_WINDOW_FUTURE_MS = GUIDE_RETENTION_FUTURE_MS
+private const val FAST_WINDOW_PAST_MS = 6L * 60L * 60_000L
+private const val FAST_WINDOW_FUTURE_MS = 18L * 60L * 60_000L
 private const val GUIDE_WINDOW_STEP_MS = 60 * 60_000L
 
 /** PLAYLIST_SETTINGS fixed rows before playlist entries: Add, Refresh all, Playlist Order. */

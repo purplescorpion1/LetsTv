@@ -38,27 +38,125 @@ internal class GuideStore(
         val committedGen: Long,
     )
 
-    private val activeStages = HashMap<String, Long>()
+    internal data class CommitOutcome(
+        val programCount: Int,
+        val changed: Boolean,
+    )
+
+    private class LongArrayList(initialCapacity: Int = 64) {
+        var data = LongArray(initialCapacity)
+            private set
+        var size = 0
+            private set
+
+        fun add(value: Long) {
+            if (size == data.size) {
+                data = data.copyOf((data.size * 2).coerceAtLeast(16))
+            }
+            data[size++] = value
+        }
+    }
+
+    private class ActiveStage(
+        val stageGen: Long,
+        val rowIds: LongArrayList,
+        val channelKeys: LongArrayList,
+        val startTimes: LongArrayList,
+        val contentHashes: LongArrayList,
+    ) {
+        val matched = BooleanArray(rowIds.size)
+        var insertedCount = 0
+
+        fun matchOrConsume(channelKey: Long, startMs: Long, hash: Long): Boolean {
+            val n = rowIds.size
+            if (n == 0) return false
+            var lo = 0
+            var hi = n - 1
+            var found = -1
+            val chData = channelKeys.data
+            val stData = startTimes.data
+            while (lo <= hi) {
+                val mid = (lo + hi) ushr 1
+                val cmpCh = chData[mid].compareTo(channelKey)
+                val cmp = if (cmpCh != 0) cmpCh else stData[mid].compareTo(startMs)
+                when {
+                    cmp < 0 -> lo = mid + 1
+                    cmp > 0 -> hi = mid - 1
+                    else -> {
+                        found = mid
+                        break
+                    }
+                }
+            }
+            if (found < 0) return false
+            var idx = found
+            while (idx > 0 && chData[idx - 1] == channelKey && stData[idx - 1] == startMs) idx--
+            val hashData = contentHashes.data
+            while (idx < n && chData[idx] == channelKey && stData[idx] == startMs) {
+                if (!matched[idx] && hashData[idx] == hash) {
+                    matched[idx] = true
+                    return true
+                }
+                idx++
+            }
+            return false
+        }
+
+        fun unmatchedRowIds(): LongArrayList {
+            val out = LongArrayList(minOf(rowIds.size, 256).coerceAtLeast(16))
+            val ids = rowIds.data
+            for (i in 0 until rowIds.size) {
+                if (!matched[i]) out.add(ids[i])
+            }
+            return out
+        }
+    }
+
+    private val activeStages = HashMap<String, ActiveStage>()
     private val channelKeyCache = HashMap<Long, HashMap<String, Long>>()
+    private var schemaReady = false
     private var initialized = false
 
-    /** Opens the database and runs pending schema upgrade / legacy migration / retention prune. */
+    /**
+     * Opens the database and ensures schema/migrations/abandoned-stage cleanup are done.
+     * Passing [pruneRetention] = false defers the full-table retention scan to a background pass
+     * after UI startup so cold launch never stalls behind SQLite pruning.
+     */
     @Synchronized
-    fun ensureReady() {
+    fun ensureReady(pruneRetention: Boolean = true) {
+        if (pruneRetention) {
+            ensureInitialized()
+        } else {
+            ensureSchemaReady()
+        }
+    }
+
+    /** Runs retention pruning and WAL reclamation if startup deferred it. */
+    @Synchronized
+    fun pruneExpiredIfNeeded() {
+        if (initialized) return
         ensureInitialized()
+    }
+
+    @Synchronized
+    private fun ensureSchemaReady() {
+        if (schemaReady) return
+        configureConnection()
+        var changed = upgradeSchemaIfNeeded()
+        File(legacyProgramsDir, "staging").deleteRecursively()
+        if (migrateLegacyJsonl()) changed = true
+        if (ensureContentHashColumn()) changed = true
+        if (dropLegacyRedundantIndex()) changed = true
+        if (cleanupAbandonedGenerations()) changed = true
+        if (changed) reclaimFreePages()
+        schemaReady = true
     }
 
     @Synchronized
     private fun ensureInitialized() {
         if (initialized) return
-        configureConnection()
-        var changed = upgradeSchemaIfNeeded()
-        File(legacyProgramsDir, "staging").deleteRecursively()
-        if (migrateLegacyJsonl()) changed = true
-        if (dropLegacyRedundantIndex()) changed = true
-        if (cleanupAbandonedGenerations()) changed = true
-        if (pruneOutsideRetention()) changed = true
-        if (changed) reclaimFreePages()
+        ensureSchemaReady()
+        if (pruneOutsideRetention()) reclaimFreePages()
         initialized = true
     }
 
@@ -143,7 +241,8 @@ internal class GuideStore(
                     category TEXT,
                     icon TEXT,
                     start_ms INTEGER NOT NULL,
-                    stop_ms INTEGER NOT NULL
+                    stop_ms INTEGER NOT NULL,
+                    content_hash INTEGER NOT NULL DEFAULT 0
                 )
                 """.trimIndent(),
             )
@@ -211,16 +310,17 @@ internal class GuideStore(
                     category TEXT,
                     icon TEXT,
                     start_ms INTEGER NOT NULL,
-                    stop_ms INTEGER NOT NULL
+                    stop_ms INTEGER NOT NULL,
+                    content_hash INTEGER NOT NULL DEFAULT 0
                 )
                 """.trimIndent(),
             )
             tx.exec(
                 """
                 INSERT INTO programs_v2
-                    (source_key, gen, channel_key, title, description, category, icon, start_ms, stop_ms)
+                    (source_key, gen, channel_key, title, description, category, icon, start_ms, stop_ms, content_hash)
                 SELECT m.source_key, 1, c.channel_key, p.title, p.description, p.category, p.icon,
-                       p.start_ms, p.stop_ms
+                       p.start_ms, p.stop_ms, 0
                 FROM programs p
                 JOIN guide_meta_v2 m ON m.source_id = p.source_id
                 JOIN guide_channels_v2 c
@@ -255,6 +355,12 @@ internal class GuideStore(
             // VACUUM below also rebuilds the file; checkpoint retries later.
         }
         sql.exec("VACUUM")
+    }
+
+    private fun ensureContentHashColumn(): Boolean {
+        if (columnExists("programs", "content_hash")) return false
+        sql.exec("ALTER TABLE programs ADD COLUMN content_hash INTEGER NOT NULL DEFAULT 0")
+        return true
     }
 
     private fun dropLegacyRedundantIndex(): Boolean {
@@ -426,8 +532,8 @@ internal class GuideStore(
                 val meta = queryMeta(tx, sourceId) ?: return@forEach
                 tx.exec(
                     "DELETE FROM guide_channels WHERE source_key = ? " +
-                        "AND channel_key NOT IN (SELECT DISTINCT channel_key FROM programs WHERE source_key = ?)",
-                    listOf(meta.sourceKey, meta.sourceKey),
+                        "AND channel_key NOT IN (SELECT DISTINCT channel_key FROM programs WHERE source_key = ? AND gen = ?)",
+                    listOf(meta.sourceKey, meta.sourceKey, meta.committedGen),
                 )
                 channelKeyCache.remove(meta.sourceKey)
                 val count = queryLong(
@@ -437,10 +543,11 @@ internal class GuideStore(
                 ).toInt()
                 if (count != meta.programCount) {
                     committedChanged = true
+                    // Trimming expired past rows does not mutate valid upcoming listings, so keep
+                    // revision/updated_at steady and let TvGuideCache reuse its warm disk file.
                     tx.exec(
-                        "UPDATE guide_meta SET revision = ?, updated_at = ?, program_count = ? " +
-                            "WHERE source_id = ?",
-                        listOf(meta.revision + 1, now, count, sourceId),
+                        "UPDATE guide_meta SET program_count = ? WHERE source_id = ?",
+                        listOf(count, sourceId),
                     )
                 }
             }
@@ -453,8 +560,7 @@ internal class GuideStore(
         ensureInitialized()
         val meta = ensureMeta(sourceId)
         val stageGen = meta.committedGen + 1
-        activeStages[sourceId] = stageGen
-        // Drop any abandoned stage generation or previous committed rows still awaiting cleanup.
+        // Drop any abandoned stage generation or previous uncleaned rows before indexing live rows.
         sql.transaction { tx ->
             tx.exec(
                 "DELETE FROM programs WHERE source_key = ? AND gen != ?",
@@ -462,32 +568,79 @@ internal class GuideStore(
             )
         }
         preloadChannelKeys(meta.sourceKey)
+        val rowIds = LongArrayList()
+        val channelKeys = LongArrayList()
+        val startTimes = LongArrayList()
+        val contentHashes = LongArrayList()
+        sql.query(
+            "SELECT rowid, channel_key, start_ms, content_hash FROM programs " +
+                "WHERE source_key = ? AND gen = ? ORDER BY channel_key ASC, start_ms ASC",
+            listOf(meta.sourceKey, meta.committedGen),
+        ) { row ->
+            rowIds.add(row.long(0))
+            channelKeys.add(row.long(1))
+            startTimes.add(row.long(2))
+            contentHashes.add(row.long(3))
+        }
+        activeStages[sourceId] = ActiveStage(
+            stageGen = stageGen,
+            rowIds = rowIds,
+            channelKeys = channelKeys,
+            startTimes = startTimes,
+            contentHashes = contentHashes,
+        )
     }
 
     @Synchronized
     fun appendStage(sourceId: String, programs: List<Program>) {
         ensureInitialized()
-        if (activeStages[sourceId] == null) beginStage(sourceId)
-        val stageGen = activeStages[sourceId] ?: return
+        val stage = activeStages[sourceId] ?: run {
+            beginStage(sourceId)
+            activeStages[sourceId] ?: return
+        }
         val meta = ensureMeta(sourceId)
         val now = clock()
         sql.transaction { tx ->
             val cache = preloadChannelKeysIfMissing(tx, meta.sourceKey)
             val missing = LinkedHashSet<String>()
+            val filtered = ArrayList<Program>(programs.size)
             programs.forEach { program ->
-                if (overlapsRetention(program.start, program.stop, now) && program.channelId !in cache) {
-                    missing.add(program.channelId)
+                if (overlapsRetention(program.start, program.stop, now)) {
+                    filtered.add(program)
+                    if (program.channelId !in cache) missing.add(program.channelId)
                 }
             }
+            if (filtered.isEmpty()) return@transaction
+            val pendingToInsert = ArrayList<Pair<Long, Program>>()
+            filtered.forEach { program ->
+                val existingKey = cache[program.channelId]
+                if (existingKey != null &&
+                    stage.matchOrConsume(existingKey, program.start, programContentHash(program))
+                ) {
+                    return@forEach
+                }
+                pendingToInsert.add((existingKey ?: -1L) to program)
+            }
+            if (pendingToInsert.isEmpty()) return@transaction
             if (missing.isNotEmpty()) {
-                resolveMissingChannelKeys(tx, meta.sourceKey, missing, cache)
+                val neededMissing = LinkedHashSet<String>()
+                pendingToInsert.forEach { (key, program) ->
+                    if (key < 0L) neededMissing.add(program.channelId)
+                }
+                if (neededMissing.isNotEmpty()) {
+                    resolveMissingChannelKeys(tx, meta.sourceKey, neededMissing, cache)
+                }
             }
             tx.prepare(INSERT_PROGRAMS_SQL).use { statement ->
-                programs.forEach { program ->
-                    if (!overlapsRetention(program.start, program.stop, now)) return@forEach
-                    val channelKey = cache[program.channelId] ?: channelKey(tx, meta.sourceKey, program.channelId)
-                    bindProgram(statement, meta.sourceKey, stageGen, channelKey, program)
+                pendingToInsert.forEach { (resolvedOrNeg, program) ->
+                    val channelKey = if (resolvedOrNeg >= 0L) {
+                        resolvedOrNeg
+                    } else {
+                        cache[program.channelId] ?: channelKey(tx, meta.sourceKey, program.channelId)
+                    }
+                    bindProgram(statement, meta.sourceKey, stage.stageGen, channelKey, program)
                     statement.execute()
+                    stage.insertedCount++
                 }
             }
         }
@@ -498,68 +651,103 @@ internal class GuideStore(
 
     @Synchronized
     fun abortStage(sourceId: String) {
-        val stageGen = activeStages.remove(sourceId) ?: return
+        val stage = activeStages.remove(sourceId) ?: return
         if (!initialized) return
         val meta = queryMeta(sql, sourceId) ?: return
-        sql.exec(
-            "DELETE FROM programs WHERE source_key = ? AND gen = ?",
-            listOf(meta.sourceKey, stageGen),
-        )
+        sql.transaction { tx ->
+            tx.exec(
+                "DELETE FROM programs WHERE source_key = ? AND gen = ?",
+                listOf(meta.sourceKey, stage.stageGen),
+            )
+            tx.exec(
+                "DELETE FROM guide_channels WHERE source_key = ? " +
+                    "AND channel_key NOT IN (SELECT DISTINCT channel_key FROM programs WHERE source_key = ? AND gen = ?)",
+                listOf(meta.sourceKey, meta.sourceKey, meta.committedGen),
+            )
+        }
+        channelKeyCache.remove(meta.sourceKey)
         // A failed/cancelled refresh must not leave its freed pages occupying device storage.
         reclaimFreePages()
     }
 
     /**
-     * Publishes the staged generation for [sourceId] by flipping the committed generation in one
-     * small transaction and returns the number of retained programmes. Returns null when no
+     * Reconciles the staged additions/amendments and deletes only expired/removed/replaced rows
+     * atomically inside one transaction, leaving unchanged rows untouched. Returns null when no
      * refresh stage is active.
      */
     @Synchronized
-    fun commitStage(sourceId: String): Int? {
+    fun commitStage(sourceId: String): CommitOutcome? {
         ensureInitialized()
-        val stageGen = activeStages.remove(sourceId) ?: return null
+        val stage = activeStages.remove(sourceId) ?: return null
         val meta = queryMeta(sql, sourceId) ?: return null
         val now = clock()
         val pastStart = now - GUIDE_RETENTION_PAST_MS
         val futureEnd = now + GUIDE_RETENTION_FUTURE_MS
-        val kept = sql.transaction { tx ->
-            tx.exec(
-                "DELETE FROM programs WHERE source_key = ? AND gen = ? " +
-                    "AND (stop_ms <= ? OR start_ms >= ?)",
-                listOf(meta.sourceKey, stageGen, pastStart, futureEnd),
-            )
+        val unmatched = stage.unmatchedRowIds()
+        if (stage.insertedCount == 0 && unmatched.size == 0) {
+            return CommitOutcome(programCount = stage.rowIds.size, changed = false)
+        }
+        val outcome = sql.transaction { tx ->
+            if (stage.insertedCount > 0) {
+                tx.exec(
+                    "DELETE FROM programs WHERE source_key = ? AND gen = ? " +
+                        "AND (stop_ms <= ? OR start_ms >= ?)",
+                    listOf(meta.sourceKey, stage.stageGen, pastStart, futureEnd),
+                )
+            }
+            if (unmatched.size > 0) {
+                if (unmatched.size == stage.rowIds.size) {
+                    tx.exec(
+                        "DELETE FROM programs WHERE source_key = ? AND gen = ?",
+                        listOf(meta.sourceKey, meta.committedGen),
+                    )
+                } else {
+                    deleteRowIdsInChunks(tx, unmatched)
+                }
+            }
+            if (stage.insertedCount > 0) {
+                tx.exec(
+                    "UPDATE programs SET gen = ? WHERE source_key = ? AND gen = ?",
+                    listOf(meta.committedGen, meta.sourceKey, stage.stageGen),
+                )
+            }
             val count = queryLong(
                 tx,
                 "SELECT COUNT(*) FROM programs WHERE source_key = ? AND gen = ?",
-                listOf(meta.sourceKey, stageGen),
+                listOf(meta.sourceKey, meta.committedGen),
             ).toInt()
-            tx.exec(
-                "UPDATE guide_meta SET revision = ?, updated_at = ?, program_count = ?, " +
-                    "committed_gen = ? WHERE source_id = ?",
-                listOf(meta.revision + 1, now, count, stageGen, sourceId),
-            )
-            count
-        }
-        // The new generation is live. Old generation rows are unreachable and can be dropped;
-        // if this fails they stay invisible and are removed by the next stage/startup.
-        try {
-            sql.transaction { tx ->
-                tx.exec(
-                    "DELETE FROM programs WHERE source_key = ? AND gen != ?",
-                    listOf(meta.sourceKey, stageGen),
-                )
+            if (unmatched.size > 0) {
                 tx.exec(
                     "DELETE FROM guide_channels WHERE source_key = ? " +
-                        "AND channel_key NOT IN (SELECT DISTINCT channel_key FROM programs WHERE source_key = ?)",
-                    listOf(meta.sourceKey, meta.sourceKey),
+                        "AND channel_key NOT IN (SELECT DISTINCT channel_key FROM programs WHERE source_key = ? AND gen = ?)",
+                    listOf(meta.sourceKey, meta.sourceKey, meta.committedGen),
                 )
             }
-            channelKeyCache.remove(meta.sourceKey)
-            reclaimFreePages()
-        } catch (_: Exception) {
-            // Keep the committed generation; cleanup is retried later.
+            tx.exec(
+                "UPDATE guide_meta SET revision = ?, updated_at = ?, program_count = ? " +
+                    "WHERE source_id = ?",
+                listOf(meta.revision + 1, now, count, sourceId),
+            )
+            CommitOutcome(programCount = count, changed = true)
         }
-        return kept
+        if (unmatched.size > 0) {
+            channelKeyCache.remove(meta.sourceKey)
+        }
+        reclaimFreePages()
+        return outcome
+    }
+
+    private fun deleteRowIdsInChunks(tx: GuideSql, rowIds: LongArrayList) {
+        val data = rowIds.data
+        var start = 0
+        while (start < rowIds.size) {
+            val end = minOf(start + DELETE_ROWID_CHUNK, rowIds.size)
+            val placeholders = (start until end).joinToString(",") { "?" }
+            val args = ArrayList<Any?>(end - start)
+            for (i in start until end) args.add(data[i])
+            tx.exec("DELETE FROM programs WHERE rowid IN ($placeholders)", args)
+            start = end
+        }
     }
 
     @Synchronized
@@ -869,6 +1057,35 @@ internal class GuideStore(
         statement.bindString(7, program.icon)
         statement.bindLong(8, program.start)
         statement.bindLong(9, program.stop)
+        statement.bindLong(10, programContentHash(program))
+    }
+
+    private fun programContentHash(program: Program): Long {
+        var h = FNV_OFFSET_BASIS
+        fun mixLong(v: Long) {
+            var x = v
+            repeat(8) {
+                h = (h xor (x and 0xffL)) * FNV_PRIME
+                x = x ushr 8
+            }
+        }
+        fun mixString(s: String?) {
+            if (s == null) {
+                mixLong(-1L)
+                return
+            }
+            mixLong(s.length.toLong())
+            for (i in 0 until s.length) {
+                h = (h xor s[i].code.toLong()) * FNV_PRIME
+            }
+        }
+        mixLong(program.stop)
+        mixString(program.title)
+        mixString(program.description)
+        mixString(program.category)
+        mixString(program.icon)
+        // Reserve 0L for legacy rows created before content_hash was added.
+        return if (h == 0L) 1L else h
     }
 
     private fun overlapsRetention(start: Long, stop: Long, now: Long): Boolean =
@@ -893,11 +1110,14 @@ internal class GuideStore(
     companion object {
         private const val SCHEMA_VERSION = 2
         private const val AUTO_VACUUM_FULL = 1
-        private const val CHANNEL_FILTER_CHUNK = 400
+        private const val CHANNEL_FILTER_CHUNK = 100
+        private const val DELETE_ROWID_CHUNK = 400
+        private const val FNV_OFFSET_BASIS = -3750763034362895579L
+        private const val FNV_PRIME = 1099511628211L
         private const val INSERT_PROGRAMS_SQL =
             "INSERT INTO programs " +
-                "(source_key, gen, channel_key, title, description, category, icon, start_ms, stop_ms) " +
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                "(source_key, gen, channel_key, title, description, category, icon, start_ms, stop_ms, content_hash) " +
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         private const val SELECT_PROGRAM_COLUMNS =
             "SELECT c.channel_id, p.title, p.description, p.category, p.icon, p.start_ms, p.stop_ms " +
                 "FROM programs p JOIN guide_channels c ON c.channel_key = p.channel_key"

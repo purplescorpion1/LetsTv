@@ -72,6 +72,7 @@ import com.letstv.app.data.player.SubtitleOption
 import com.letstv.app.data.player.VideoQualityOption
 import com.letstv.app.di.AppModule
 import com.letstv.app.ui.components.LiveBadge
+import com.letstv.app.ui.components.SubtitleSafePlayerView
 import com.letstv.app.ui.components.rememberRemoteBitmap
 import com.letstv.app.ui.screen.PlaybackErrorFormatter
 import com.letstv.app.ui.theme.TvBackground
@@ -406,7 +407,7 @@ internal fun TvPlayerSurface(
 ) {
     AndroidView(
         factory = { context ->
-            PlayerView(context).apply {
+            SubtitleSafePlayerView(context).apply {
                 useController = false
                 setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
                 setBackgroundColor(android.graphics.Color.BLACK)

@@ -140,11 +140,15 @@ object AppStorage {
         // One-time v1 guide-library fold stays ordered before the UI can read sources; the
         // recurring orphan-logo sweep runs on the background guide-init thread below.
         migrateLegacyEpgLibrary()
-        // Open/upgrade/migrate the guide database off the main thread so a one-time v1->v2
-        // compaction or legacy JSONL import never blocks app startup. Any guide query waits on
-        // the store lock from its own IO dispatcher instead of blocking the UI thread.
+        // Open/upgrade the guide database off the main thread in two steps: fast schema setup
+        // first so cold-start reads never stall, then deferred retention pruning in the
+        // background after the initial guide has rendered.
         val epoch = storageEpoch
         Thread({ ensureGuideReadyForEpoch(epoch) }, "letstv-guide-init").apply {
+            isDaemon = true
+            start()
+        }
+        Thread({ pruneGuideAfterStartupForEpoch(epoch) }, "letstv-guide-prune").apply {
             isDaemon = true
             start()
         }
@@ -161,9 +165,26 @@ object AppStorage {
             guide()
         }
         try {
-            store.ensureReady()
+            store.ensureReady(pruneRetention = false)
         } catch (_: Exception) {
             // Next guide access retries initialization and surfaces any persistent failure.
+        }
+    }
+
+    private fun pruneGuideAfterStartupForEpoch(epoch: Long) {
+        try {
+            Thread.sleep(5_000L)
+        } catch (_: InterruptedException) {
+            return
+        }
+        val store = synchronized(this) {
+            if (storageEpoch != epoch) return
+            guide()
+        }
+        try {
+            store.pruneExpiredIfNeeded()
+        } catch (_: Exception) {
+            // Next write or startup retries pruning cleanly.
         }
     }
 
@@ -721,22 +742,38 @@ object AppStorage {
      *
      * Returns false when [updatedSource] names a source that was deleted while refreshing.
      */
+    data class ProgramRefreshCommit(
+        val committed: Boolean,
+        val guideChanged: Boolean,
+    )
+
     fun commitProgramRefresh(
         epgSourceId: String,
         channelLogos: Map<String, String>? = null,
         updatedSource: EpgSource? = null,
-    ): Boolean {
+    ): Boolean = commitProgramRefreshResult(epgSourceId, channelLogos, updatedSource).committed
+
+    /**
+     * Atomically reconciles the staged programmes for [epgSourceId] in one SQLite transaction,
+     * updating [channelLogos] and [updatedSource] only as needed. Returns whether the commit
+     * succeeded and whether guide content or logos actually changed.
+     */
+    fun commitProgramRefreshResult(
+        epgSourceId: String,
+        channelLogos: Map<String, String>? = null,
+        updatedSource: EpgSource? = null,
+    ): ProgramRefreshCommit {
         val store = guide()
-        if (!store.hasActiveStage(epgSourceId)) return false
+        if (!store.hasActiveStage(epgSourceId)) return ProgramRefreshCommit(false, false)
         val existingBefore = synchronized(this) {
             loadEpgSources().firstOrNull { it.id == epgSourceId }
         }
         if (updatedSource != null && existingBefore == null) {
             store.abortStage(epgSourceId)
-            return false
+            return ProgramRefreshCommit(false, false)
         }
-        val storedCount = try {
-            store.commitStage(epgSourceId) ?: return false
+        val outcome = try {
+            store.commitStage(epgSourceId) ?: return ProgramRefreshCommit(false, false)
         } catch (e: Exception) {
             try {
                 store.abortStage(epgSourceId)
@@ -746,22 +783,26 @@ object AppStorage {
             throw e
         }
         try {
+            var guideChanged = outcome.changed
             val affected = synchronized(this) {
                 val allSources = loadEpgSources()
                 val existing = allSources.firstOrNull { it.id == epgSourceId }
-                if (channelLogos != null) saveEpgChannelLogos(epgSourceId, channelLogos)
+                if (channelLogos != null && channelLogos != loadEpgChannelLogos(epgSourceId)) {
+                    saveEpgChannelLogos(epgSourceId, channelLogos)
+                    guideChanged = true
+                }
                 var list = existing?.playlistIds.orEmpty()
                 if (updatedSource != null && existing != null) {
                     val next = allSources.toMutableList()
                     val idx = next.indexOfFirst { it.id == epgSourceId }
-                    next[idx] = updatedSource.copy(programCount = storedCount)
+                    next[idx] = updatedSource.copy(programCount = outcome.programCount)
                     saveEpgSources(next)
                     list = (list + updatedSource.playlistIds).distinct()
                 }
                 list
             }
-            if (affected.isNotEmpty()) notifyEpgChanged(affected)
-            return true
+            if (guideChanged && affected.isNotEmpty()) notifyEpgChanged(affected)
+            return ProgramRefreshCommit(committed = true, guideChanged = guideChanged)
         } catch (e: Exception) {
             try {
                 store.abortStage(epgSourceId)

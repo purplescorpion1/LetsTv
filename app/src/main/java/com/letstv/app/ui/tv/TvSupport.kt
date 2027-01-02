@@ -47,6 +47,7 @@ enum class TvScreen {
     VOD,
     RECORDINGS,
     SETTINGS,
+    ABOUT_APP,
     RECORDING_SETTINGS,
     EPG_SOURCES,
 }

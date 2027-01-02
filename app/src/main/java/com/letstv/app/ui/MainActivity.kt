@@ -17,6 +17,7 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.letstv.app.data.cast.CastVolumeGuard
 import com.letstv.app.di.AppModule
+import com.letstv.app.ui.screen.AboutAppScreen
 import com.letstv.app.ui.screen.AddPlaylistScreen
 import com.letstv.app.ui.screen.EpgManagerScreen
 import com.letstv.app.ui.screen.GuideScreen
@@ -137,6 +138,7 @@ private object Routes {
     const val HOME = "home"
     const val ADD = "add"
     const val SETTINGS = "settings"
+    const val ABOUT_APP = "about-app"
     const val RECORDING_SETTINGS = "recording-settings"
     const val RECORDINGS = "recordings"
     const val PLAYLIST = "playlist/{playlistId}"
@@ -228,7 +230,12 @@ fun LetsTvNavGraph() {
             SettingsScreen(
                 onBack = { nav.popBackStack() },
                 onRecordingOptions = { nav.navigate(Routes.RECORDING_SETTINGS) },
+                onAboutApp = { nav.navigate(Routes.ABOUT_APP) },
             )
+        }
+
+        composable(Routes.ABOUT_APP) {
+            AboutAppScreen(onBack = { nav.popBackStack() })
         }
 
         composable(Routes.RECORDING_SETTINGS) {

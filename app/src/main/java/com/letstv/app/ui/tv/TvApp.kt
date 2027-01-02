@@ -109,6 +109,7 @@ fun TvApp() {
         onDispose {
             multiscreen.dispose()
             playback.dispose()
+            guide.dispose()
         }
     }
 
@@ -144,10 +145,12 @@ fun TvApp() {
     }
 
     LaunchedEffect(Unit) {
+        launch(Dispatchers.IO) {
+            runCatching { AppTvGuideCache.pruneOrphans(initialPlaylists) }
+        }
         // Prefer the last channel that was actually played: open its playlist in the channel's
         // own group (or All channels when ungrouped) with the cursor sitting on that channel.
         val lastPlayed = withContext(Dispatchers.IO) {
-            AppTvGuideCache.pruneOrphans(initialPlaylists)
             val entry = playback.recentChannels.firstOrNull() ?: return@withContext null
             runCatching {
                 val playlist = AppModule.playlists.playlist(entry.playlistId) ?: return@runCatching null
@@ -342,7 +345,7 @@ fun TvApp() {
                 return true
             }
 
-            TvScreen.RECORDING_SETTINGS -> {
+            TvScreen.RECORDING_SETTINGS, TvScreen.ABOUT_APP -> {
                 screen = TvScreen.SETTINGS
                 return true
             }
@@ -548,7 +551,12 @@ fun TvApp() {
                     epgSourcesReturnPanel = TvPanel.MENU
                     screen = TvScreen.EPG_SOURCES
                 },
+                onAboutApp = { screen = TvScreen.ABOUT_APP },
                 onLibraryChanged = ::libraryChanged,
+            )
+
+            TvScreen.ABOUT_APP -> TvAboutAppScreen(
+                onBack = { screen = TvScreen.SETTINGS },
             )
 
             TvScreen.RECORDING_SETTINGS -> TvRecordingSettingsScreen(

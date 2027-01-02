@@ -57,6 +57,7 @@ import kotlinx.coroutines.withContext
 fun SettingsScreen(
     onBack: () -> Unit,
     onRecordingOptions: () -> Unit,
+    onAboutApp: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     var confirmClear by remember { mutableStateOf(false) }
@@ -133,14 +134,10 @@ fun SettingsScreen(
                 ),
             )
 
-            InfoCard(
-                title = "Playback",
-                lines = listOf(
-                    "HLS · DASH · SmoothStreaming · RTSP · progressive MP4/WebM",
-                    "Widevine and ClearKey DRM via inputstream.adaptive properties",
-                    "Per-channel referrer, origin and user-agent headers",
-                ),
-            )
+            Button(
+                onClick = onAboutApp,
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("About app") }
 
             Column(
                 modifier = Modifier
@@ -159,22 +156,6 @@ fun SettingsScreen(
                     modifier = Modifier.fillMaxWidth(),
                 ) { Text("Recording options") }
             }
-
-            InfoCard(
-                title = "Open-source licences",
-                lines = listOf(
-                    "LetsTv is licensed under GPL-3.0.",
-                    "The full licence and NextLib native-dependency notices are bundled in the app.",
-                ),
-            )
-
-            InfoCard(
-                title = "Storage",
-                lines = listOf(
-                    "Playlists, channels and guides are stored on this device only.",
-                    "Guide programmes live in a local SQLite database; nothing is uploaded anywhere.",
-                ),
-            )
 
             Column(
                 modifier = Modifier
@@ -331,7 +312,7 @@ fun SettingsScreen(
 }
 
 @Composable
-private fun InfoCard(title: String, lines: List<String>) {
+internal fun InfoCard(title: String, lines: List<String>) {
     Column(
         modifier = Modifier
             .fillMaxWidth()

@@ -120,6 +120,7 @@ import com.letstv.app.data.player.playbackSpeedLabel
 import com.letstv.app.data.repository.filterOutHiddenGroups
 import com.letstv.app.di.AppModule
 import com.letstv.app.ui.components.LiveBadge
+import com.letstv.app.ui.components.SubtitleSafePlayerView
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.awaitCancellation
@@ -530,7 +531,7 @@ fun PlayerScreen(
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         AndroidView(
             factory = { ctx ->
-                PlayerView(ctx).apply {
+                SubtitleSafePlayerView(ctx).apply {
                     useController = true
                     // Five seconds of playback without a touch and every control leaves the screen,
                     // including the Compose chrome mirrored from this listener.

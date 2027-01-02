@@ -179,14 +179,17 @@ fun TvGuideScreen(
 
     // Load requests from the controller: side panel actions, EPG/favourite edits and the 30 s
     // EPG revision broadcast all funnel through this single loader.
+    var lastHandledLoadRequest by remember { mutableStateOf(-1) }
     LaunchedEffect(controller.loadRequest, epgRevision) {
         val playlistId = controller.requestedPlaylistId ?: return@LaunchedEffect
+        val isNewLoadRequest = controller.loadRequest != lastHandledLoadRequest
+        lastHandledLoadRequest = controller.loadRequest
         controller.load(
             playlistId = playlistId,
             groupKey = controller.requestedGroupKey,
-            keepFocus = controller.requestedKeepFocus,
-            focusChannelId = controller.requestedFocusChannelId,
-            reuseCache = controller.requestedReuseCache,
+            keepFocus = if (isNewLoadRequest) controller.requestedKeepFocus else true,
+            focusChannelId = if (isNewLoadRequest) controller.requestedFocusChannelId else null,
+            reuseCache = if (isNewLoadRequest) controller.requestedReuseCache else false,
         )
     }
 
@@ -201,9 +204,13 @@ fun TvGuideScreen(
         runCatching { guideFocus.requestFocus() }
     }
 
-    // Warm the side-panel rows in the background so the first open of "My list" is instant.
-    LaunchedEffect(Unit) {
-        runCatching { controller.warmPanelEntries() }
+    // Warm the side-panel rows in the background after the initial guide has rendered so panel
+    // disk reads never contend with cold-start guide loading.
+    LaunchedEffect(controller.loading) {
+        if (!controller.loading) {
+            delay(800)
+            runCatching { controller.warmPanelEntries() }
+        }
     }
 
     LaunchedEffect(controller.panel) {

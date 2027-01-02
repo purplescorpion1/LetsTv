@@ -271,12 +271,13 @@ class TvGuideCacheTest {
             mapOf(
                 "bbc1" to listOf(
                     program("bbc1", now, now + hour, "Now"),
+                    program("bbc1", now + 12 * hour, now + 13 * hour, "Twelve Hours Later"),
                     program("bbc1", now + 167 * hour, now + 168 * hour, "Late"),
                 ),
             )
         }
         assertEquals(1, loads)
-        assertEquals(listOf("Now", "Late"), initial["bbc1"]!!.map { it.title })
+        assertEquals(listOf("Now", "Twelve Hours Later", "Late"), initial["bbc1"]!!.map { it.title })
 
         // Eleven hourly shifts stay inside the 12h prune lag and reuse the cached map.
         repeat(11) {
@@ -287,12 +288,32 @@ class TvGuideCacheTest {
                 emptyMap()
             }
             assertEquals(1, loads)
-            assertEquals(listOf("Now", "Late"), guide["bbc1"]!!.map { it.title })
+            assertEquals(listOf("Now", "Twelve Hours Later", "Late"), guide["bbc1"]!!.map { it.title })
         }
 
         // At the 12h prune lag the window rebuilds from the loader.
         now += hour
         val (start12, end12) = windowFor(now)
+        val fastStart = Math.floorDiv(now - 6 * hour, hour) * hour
+        val fastEnd = -Math.floorDiv(-(now + 18 * hour), hour) * hour
+        // Even past prune lag, cold disk cache can still satisfy the immediate display window
+        // without waiting on a full 9-day SQLite query.
+        val diskOnlyCache = TvGuideCache(dir, clock = { now })
+        val warmOverlap = diskOnlyCache.loadWarmGuideIfAvailable(
+            playlistId = "p1",
+            cachedPlaylist = cachedPl,
+            epgSignature = null,
+            fastStart = fastStart,
+            fastEnd = fastEnd,
+            windowStart = start12,
+            windowEnd = end12,
+            hasSources = true,
+            preferFastColdSlice = true,
+        )
+        assertTrue(warmOverlap != null)
+        assertFalse(warmOverlap!!.coversFullWindow)
+        assertEquals(listOf("Twelve Hours Later"), warmOverlap.guide["bbc1"]!!.map { it.title })
+
         var rebuiltFrom = 0L
         cache.loadGuide("p1", cachedPl, "sig", start12, end12, hasSources = true) { from, _, _ ->
             loads++
@@ -346,5 +367,59 @@ class TvGuideCacheTest {
         cacheReload.pruneOrphans(setOf("p2"))
         assertFalse(File(dir, "playlist_p1.bin").exists())
         assertTrue(File(dir, "playlist_p2.bin").exists())
+    }
+
+    @Test
+    fun coldSliceDecodesOnlyNearTermWindowWithoutRequiringSqliteSignature() {
+        val dir = tempFolder.newFolder("tv_cache_cold_slice")
+        val hour = 60 * 60_000L
+        val now = 1_800_000_000_000L
+        val windowStart = Math.floorDiv(now - GUIDE_RETENTION_PAST_MS, hour) * hour
+        val windowEnd = -Math.floorDiv(-(now + GUIDE_RETENTION_FUTURE_MS), hour) * hour
+        val fastStart = Math.floorDiv(now - 6 * hour, hour) * hour
+        val fastEnd = -Math.floorDiv(-(now + 18 * hour), hour) * hour
+
+        val writerCache = TvGuideCache(dir, clock = { now })
+        val pl = playlist()
+        val cachedPl = writerCache.loadPlaylist(pl, 1L, 1L) { listOf(channel("c1", "BBC One", tvgId = "bbc1")) }
+        writerCache.loadGuide("p1", cachedPl, "db-sig", windowStart, windowEnd, true) { _, _, _ ->
+            mapOf(
+                "bbc1" to listOf(
+                    program("bbc1", now - 24 * hour, now - 23 * hour, "Yesterday", "past desc"),
+                    program("bbc1", now, now + hour, "Live Show", "live desc"),
+                    program("bbc1", now + 4 * hour, now + 5 * hour, "Tonight", "tonight desc"),
+                    program("bbc1", now + 72 * hour, now + 73 * hour, "Three Days Later", "future desc"),
+                ),
+            )
+        }
+
+        // Fresh cold-start cache instance reads only [fastStart, fastEnd) cleanly even with null epgSignature.
+        val coldCache = TvGuideCache(dir, clock = { now })
+        val fastHit = coldCache.loadWarmGuideIfAvailable(
+            playlistId = "p1",
+            cachedPlaylist = cachedPl,
+            epgSignature = null,
+            fastStart = fastStart,
+            fastEnd = fastEnd,
+            windowStart = windowStart,
+            windowEnd = windowEnd,
+            hasSources = true,
+            preferFastColdSlice = true,
+        )
+        assertTrue(fastHit != null)
+        assertFalse(fastHit!!.coversFullWindow)
+        assertEquals(listOf("Live Show", "Tonight"), fastHit.guide["bbc1"]!!.map { it.title })
+
+        // Background hydration with matching signature recovers all 4 programmes without re-querying SQLite.
+        var sqlCalls = 0
+        val full = coldCache.loadGuide("p1", cachedPl, "db-sig", windowStart, windowEnd, true) { _, _, _ ->
+            sqlCalls++
+            emptyMap()
+        }
+        assertEquals(0, sqlCalls)
+        assertEquals(
+            listOf("Yesterday", "Live Show", "Tonight", "Three Days Later"),
+            full["bbc1"]!!.map { it.title },
+        )
     }
 }

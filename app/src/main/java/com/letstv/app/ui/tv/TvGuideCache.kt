@@ -197,6 +197,78 @@ internal class TvGuideCache(
 
     // ------------------------------------------------------------------ EPG window loading
 
+    data class WarmGuideHit(
+        val guide: Map<String, List<Program>>,
+        val coversFullWindow: Boolean,
+    )
+
+    /**
+     * Reads already-cached TV guide data without hitting SQLite. Tries the full rolling window
+     * first; if only the clock moved ahead of `PRUNE_LAG_MS`, returns an overlap covering
+     * `[fastStart, fastEnd)` so cold startup paints immediately while hydrating in the background.
+     */
+    fun loadWarmGuideIfAvailable(
+        playlistId: String,
+        cachedPlaylist: TvCachedPlaylist,
+        epgSignature: String?,
+        fastStart: Long,
+        fastEnd: Long,
+        windowStart: Long,
+        windowEnd: Long,
+        hasSources: Boolean,
+        preferFastColdSlice: Boolean = false,
+        isActive: () -> Boolean = { true },
+    ): WarmGuideHit? {
+        val diskFile = epgFile(playlistId)
+        if (!hasSources || cachedPlaylist.guideKeys.isEmpty()) {
+            synchronized(lock) {
+                epgMemory.remove(playlistId)
+                if (diskFile.exists()) diskFile.delete()
+            }
+            return WarmGuideHit(emptyMap(), coversFullWindow = true)
+        }
+        val guideKeysSig = cachedPlaylist.guideKeysSignature
+        synchronized(lock) {
+            epgMemory[playlistId]?.let { cached ->
+                if (epgSignature != null && isUsableEpg(cached, epgSignature, guideKeysSig, windowStart, windowEnd)) {
+                    return WarmGuideHit(cached.slice(windowStart, windowEnd), coversFullWindow = true)
+                }
+                if ((epgSignature == null || cached.epgSignature == epgSignature) &&
+                    cached.guideKeysSignature == guideKeysSig &&
+                    cached.cacheFrom <= fastStart &&
+                    cached.cacheTo >= fastEnd
+                ) {
+                    return WarmGuideHit(cached.slice(fastStart, fastEnd), coversFullWindow = false)
+                }
+            }
+        }
+        if (!isActive()) throw CancellationException()
+        if (diskFile.exists()) {
+            if (!preferFastColdSlice && epgSignature != null) {
+                readEpgFile(diskFile, epgSignature, guideKeysSig, windowStart, windowEnd)?.let { fromDisk ->
+                    touchFile(diskFile)
+                    synchronized(lock) { epgMemory[playlistId] = fromDisk }
+                    return WarmGuideHit(fromDisk.slice(windowStart, windowEnd), coversFullWindow = true)
+                }
+            }
+            // On cold launch (`preferFastColdSlice = true`), decode only `[fastStart, fastEnd)`
+            // using skipBytes for all other days and without blocking on SQLite's sourceStamp.
+            readEpgFile(
+                file = diskFile,
+                expectedEpgSig = epgSignature,
+                expectedKeysSig = guideKeysSig,
+                windowStart = fastStart,
+                windowEnd = fastEnd,
+                enforcePruneLag = false,
+                filterEnd = fastEnd,
+            )?.let { fastSlice ->
+                touchFile(diskFile)
+                return WarmGuideHit(fastSlice.slice(fastStart, fastEnd), coversFullWindow = false)
+            }
+        }
+        return null
+    }
+
     fun loadGuide(
         playlistId: String,
         cachedPlaylist: TvCachedPlaylist,
@@ -513,21 +585,27 @@ internal class TvGuideCache(
 
     private fun readEpgFile(
         file: File,
-        expectedEpgSig: String,
+        expectedEpgSig: String?,
         expectedKeysSig: String,
         windowStart: Long,
         windowEnd: Long,
+        enforcePruneLag: Boolean = true,
+        filterEnd: Long = Long.MAX_VALUE,
     ): CachedEpg? = runCatching {
         DataInputStream(BufferedInputStream(FileInputStream(file), 32 * 1024)).use { input ->
-            if (input.readInt() != EPG_MAGIC || input.readInt() != CACHE_VERSION) return null
+            val magic = input.readInt()
+            val version = input.readInt()
+            if (magic != EPG_MAGIC || (version != CACHE_VERSION && version != CACHE_VERSION_V1)) {
+                return null
+            }
             val epgSig = readString(input) ?: return null
-            if (epgSig != expectedEpgSig) return null
+            if (expectedEpgSig != null && epgSig != expectedEpgSig) return null
             val keysSig = readString(input) ?: return null
             if (keysSig != expectedKeysSig) return null
             val cacheFrom = input.readLong()
             val cacheTo = input.readLong()
             if (cacheFrom > windowStart || cacheTo < windowEnd) return null
-            if (windowStart - cacheFrom >= PRUNE_LAG_MS) return null
+            if (enforcePruneLag && windowStart - cacheFrom >= PRUNE_LAG_MS) return null
 
             val sourceCount = input.readInt()
             if (sourceCount < 0 || sourceCount > MAX_COLLECTIONS) return null
@@ -542,31 +620,53 @@ internal class TvGuideCache(
                 val channelId = readString(input) ?: return null
                 val programCount = input.readInt()
                 if (programCount < 0 || programCount > MAX_COLLECTIONS) return null
-                val list = ArrayList<Program>(programCount)
+                val list = ArrayList<Program>(if (filterEnd == Long.MAX_VALUE) programCount else 16)
                 repeat(programCount) {
                     val srcIdx = input.readUnsignedShort()
                     if (srcIdx >= sourceIds.size) return null
                     val flags = input.readUnsignedByte()
-                    val title = readString(input) ?: return null
-                    val start = input.readLong()
-                    val stop = input.readLong()
+                    val title: String?
+                    val start: Long
+                    val stop: Long
+                    if (version >= CACHE_VERSION) {
+                        // v2 stores timestamps before strings so cold-start slicing skips out-of-window
+                        // days without allocating ByteArray/String/Program objects.
+                        start = input.readLong()
+                        stop = input.readLong()
+                        if (stop <= windowStart || start >= filterEnd) {
+                            if (!skipString(input)) return null
+                            if ((flags and 1) != 0 && !skipString(input)) return null
+                            if ((flags and 2) != 0 && !skipString(input)) return null
+                            if ((flags and 4) != 0 && !skipString(input)) return null
+                            return@repeat
+                        }
+                        title = readString(input) ?: return null
+                    } else {
+                        title = readString(input) ?: return null
+                        start = input.readLong()
+                        stop = input.readLong()
+                        if (stop <= windowStart || start >= filterEnd) {
+                            if ((flags and 1) != 0 && !skipString(input)) return null
+                            if ((flags and 2) != 0 && !skipString(input)) return null
+                            if ((flags and 4) != 0 && !skipString(input)) return null
+                            return@repeat
+                        }
+                    }
                     val description = if ((flags and 1) != 0) readString(input) else null
                     val category = if ((flags and 2) != 0) readString(input) else null
                     val icon = if ((flags and 4) != 0) readString(input) else null
-                    if (stop > windowStart) {
-                        list.add(
-                            Program(
-                                channelId = channelId,
-                                epgSourceId = sourceIds[srcIdx],
-                                title = title,
-                                description = description,
-                                category = category,
-                                start = start,
-                                stop = stop,
-                                icon = icon,
-                            ),
-                        )
-                    }
+                    list.add(
+                        Program(
+                            channelId = channelId,
+                            epgSourceId = sourceIds[srcIdx],
+                            title = title,
+                            description = description,
+                            category = category,
+                            start = start,
+                            stop = stop,
+                            icon = icon,
+                        ),
+                    )
                 }
                 if (list.isNotEmpty()) map[channelId] = list
             }
@@ -612,9 +712,9 @@ internal class TvGuideCache(
                     if (p.category != null) flags = flags or 2
                     if (p.icon != null) flags = flags or 4
                     out.writeByte(flags)
-                    writeString(out, p.title)
                     out.writeLong(p.start)
                     out.writeLong(p.stop)
+                    writeString(out, p.title)
                     p.description?.let { writeString(out, it) }
                     p.category?.let { writeString(out, it) }
                     p.icon?.let { writeString(out, it) }
@@ -779,6 +879,18 @@ internal class TvGuideCache(
         return String(bytes, Charsets.UTF_8)
     }
 
+    private fun skipString(input: DataInputStream): Boolean {
+        val len = input.readInt()
+        if (len < 0 || len > MAX_STRING_BYTES) return false
+        var remaining = len
+        while (remaining > 0) {
+            val skipped = input.skipBytes(remaining)
+            if (skipped <= 0) return false
+            remaining -= skipped
+        }
+        return true
+    }
+
     private fun writeAtomically(target: File, block: (DataOutputStream) -> Unit) {
         synchronized(lock) {
             cacheDir.mkdirs()
@@ -806,7 +918,8 @@ internal class TvGuideCache(
     companion object {
         private const val PLAYLIST_MAGIC = 0x4C545650
         private const val EPG_MAGIC = 0x4C545645
-        private const val CACHE_VERSION = 1
+        private const val CACHE_VERSION_V1 = 1
+        private const val CACHE_VERSION = 2
         private const val PLAYLIST_PREFIX = "playlist_"
         private const val EPG_PREFIX = "epg_"
         private const val BIN_EXT = ".bin"
@@ -874,7 +987,7 @@ internal class TvGuideCache(
             if (sources.isEmpty()) return "none"
             return sources.sortedBy { it.id }.joinToString(";") { s ->
                 val (len, mtime) = fileStats(s.id)
-                "${s.id}|${s.url}|${s.lastRefresh}|${s.programCount}|${s.kind.name}|$len|$mtime"
+                "${s.id}|${s.url}|${s.programCount}|${s.kind.name}|$len|$mtime"
             }
         }
 
@@ -928,6 +1041,32 @@ internal object AppTvGuideCache {
         return get().loadPlaylistSummary(playlist, len, mtime) {
             AppModule.playlists.storedChannels(playlist.id)
         }
+    }
+
+    fun loadWarmGuideIfAvailable(
+        playlistId: String,
+        cachedPlaylist: TvGuideCache.TvCachedPlaylist,
+        fastStart: Long,
+        fastEnd: Long,
+        windowStart: Long,
+        windowEnd: Long,
+        preferFastColdSlice: Boolean = false,
+        isActive: () -> Boolean = { true },
+    ): TvGuideCache.WarmGuideHit? {
+        val sources = AppModule.epg.sources(playlistId)
+        val epgSig = if (preferFastColdSlice) null else buildEpgSignature(playlistId, sources)
+        return get().loadWarmGuideIfAvailable(
+            playlistId = playlistId,
+            cachedPlaylist = cachedPlaylist,
+            epgSignature = epgSig,
+            fastStart = fastStart,
+            fastEnd = fastEnd,
+            windowStart = windowStart,
+            windowEnd = windowEnd,
+            hasSources = sources.isNotEmpty(),
+            preferFastColdSlice = preferFastColdSlice,
+            isActive = isActive,
+        )
     }
 
     fun loadGuide(
